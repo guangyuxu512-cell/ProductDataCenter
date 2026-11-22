@@ -89,6 +89,7 @@ def test_real_age_options_split_only_unambiguous_multi_values():
     fields = real_fields("1000001535")
     age = fields["2595"]
     assert age.control == "multi" and age.maxValues == 5 and age.allowCustom is False
+    assert age.placeholder == "请选择，最多选5项"
     values = normalize_multi_values(age, [{"valueId": "0", "name": "3周岁-6周岁|6周岁-8周岁"}])
     assert values == [{"valueId": "64357", "name": "3周岁-6周岁"},
                       {"valueId": "64359", "name": "6周岁-8周岁"}]

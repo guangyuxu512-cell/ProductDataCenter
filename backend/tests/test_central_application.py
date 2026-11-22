@@ -86,6 +86,24 @@ def test_schema_metadata_is_explicit_and_unsupported_worker_fails_closed(configu
             "1", "商品", operation="tree", require_schema_metadata=True)
 
 
+@pytest.mark.parametrize("status", [422, 503])
+def test_schema_hints_require_a_capable_worker_without_legacy_fallback(configured, status):
+    import json
+    requests = []
+    def handler(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(status, json={"detail": "unavailable"})
+    client = mock_client(configured, handler)
+    claim = {"product_id": "lookup:test", "revision": 1, "attempts": 1}
+    with pytest.raises(CentralConnectionError) as error:
+        client.submit_worker_precheck(claim, "1000010274", "商品", operation="schema",
+                                      delivery="product", require_schema_hints=True)
+    assert error.value.reason == "upstream_unavailable"
+    assert len(requests) == 1 and requests[0]["input"]["require_schema_hints"] is True
+    with pytest.raises(ValueError):
+        client.submit_worker_precheck(claim, "1", "商品", operation="tree", require_schema_hints=True)
+
+
 
 
 

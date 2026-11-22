@@ -1190,11 +1190,12 @@ const skuColumns = computed<DataTableColumns<ProductSku>>(() => {
                     :on-create="item.allowCustom === true ? createAttributeOption : undefined"
                     :render-label="renderAttributeLabel"
                     :disabled="!canEdit || item.ruleStatus !== 'confirmed' || !['douyin', 'pdd', 'jushuitan'].includes(product.platform)"
-                    :placeholder="item.allowCustom === true ? '请选择、搜索或添加自定义值' : '请选择或搜索平台选项'"
+                    :placeholder="item.placeholder || (item.allowCustom === true ? '请选择、搜索或添加自定义值' : '请选择或搜索平台选项')"
                     @update:model-value="setAttribute(item, $event)" @update:values="setAttribute(item, $event)" />
                   <NText v-if="attributeProblem(item) === '包含无效选项'" type="error">该值不是平台允许的选项</NText>
                 </div>
                 <AppInput v-else :model-value="attributeTextValue(item)" :aria-label="item.label"
+                  :placeholder="item.placeholder || ''"
                   :inputmode="attributeControl(item) === 'number' ? 'decimal' : undefined"
                   :readonly="!canEdit || item.ruleStatus !== 'confirmed' || !['douyin', 'pdd', 'jushuitan'].includes(product.platform)" @update:model-value="setAttribute(item, $event)" />
               </NFormItem>

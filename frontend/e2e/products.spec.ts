@@ -1710,7 +1710,8 @@ test('真实玩具类目的尺寸和年龄旧编码保存重开', async ({ page 
           { label: '8周岁-14周岁', value: '64358' }] },
       { id: '4738', label: '规格尺寸', required: true, control: 'measure', allowCustom: false,
         ruleStatus: 'confirmed', options: [], measureTemplates: [{ id: '53', name: '三脚架长宽高度量衡模板', modules }] },
-      { id: '989', label: '尺寸', required: false, control: 'text', allowCustom: false, ruleStatus: 'confirmed', options: [] },
+      { id: '989', label: '尺寸', required: false, control: 'text', allowCustom: false, ruleStatus: 'confirmed', options: [],
+        placeholder: '请输入' },
       { id: '810', label: '功能', required: false, control: 'multi', allowCustom: true, ruleStatus: 'confirmed',
         maxValues: 5, options: [{ label: '可拆卸', value: '10445' }, { label: '防误吞', value: '619206' }] },
     ],
@@ -1725,6 +1726,7 @@ test('真实玩具类目的尺寸和年龄旧编码保存重开', async ({ page 
   await expect(dialog.getByRole('textbox', { name: '规格尺寸 1' })).toHaveValue('135')
   await expect(dialog.getByRole('textbox', { name: '规格尺寸 2' })).toHaveValue('205')
   await expect(dialog.getByRole('textbox', { name: '规格尺寸 3' })).toHaveValue('1')
+  await expect(dialog.getByRole('textbox', { name: '尺寸', exact: true })).toHaveAttribute('placeholder', '请输入')
   await dialog.getByRole('textbox', { name: '规格尺寸 1' }).fill('11')
   await dialog.getByRole('textbox', { name: '规格尺寸 2' }).fill('22')
   await dialog.getByRole('textbox', { name: '规格尺寸 3' }).fill('22')

@@ -62,6 +62,7 @@ class CentralWorkerDeliveryContext(BaseModel):
     local_shop_id: str = Field(min_length=1, max_length=160)
     platform_shop_id: str = Field(min_length=1, max_length=160)
     session_retry_supported: bool = False
+    platform_retry_supported: bool = Field(default=False, strict=True)
     superseded: bool = False
     receipt_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
@@ -83,7 +84,9 @@ class CentralApplicationClient:
                                operation: Literal["schema", "tree", "search", "predict"] = "schema",
                                image_url: str | None = None, shop_id: UUID | None = None,
                                full_category_tree: bool = False,
-                               require_schema_metadata: bool = False) -> CentralWorkerPrecheckTicket:
+                               require_schema_metadata: bool = False,
+                               require_schema_hints: bool = False,
+                               retry: dict | None = None) -> CentralWorkerPrecheckTicket:
         body = {"kind": "douyin.category_schema",
                 "context": {"product_id": claim["product_id"], "revision": claim["revision"],
                             "attempt": claim["attempts"]},
@@ -98,12 +101,20 @@ class CentralApplicationClient:
             if operation != "schema":
                 raise ValueError("require_schema_metadata is only valid for schema lookups")
             body["input"]["require_schema_metadata"] = True
+        if require_schema_hints:
+            if operation != "schema":
+                raise ValueError("require_schema_hints is only valid for schema lookups")
+            body["input"]["require_schema_hints"] = True
         if image_url is not None:
             body["input"]["image_url"] = image_url
         if shop_id is not None:
             body["input"]["shop_id"] = str(shop_id)
         if delivery == "product":
             body["delivery"] = delivery
+        if retry is not None:
+            if delivery != "product":
+                raise ValueError("platform retry requires direct product delivery")
+            body["retry"] = retry
         payload = self._request("POST", _WORKER_PRECHECKS, body=body, success_status=202)
         try:
             return CentralWorkerPrecheckTicket.model_validate(payload)
@@ -122,9 +133,22 @@ class CentralApplicationClient:
         return state
 
     def worker_delivery_context(self, task_id: UUID, device_id: UUID, worker_token: str) -> CentralWorkerDeliveryContext:
-        payload = self._request("GET", f"/api/v1/worker/tasks/{task_id}/precheck-delivery-context",
-                                require_no_store=True, worker_credentials=(device_id, worker_token),
-                                protocol_v2=True, protocol_v3=True)
+        path = f"/api/v1/worker/tasks/{task_id}/precheck-delivery-context"
+        try:
+            payload = self._request("GET", path, require_no_store=True,
+                                    worker_credentials=(device_id, worker_token), protocol_v4=True)
+        except CentralConnectionError as error:
+            # A v3 center rejects unknown protocol 4 for a superseded receipt.
+            # A genuinely unauthorized device is still rejected by v3.
+            if error.reason != "worker_denied":
+                raise
+            payload = None
+        # A legacy center treats the unknown protocol as v1. Request v3 again
+        # before trusting operation identity or enabling any new retry behavior.
+        if not isinstance(payload, dict) or "platform_retry_supported" not in payload:
+            payload = self._request("GET", path,
+                                    require_no_store=True, worker_credentials=(device_id, worker_token),
+                                    protocol_v3=True)
         try:
             context = CentralWorkerDeliveryContext.model_validate(payload)
         except ValidationError:
@@ -187,7 +211,7 @@ class CentralApplicationClient:
                  require_no_store: bool = False, success_status: int = 200,
                  max_response_bytes: int = _MAX_RESPONSE_BYTES, timeout: float = 8.0,
                  worker_credentials: tuple[UUID, str] | None = None, protocol_v2: bool = False,
-                 protocol_v3: bool = False):
+                 protocol_v3: bool = False, protocol_v4: bool = False):
         base_url, client_id, token = self._connection()
         try:
             with httpx.Client(
@@ -202,8 +226,8 @@ class CentralApplicationClient:
                     options["headers"] = {"X-Device-ID": str(device_id),
                                           "Authorization": f"Bearer {worker_token}",
                                           "Cache-Control": "no-store"}
-                if protocol_v2 or protocol_v3:
-                    options["headers"]["X-Precheck-Protocol"] = "3" if protocol_v3 else "2"
+                if protocol_v2 or protocol_v3 or protocol_v4:
+                    options["headers"]["X-Precheck-Protocol"] = "4" if protocol_v4 else "3" if protocol_v3 else "2"
                 if body is not None:
                     options["json"] = body
                 with client.stream(method, path, **options) as response:
@@ -212,6 +236,17 @@ class CentralApplicationClient:
                     if response.status_code in (401, 403):
                         raise CentralConnectionError("authentication_failed")
                     if response.status_code == 409 and path.startswith(_WORKER_PRECHECKS):
+                        error_body = bytearray()
+                        for chunk in response.iter_bytes():
+                            error_body.extend(chunk)
+                            if len(error_body) > 4096:
+                                break
+                        try:
+                            error = json.loads(error_body) if len(error_body) <= 4096 else None
+                        except (UnicodeError, ValueError):
+                            error = None
+                        if isinstance(error, dict) and error.get("code") == "PRECHECK_PLATFORM_RETRY_EXHAUSTED":
+                            raise CentralConnectionError("platform_retry_exhausted")
                         raise CentralConnectionError("idempotency_conflict")
                     if response.status_code != success_status:
                         raise CentralConnectionError("upstream_unavailable")

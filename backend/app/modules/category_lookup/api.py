@@ -198,6 +198,7 @@ class Attribute(BaseModel):
     label: str
     required: bool
     options: list[Option]
+    placeholder: str = ""
     control: Literal["single", "multi", "text", "number", "measure", "multi_measure", "unknown"] = "unknown"
     allowCustom: bool | None = None
     ruleStatus: Literal["confirmed", "unknown"] = "unknown"
