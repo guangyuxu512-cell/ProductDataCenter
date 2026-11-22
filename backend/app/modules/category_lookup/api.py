@@ -300,7 +300,10 @@ def _auto_shop(central: CentralApplicationClient, lookup: DouyinCategoryClient, 
     with _lock:
         start = _next % len(shops)
         _next += 1
-    # Only an explicit login expiry moves to another authorized shop.
+    # An automatic lookup may try another authorized shop when the platform
+    # refuses this shop's request. Do not mark the session invalid: 10004 is
+    # ambiguous, and a manually specified shop must still return its error.
+    rejected = None
     for shop in shops[start:] + shops[:start]:
         with _limit(shop.shop_id):
             try:
@@ -308,8 +311,13 @@ def _auto_shop(central: CentralApplicationClient, lookup: DouyinCategoryClient, 
             except LookupError as error:
                 if error.reason == "session_expired":
                     continue
+                if error.reason == "platform_rejected" and str(error.platform_code) == "10004":
+                    rejected = error
+                    continue
                 _fail(error)
         return shop.shop_id, result
+    if rejected is not None:
+        _fail(rejected)
     _fail(LookupError("product_session_unavailable"))
 
 

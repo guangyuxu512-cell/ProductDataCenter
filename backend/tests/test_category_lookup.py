@@ -462,7 +462,7 @@ def test_api_auto_assigns_shops_and_preserves_rpa_boundary(settings, monkeypatch
     get_settings.cache_clear()
 
 
-def test_original_category_schema_never_searches_and_retries_only_login_rejection(settings, monkeypatch):
+def test_original_category_schema_never_searches_and_retries_explicit_login_rejection(settings, monkeypatch):
     monkeypatch.setenv("BACKEND_API_TOKEN", PRODUCT_KEY)
     monkeypatch.setenv("BACKEND_RPA_API_TOKEN", RPA_KEY)
     monkeypatch.setattr("app.modules.category_lookup.api._next", 0)
@@ -495,6 +495,55 @@ def test_original_category_schema_never_searches_and_retries_only_login_rejectio
         assert response.json()['attributes'][0]['required']
         assert response.headers['cache-control'] == 'no-store' and COOKIE not in response.text
         assert attempted == [(ids[0], "1000010075", title), (ids[1], "1000010075", title)]
+    get_settings.cache_clear()
+
+
+@pytest.mark.parametrize("code", [10004, "10004"])
+def test_automatic_schema_tries_another_shop_for_10004_without_marking_session_expired(settings, monkeypatch, code):
+    monkeypatch.setenv("BACKEND_API_TOKEN", PRODUCT_KEY)
+    monkeypatch.setattr("app.modules.category_lookup.api._next", 0)
+    get_settings.cache_clear()
+    ids = sorted([uuid4(), uuid4()], key=str)
+    attempted = []
+
+    class RejectedLookup(FakeLookup):
+        reject_all = False
+        failure_code = code
+
+        def schema(self, session, category_id, title):
+            attempted.append(session)
+            if self.reject_all or session == ids[0]:
+                raise LookupError("platform_rejected", self.failure_code)
+            return super().schema(session, category_id, title)
+
+    lookup = RejectedLookup(settings)
+    app = create_application()
+    app.dependency_overrides[get_central] = lambda: FakeCentral(ids)
+    app.dependency_overrides[get_lookup] = lambda: lookup
+    auth = {"Authorization": "Bearer " + PRODUCT_KEY}
+    with TestClient(app) as client:
+        body = {"categoryId": "1000005147", "title": "收纳筐", "refresh": True}
+        response = client.post('/api/v1/category-lookup/schema/auto', json=body, headers=auth)
+        assert response.status_code == 200 and response.json()['shopId'] == str(ids[1])
+        assert attempted == ids
+
+        attempted.clear()
+        response = client.post('/api/v1/category-lookup/schema',
+                               json={**body, "shopId": str(ids[0])}, headers=auth)
+        assert response.status_code == 502 and "10004" in response.json()['detail']
+        assert attempted == [ids[0]]
+
+        attempted.clear()
+        lookup.reject_all = True
+        response = client.post('/api/v1/category-lookup/schema/auto', json=body, headers=auth)
+        assert response.status_code == 502 and "10004" in response.json()['detail']
+        assert len(attempted) == 2 and set(attempted) == set(ids)
+
+        attempted.clear()
+        lookup.failure_code = 10008
+        response = client.post('/api/v1/category-lookup/schema/auto', json=body, headers=auth)
+        assert response.status_code == 502 and "10008" in response.json()['detail']
+        assert len(attempted) == 1
     get_settings.cache_clear()
 
 
