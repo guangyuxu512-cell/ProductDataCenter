@@ -273,6 +273,8 @@ def normalize_fields(items: list) -> list[dict]:
                   and rule["value"] > 0] if isinstance(item.get("rules"), list) else []
         field = {"id": str(key)[:100], "label": label[:200], "required": item.get("required") in (True, 1),
                  "options": options, "control": control, "allowCustom": allow_custom, "ruleStatus": rule_status}
+        if isinstance(item.get("placeholder"), str):
+            field["placeholder"] = item["placeholder"][:500]
         if limits:
             field["maxValues"] = min(limits)
         if measure_templates:

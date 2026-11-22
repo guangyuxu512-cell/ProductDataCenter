@@ -1,3 +1,4 @@
+import hashlib
 import json
 from copy import deepcopy
 from types import SimpleNamespace
@@ -154,6 +155,159 @@ def test_legacy_worker_session_expiry_is_not_silently_redispatched(settings):
     assert runner.accept_worker_delivery(delivery_context(2), terminal, "a" * 64)
     runner.queue.defer_worker.assert_not_called()
     runner.queue.complete.assert_called_once()
+
+
+def test_platform_retry_waits_for_ack_and_reuses_exact_receipt_after_restart(settings, tmp_path):
+    from app.modules.prechecks.retry_store import PrecheckRetryStore
+
+    next_task = uuid5(NAMESPACE_URL, "replacement")
+    requests = []
+    def handler(request):
+        requests.append(json.loads(request.content))
+        current = TASK_ID if len(requests) == 1 else next_task
+        return httpx.Response(202, json={"task_id": str(current), "status": "running"})
+    runner = make_runner(settings, handler)
+    runner.retry_store = PrecheckRetryStore(tmp_path / 'category.sqlite3')
+    claim = {"product_id": "12345678", "revision": 2, "attempts": 1}
+    runner.queue.claim_worker_result.return_value = ("claimed", claim)
+    runner.queue.defer_worker.return_value = True
+    context = delivery_context(2)
+    context.platform_retry_supported = True
+    result = {**{key: value for key, value in success_result().items() if key != "items"},
+              "error_stage": "platform", "safe_error_code": "PLATFORM_BUSINESS_REJECTED", "platform_code": 10004}
+    body = {"status": "failed", "result": result, "error_code": "PLATFORM_BUSINESS_REJECTED", "error_message": "safe"}
+    wire = json.dumps(body, ensure_ascii=False, indent=2).encode()
+    terminal = SimpleNamespace(status="failed", result=result, error_code="PLATFORM_BUSINESS_REJECTED")
+    assert runner.accept_worker_delivery(context, terminal, hashlib.sha256(wire).hexdigest(), body=wire)
+    runner.queue.complete.assert_not_called()
+    runner.retry_store = PrecheckRetryStore(tmp_path / 'category.sqlite3')
+    receipt = runner.retry_store.latest(claim['product_id'], claim['revision'])
+    runner.queue.reset_mock()
+    runner._process_worker(claim, 'schema', '1000001535', '测试商品', None, retry_receipt=receipt)
+    runner.queue.defer_worker.assert_called_once_with(claim)
+    runner.queue.wait_for_worker.assert_not_called()
+    assert requests[0]['retry'] == {"previous_task_id": str(TASK_ID), "terminal_json": wire.decode()}
+    assert not runner.retry_store.latest(claim['product_id'], claim['revision']).dispatched
+    runner.queue.reset_mock()
+    runner._process_worker(claim, 'schema', '1000001535', '测试商品', None, retry_receipt=receipt)
+    runner.queue.wait_for_worker.assert_called_once_with(claim)
+    assert runner.retry_store.latest(claim['product_id'], claim['revision']).dispatched
+    assert requests[1]['retry']['terminal_json'].encode() == wire
+
+
+def test_exhausted_platform_retry_reports_last_real_failure(settings, tmp_path):
+    from app.modules.prechecks.retry_store import PrecheckRetryStore
+    runner = make_runner(settings, lambda request: httpx.Response(409, json={"code": "PRECHECK_PLATFORM_RETRY_EXHAUSTED"}))
+    runner.retry_store = PrecheckRetryStore(tmp_path / 'category.sqlite3')
+    claim = {"product_id": "12345678", "revision": 2, "attempts": 1}
+    wire = json.dumps({"status": "failed", "result": {"error_stage": "platform", "platform_code": 10004}}).encode()
+    runner.retry_store.put(claim['product_id'], claim['revision'], str(TASK_ID), hashlib.sha256(wire).hexdigest(), wire, 'platform')
+    receipt = runner.retry_store.latest(claim['product_id'], claim['revision'])
+    runner._process_worker(claim, 'schema', '1000001535', '测试商品', None, retry_receipt=receipt)
+    assert runner.queue.complete.call_args.args[1]['issues'] == ["平台预检失败（代码 10004）"]
+    assert runner.queue.complete.call_args.args[1]['_worker_receipt'] == {
+        'task_id': str(TASK_ID), 'sha256': hashlib.sha256(wire).hexdigest()}
+    assert runner.retry_store.latest(claim['product_id'], claim['revision']) is None
+
+
+def test_pending_retry_is_bounded_across_runner_restarts(settings, tmp_path):
+    from app.modules.prechecks.retry_store import PrecheckRetryStore
+
+    calls = []
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(202, json={"task_id": str(TASK_ID), "status": "failed"})
+
+    runner = make_runner(settings, handler)
+    cache = tmp_path / 'category.sqlite3'
+    runner.retry_store = PrecheckRetryStore(cache)
+    claim = {"product_id": "12345678", "revision": 2, "attempts": 1}
+    wire = b'{"status":"failed","result":{"error_stage":"platform","platform_code":10004}}'
+    runner.retry_store.put(claim['product_id'], claim['revision'], str(TASK_ID),
+                           hashlib.sha256(wire).hexdigest(), wire, 'platform')
+    for _ in range(12):
+        # The counter and proof are read from disk again after every restart.
+        runner.retry_store = PrecheckRetryStore(cache)
+        receipt = runner.retry_store.latest(claim['product_id'], claim['revision'])
+        runner._process_worker(claim, 'schema', '1000001535', '测试商品', None, retry_receipt=receipt)
+    assert len(calls) == 12 and runner.queue.complete.call_count == 0
+    receipt = PrecheckRetryStore(cache).latest(claim['product_id'], claim['revision'])
+    runner._process_worker(claim, 'schema', '1000001535', '测试商品', None, retry_receipt=receipt)
+    assert len(calls) == 12
+    assert runner.queue.complete.call_args.args[1]['issues'] == ["平台预检失败（代码 10004）"]
+    assert PrecheckRetryStore(cache).latest(claim['product_id'], claim['revision']) is None
+
+
+def test_10004_without_negotiated_protocol_does_not_retry(settings, tmp_path):
+    from app.modules.prechecks.retry_store import PrecheckRetryStore
+
+    runner = make_runner(settings, lambda request: pytest.fail("unexpected request"))
+    runner.retry_store = PrecheckRetryStore(tmp_path / 'category.sqlite3')
+    claim = {"product_id": "12345678", "revision": 2, "attempts": 1}
+    runner.queue.claim_worker_result.return_value = ("claimed", claim)
+    result = {**{key: value for key, value in success_result().items() if key != "items"},
+              "error_stage": "platform", "safe_error_code": "PLATFORM_BUSINESS_REJECTED", "platform_code": 10004}
+    terminal = SimpleNamespace(status="failed", result=result, error_code="PLATFORM_BUSINESS_REJECTED")
+    assert runner.accept_worker_delivery(delivery_context(2), terminal, "a" * 64, body=b'{}')
+    assert runner.queue.complete.call_args.args[1]['issues'] == ["平台预检失败（代码 10004）"]
+    assert runner.retry_store.latest(claim['product_id'], claim['revision']) is None
+
+
+def test_expired_second_shop_preserves_last_failure_when_retry_is_exhausted(settings, tmp_path):
+    from app.modules.prechecks.retry_store import PrecheckRetryStore
+
+    second_task = uuid5(NAMESPACE_URL, 'second-shop')
+    calls = []
+    def handler(request):
+        calls.append(json.loads(request.content))
+        if len(calls) == 1:
+            return httpx.Response(202, json={'task_id': str(second_task), 'status': 'running'})
+        return httpx.Response(409, json={'code': 'PRECHECK_PLATFORM_RETRY_EXHAUSTED'})
+    runner = make_runner(settings, handler)
+    runner.retry_store = PrecheckRetryStore(tmp_path / 'category.sqlite3')
+    claim = {'product_id': '12345678', 'revision': 2, 'attempts': 1}
+    previous = b'{"status":"failed","result":{"error_stage":"platform","platform_code":10004}}'
+    runner.retry_store.put(claim['product_id'], claim['revision'], str(TASK_ID),
+                           hashlib.sha256(previous).hexdigest(), previous, 'platform')
+    runner.retry_store.mark_dispatched(runner.retry_store.latest(claim['product_id'], claim['revision']))
+    context = delivery_context(2)
+    context.task_id = second_task
+    context.session_retry_supported = context.platform_retry_supported = True
+    result = {**{key: value for key, value in success_result().items() if key != 'items'},
+              'error_stage': 'session', 'safe_error_code': 'SHOP_SESSION_EXPIRED', 'platform_code': None}
+    wire = json.dumps({'status': 'failed', 'result': result, 'error_code': 'SHOP_SESSION_EXPIRED'}).encode()
+    terminal = SimpleNamespace(status='failed', result=result, error_code='SHOP_SESSION_EXPIRED')
+    runner.queue.claim_worker_result.return_value = ('claimed', claim)
+    runner.queue.defer_worker.return_value = True
+    assert runner.accept_worker_delivery(context, terminal, hashlib.sha256(wire).hexdigest(), body=wire)
+    receipt = runner.retry_store.latest(claim['product_id'], claim['revision'])
+    assert receipt.kind == 'session' and not receipt.dispatched
+    runner.queue.reset_mock()
+    runner._process_worker(claim, 'schema', '1000001535', '测试商品', None, retry_receipt=receipt)
+    runner.queue.defer_worker.assert_called_once_with(claim)
+    assert 'retry' not in calls[0]
+    runner._process_worker(claim, 'schema', '1000001535', '测试商品', None, retry_receipt=receipt)
+    assert runner.queue.complete.call_args.args[1]['issues'] == ['读取本机店铺会话未完成']
+    assert runner.retry_store.latest(claim['product_id'], claim['revision']) is None
+
+
+def test_expired_session_outside_platform_retry_keeps_existing_wait_behavior(settings, tmp_path):
+    from app.modules.prechecks.retry_store import PrecheckRetryStore
+
+    runner = make_runner(settings, lambda request: pytest.fail('unexpected request'))
+    runner.retry_store = PrecheckRetryStore(tmp_path / 'category.sqlite3')
+    claim = {'product_id': '12345678', 'revision': 2, 'attempts': 1}
+    runner.queue.claim_worker_result.return_value = ('claimed', claim)
+    runner.queue.defer_worker.return_value = True
+    context = delivery_context(2)
+    context.session_retry_supported = context.platform_retry_supported = True
+    result = {**{key: value for key, value in success_result().items() if key != 'items'},
+              'error_stage': 'session', 'safe_error_code': 'SHOP_SESSION_EXPIRED'}
+    wire = json.dumps({'status': 'failed', 'result': result, 'error_code': 'SHOP_SESSION_EXPIRED'}).encode()
+    terminal = SimpleNamespace(status='failed', result=result, error_code='SHOP_SESSION_EXPIRED')
+    assert runner.accept_worker_delivery(context, terminal, hashlib.sha256(wire).hexdigest(), body=wire)
+    runner.queue.defer_worker.assert_called_once_with(claim)
+    assert runner.retry_store.latest(claim['product_id'], claim['revision']) is None
 
 
 def test_late_and_duplicate_results_do_not_repeat_product_processing(settings):

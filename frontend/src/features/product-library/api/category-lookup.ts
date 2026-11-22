@@ -20,6 +20,7 @@ export interface CategoryAttribute {
   label: string
   required: boolean
   options: Array<{ label: string; value: string }>
+  placeholder?: string
   control: 'single' | 'multi' | 'text' | 'number' | 'measure' | 'multi_measure' | 'unknown'
   allowCustom: boolean | null
   ruleStatus: 'confirmed' | 'unknown'

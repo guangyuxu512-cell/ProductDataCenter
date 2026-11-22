@@ -55,10 +55,14 @@ def _accept(task_id: UUID, device_id: UUID, token: str, body: bytes) -> dict:
         raise HTTPException(503, "预检任务验证未完成") from None
     digest = hashlib.sha256(body).hexdigest()
     if getattr(context, "superseded", False):
-        # An identical, already-acknowledged expired-session result can be
-        # replayed after a replacement task has been assigned, but it must not
-        # overwrite the replacement's result.
-        if (terminal.status == "failed" and terminal.error_code == "SHOP_SESSION_EXPIRED"
+        # An identical acknowledged failure can be replayed after replacement,
+        # but must never overwrite the replacement's result.
+        result = terminal.result if isinstance(terminal.result, dict) else {}
+        platform_retry = (terminal.error_code == "PLATFORM_BUSINESS_REJECTED"
+                          and result.get("error_stage") == "platform"
+                          and result.get("safe_error_code") == "PLATFORM_BUSINESS_REJECTED"
+                          and result.get("platform_code") in (10004, "10004"))
+        if (terminal.status == "failed" and (terminal.error_code == "SHOP_SESSION_EXPIRED" or platform_retry)
                 and context.receipt_sha256 == digest):
             return {"task_id": str(task_id), "accepted": True}
         raise HTTPException(409, "预检结果与任务不一致")
@@ -75,7 +79,7 @@ def _accept(task_id: UUID, device_id: UUID, token: str, body: bytes) -> dict:
         raise HTTPException(503, "自动预检未启用")
     runner = PrecheckRunner(get_database_engine(), settings)
     try:
-        accepted = runner.accept_worker_delivery(context, terminal, digest)
+        accepted = runner.accept_worker_delivery(context, terminal, digest, body=body)
     except ValueError:
         raise HTTPException(409, "预检结果与任务不一致") from None
     except Exception:

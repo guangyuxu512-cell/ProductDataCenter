@@ -19,6 +19,7 @@ from app.modules.products.brand_defaults import no_brand_selection
 from app.modules.products.service import ProductService
 from .queue import PrecheckQueue, SESSION_READ_INCOMPLETE_MESSAGE
 from .group_rules import GroupRuleStore
+from .retry_store import PrecheckRetryStore, RetryStoreUnavailable
 from .service import _main_image, check_product
 from .worker_schema import WorkerSchemaResultError, read_worker_schema
 
@@ -63,6 +64,7 @@ class PrecheckRunner:
         self.central = CentralApplicationClient(settings)
         self.lookup = DouyinCategoryClient(settings)
         self.worker_precheck_enabled = settings.worker_precheck_enabled
+        self.retry_store = PrecheckRetryStore(settings.category_cache_file) if settings.category_cache_file else None
         self.stop_event = Event()
         self.thread = Thread(target=self.run, daemon=True, name="product-precheck")
 
@@ -81,7 +83,16 @@ class PrecheckRunner:
                        if getattr(self, "worker_precheck_enabled", False) and detail else None)
             if request:
                 worker_mode = True
-                self._process_worker(claim, *request)
+                store = getattr(self, "retry_store", None)
+                receipt = None
+                if store is not None:
+                    try:
+                        store.clear_older_revisions(claim["product_id"], claim["revision"])
+                        receipt = store.latest(claim["product_id"], claim["revision"])
+                    except RetryStoreUnavailable:
+                        self.queue.defer_worker(claim, unavailable=True)
+                        return
+                self._process_worker(claim, *request, retry_receipt=receipt)
                 return
             if detail and detail["product"]["source_platform"] == "douyin" and not claim["product_id"].startswith("manual:"):
                 category_id = detail.get("sourceCategoryId")
@@ -108,16 +119,52 @@ class PrecheckRunner:
             except Exception:
                 log.warning("无法保存自动预检状态；稍后将重新领取")
 
-    def _process_worker(self, claim, operation, category_id, title, image_url):
+    def _retry_failure(self, claim, receipt):
+        """Keep the last real Worker failure when bounded retry cannot continue."""
+        try:
+            result = json.loads(receipt.body).get("result")
+        except (ValueError, TypeError, AttributeError):
+            result = None
+        failure = _worker_failure(claim, _worker_failure_message(SimpleNamespace(result=result)))
+        # A Worker may resend an already acknowledged result after a network
+        # interruption.  Retain its identity so that this completed failure is
+        # recognised as the same receipt rather than rejected as a conflict.
+        failure["_worker_receipt"] = {"task_id": receipt.task_id, "sha256": receipt.digest}
+        done = self.queue.complete(claim, failure)
+        if done:
+            try:
+                self.retry_store.clear_revision(claim["product_id"], claim["revision"])
+            except RetryStoreUnavailable:
+                log.warning("无法清理已完成的预检重试回执")
+
+    def _process_worker(self, claim, operation, category_id, title, image_url, *, retry_receipt=None):
         """Submit once; the assigned Worker returns the result to this service."""
         if operation == "schema":
             schema_body = AutoSchemaBody(categoryId=category_id, title=title)
             category_id, title = schema_body.categoryId, schema_body.title
+        pending_retry = retry_receipt is not None and not retry_receipt.dispatched
+        if pending_retry and retry_receipt.attempts >= 12:
+            self._retry_failure(claim, retry_receipt)
+            return
+        retry = ({"previous_task_id": retry_receipt.task_id, "terminal_json": retry_receipt.body.decode("utf-8")}
+                 if pending_retry and retry_receipt.kind == "platform" else None)
         try:
-            self.central.submit_worker_precheck(claim, category_id, title, delivery="product",
-                                                operation=operation, image_url=image_url,
-                                                **({"require_schema_metadata": True} if operation == "schema" else {}))
+            options = {"require_schema_metadata": True} if operation == "schema" else {}
+            if retry is not None:
+                options["retry"] = retry
+            ticket = self.central.submit_worker_precheck(claim, category_id, title, delivery="product",
+                                                         operation=operation, image_url=image_url, **options)
         except CentralConnectionError as error:
+            if retry_receipt is not None and error.reason in {"platform_retry_exhausted", "idempotency_conflict"}:
+                self._retry_failure(claim, retry_receipt)
+                return
+            if pending_retry:
+                try:
+                    self.retry_store.record_attempt(retry_receipt)
+                except RetryStoreUnavailable:
+                    pass
+                self.queue.defer_worker(claim, unavailable=True)
+                return
             if error.reason == "upstream_unavailable":
                 # An unavailable device or service is not an active check.
                 # Back off instead of redispatching every five seconds.
@@ -130,9 +177,25 @@ class PrecheckRunner:
                            "invalid_response": "预检服务返回无效结果"}.get(error.reason, "预检服务连接不可用")
                 self.queue.complete(claim, _worker_failure(claim, message))
             return
+        if pending_retry and str(ticket.task_id) == retry_receipt.task_id:
+            # Worker acknowledges the original result only after our response;
+            # the old task is not a newly dispatched retry while that is pending.
+            try:
+                self.retry_store.record_attempt(retry_receipt)
+            except RetryStoreUnavailable:
+                self.queue.defer_worker(claim, unavailable=True)
+                return
+            self.queue.defer_worker(claim)
+            return
         self.queue.wait_for_worker(claim)
+        if pending_retry:
+            try:
+                self.retry_store.mark_dispatched(retry_receipt)
+            except RetryStoreUnavailable:
+                # Re-submitting the same proof is idempotent at the center.
+                log.warning("无法记录预检重试派发状态，将沿用幂等恢复")
 
-    def accept_worker_delivery(self, context, terminal, digest: str) -> bool:
+    def accept_worker_delivery(self, context, terminal, digest: str, body: bytes | None = None) -> bool:
         """Apply one authenticated Worker result to its matching product revision."""
         result = terminal.result
         expected = {"kind": "douyin.category_schema", "category_id": context.category_id,
@@ -157,7 +220,31 @@ class PrecheckRunner:
                 and terminal.error_code == "SHOP_SESSION_EXPIRED" and isinstance(result, dict)
                 and result.get("error_stage") == "session"
                 and result.get("safe_error_code") == "SHOP_SESSION_EXPIRED")
-            if explicit_expiry:
+            platform_rejection = (getattr(context, "platform_retry_supported", False) and terminal.status == "failed"
+                and getattr(terminal, "error_code", None) == "PLATFORM_BUSINESS_REJECTED" and isinstance(result, dict)
+                and result.get("error_stage") == "platform"
+                and result.get("safe_error_code") == "PLATFORM_BUSINESS_REJECTED"
+                and result.get("platform_code") in (10004, "10004"))
+            store = getattr(self, "retry_store", None)
+            durable_retry = False
+            expiry_in_platform_chain = False
+            if store is not None and explicit_expiry and getattr(context, "platform_retry_supported", False):
+                try:
+                    expiry_in_platform_chain = store.latest(context.product_id, context.revision) is not None
+                except RetryStoreUnavailable:
+                    pass
+            if (store is not None and body is not None and getattr(context, "platform_retry_supported", False)
+                    and (platform_rejection or expiry_in_platform_chain)):
+                try:
+                    store.put(context.product_id, context.revision, str(context.task_id), digest, body,
+                              "platform" if platform_rejection else "session")
+                    durable_retry = True
+                except RetryStoreUnavailable:
+                    # Never acknowledge a retry that has not been saved.
+                    if platform_rejection:
+                        self._complete_worker_delivery(context, terminal, claim, receipt)
+                        return True
+            if explicit_expiry or durable_retry:
                 if not self.queue.defer_worker(claim):
                     raise RuntimeError("precheck changed while waiting for another shop")
             else:
@@ -172,6 +259,12 @@ class PrecheckRunner:
             value["_worker_receipt"] = receipt
             if not self.queue.complete(claim, value):
                 raise RuntimeError("precheck changed while saving")
+            store = getattr(self, "retry_store", None)
+            if store is not None:
+                try:
+                    store.clear_revision(claim["product_id"], claim["revision"])
+                except RetryStoreUnavailable:
+                    log.warning("无法清理已完成的预检重试回执")
 
         detail = self.service.repository.detail(claim["product_id"])
         current = _worker_request(claim["product_id"], detail, self.service.repository) if detail else None

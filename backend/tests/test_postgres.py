@@ -1732,6 +1732,101 @@ def test_expired_shop_defers_real_queue_then_another_shop_completes(engine, monk
             conn.execute(text("DELETE FROM products WHERE product_id=:id"), {"id": product_id})
 
 
+def test_platform_retry_survives_restart_and_old_receipt_cannot_overwrite(engine, monkeypatch, tmp_path):
+    """Real product queue and private SQLite; central and Worker are synthetic."""
+    import hashlib
+    from types import SimpleNamespace
+    from uuid import uuid4
+    from fastapi.testclient import TestClient
+    from app.main import create_application
+    from app.modules.prechecks import worker_delivery
+    from app.modules.prechecks.queue import PrecheckQueue
+    from app.modules.prechecks.runner import PrecheckRunner
+
+    product_id = '22345679'
+    task_a, task_b, device_id = uuid4(), uuid4(), uuid4()
+    queue = PrecheckQueue(engine)
+    with engine.begin() as conn:
+        conn.execute(text("""INSERT INTO products(product_id,source_platform,source_product_id,title,
+            shop_name,category_path,current_price_min,current_price_max,captured_at,title_status,uu_json)
+            VALUES (:id,'douyin',:id,'测试商品','测试店','家居/厨房',9.9,9.9,now(),
+                    '商品库已修改','{\"goodsInfo\":{\"catId1\":\"100\",\"catId2\":\"200\",\"catId3\":\"300\"}}')"""),
+            {'id': product_id})
+        conn.execute(text("""INSERT INTO product_images(product_id,image_type,sort_order,rel_path,source_url)
+            VALUES (:id,'main',0,'','https://fixture.invalid/main.png')"""), {'id': product_id})
+        conn.execute(text("""INSERT INTO product_skus(product_id,sku_id,sku_name,current_price,sort_order)
+            VALUES (:id,'sku-1','白色',9.9,0)"""), {'id': product_id})
+    try:
+        revision = queue.results([product_id])[0]['revision']
+        next(item for item in queue.claim(100) if item['product_id'] == product_id)
+        contexts = {task: SimpleNamespace(task_id=task, device_id=device_id, product_id=product_id,
+            revision=revision, category_id='300', local_shop_id=local, platform_shop_id=shop,
+            session_retry_supported=True, platform_retry_supported=True, superseded=False)
+            for task, local, shop in [(task_a, 'local-a', 'shop-a'), (task_b, 'local-b', 'shop-b')]}
+        settings = Settings(_env_file=None, auto_precheck_enabled=True, worker_precheck_enabled=True,
+                            category_cache_file=tmp_path / 'category.sqlite3')
+        submissions = []
+        class Central:
+            def __init__(self, settings): pass
+            def worker_delivery_context(self, actual_task, actual_device, token):
+                assert actual_device == device_id and token == 'ccw_test'
+                return contexts[actual_task]
+            def submit_worker_precheck(self, claim, category, title, **options):
+                submissions.append(options)
+                return SimpleNamespace(task_id=task_a if len(submissions) == 1 else task_b)
+
+        central = Central(settings)
+        runner = PrecheckRunner(engine, settings)
+        runner.central = central
+        monkeypatch.setattr(worker_delivery, 'get_settings', lambda: settings)
+        monkeypatch.setattr(worker_delivery, 'get_database_engine', lambda: engine)
+        monkeypatch.setattr(worker_delivery, 'CentralApplicationClient', lambda _: central)
+        monkeypatch.setattr(worker_delivery, 'PrecheckRunner', lambda *_: runner)
+        def result(local, shop):
+            return {'kind': 'douyin.category_schema', 'category_id': '300', 'device_id': str(device_id),
+                    'local_shop_id': local, 'platform_shop_id': shop, 'http_status': 200}
+        failed = {'status': 'failed', 'result': {**result('local-a', 'shop-a'), 'platform_code': 10004,
+                  'error_stage': 'platform', 'safe_error_code': 'PLATFORM_BUSINESS_REJECTED'},
+                  'error_code': 'PLATFORM_BUSINESS_REJECTED', 'error_message': 'safe'}
+        succeeded = {'status': 'success', 'result': {**result('local-b', 'shop-b'), 'platform_code': 0, 'items': []},
+                     'error_code': None, 'error_message': None}
+        failed_wire = json.dumps(failed, ensure_ascii=False, indent=2).encode()
+        success_wire = json.dumps(succeeded, separators=(',', ':')).encode()
+        headers = {'Authorization': 'Bearer ccw_test', 'X-Device-ID': str(device_id)}
+        with TestClient(create_application()) as client:
+            response = client.post(f'/api/v1/worker-precheck-results/{task_a}', content=failed_wire, headers=headers)
+            assert response.status_code == 200 and response.json()['accepted'] is True
+            assert queue.results([product_id])[0]['state'] == 'pending'
+            assert runner.retry_store.latest(product_id, revision).body == failed_wire
+
+            # A new runner represents a process restart; the exact proof survives.
+            runner = PrecheckRunner(engine, settings)
+            runner.central = central
+            for expected in ('pending', 'running'):
+                with engine.begin() as conn:
+                    conn.execute(text('UPDATE product_prechecks SET available_at=now() WHERE product_id=:id'), {'id': product_id})
+                claim = next(item for item in queue.claim(100) if item['product_id'] == product_id)
+                runner.process(claim)
+                assert queue.results([product_id])[0]['state'] == expected
+            assert submissions[0]['retry']['terminal_json'].encode() == failed_wire
+            assert submissions[1]['retry']['terminal_json'].encode() == failed_wire
+            assert runner.retry_store.latest(product_id, revision).dispatched
+
+            contexts[task_a].superseded = True
+            contexts[task_a].receipt_sha256 = hashlib.sha256(failed_wire).hexdigest()
+            assert client.post(f'/api/v1/worker-precheck-results/{task_a}', content=failed_wire, headers=headers).status_code == 200
+            assert queue.results([product_id])[0]['state'] == 'running'
+            assert client.post(f'/api/v1/worker-precheck-results/{task_b}', content=success_wire, headers=headers).status_code == 200
+            final = queue.results([product_id])[0]
+            assert final['state'] == 'done' and final['result']['status'] == 'ready'
+            assert runner.retry_store.latest(product_id, revision) is None
+            assert client.post(f'/api/v1/worker-precheck-results/{task_a}', content=failed_wire, headers=headers).status_code == 200
+            assert queue.results([product_id])[0]['result'] == final['result']
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text('DELETE FROM products WHERE product_id=:id'), {'id': product_id})
+
+
 def test_one_time_owned_image_migration_is_atomic_and_idempotent(engine):
     import hashlib
     from app.modules.product_images.migrate_urls import migrate
