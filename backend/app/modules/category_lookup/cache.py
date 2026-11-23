@@ -11,7 +11,7 @@ class CacheUnavailable(Exception):
     pass
 
 
-SCHEMA_FORMAT_VERSION = 4
+SCHEMA_FORMAT_VERSION = 5
 # Keep old partial trees untouched so rollback can still read its own format.
 TREE_CACHE_KIND = "tree_complete_v2"
 
@@ -71,7 +71,8 @@ class CategoryCache:
             value = json.loads(row[0]) if row else None
             if kind != "schema" or value is None:
                 return value
-            # Older rows discarded nested material options or picture rules.
+            # Older rows discarded nested material options, picture rules or
+            # the per-unit validation needed by supported measure controls.
             # Treat each as one miss; a successful refreshed schema replaces
             # it and normal persistent caching resumes.
             if (not isinstance(value, dict) or value.get("formatVersion") != SCHEMA_FORMAT_VERSION

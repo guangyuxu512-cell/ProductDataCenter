@@ -69,6 +69,47 @@ def real_fields(category):
     return {item["id"]: Attribute.model_validate(item) for item in normalize_fields(raw)}
 
 
+def test_legacy_warm_patch_unknown_unit_constraints_are_not_invented():
+    """The old Worker preserved only the presence of unit-specific rules."""
+    path = Path(__file__).parent / "fixtures/douyin-schema-warm-patch-1000009182.json"
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    field = Attribute.model_validate(normalize_fields([raw])[0])
+    assert field.required is False and field.control == "unknown"
+    assert _attribute_problem(field, []) is None
+    assert _attribute_problem(field, [{"valueId": "0", "name": "30天"}]) == "__unverified__"
+
+
+def test_warm_patch_shelf_life_uses_platform_unit_ranges_and_optional_parent():
+    path = Path(__file__).parent / "fixtures/douyin-schema-warm-patch-1000009182.json"
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    # The formal device's raw response supplies these per-unit ranges; the
+    # earlier Worker projected them only as a presence marker.
+    module = raw["additions"]["measure_templates"][0]["value_modules"][0]
+    module["validate_rule"]["unit_rules"] = [
+        {"unit_id": 6, "min": 1, "max": 1825},
+        {"unit_id": 7, "min": 0.033, "max": 60.833},
+        {"unit_id": 10, "min": 0.003, "max": 5.069},
+    ]
+    field = Attribute.model_validate(normalize_fields([raw])[0])
+    assert field.required is False and field.control == "measure" and field.ruleStatus == "confirmed"
+    template = field.measureTemplates[0]
+    assert [(u.label, u.value) for u in template.modules[0].units] == [
+        ("天", "6"), ("月", "7"), ("年", "10"), ("个月", "242")]
+    assert _attribute_problem(field, []) is None
+    for value in ("1天", "1825天", "0.033月", "60.833月", "0.003年", "5.069年"):
+        assert measure_valid(value, [template]) is True
+        assert _attribute_problem(field, [{"valueId": "0", "name": value}]) is None
+    for value in ("0天", "1825.001天", "0.032月", "60.834月", "0.002年", "5.070年", "30"):
+        assert measure_valid(value, [template]) is False
+    # The platform returned the unit but not its unit-specific range.
+    assert measure_valid("1个月", [template]) is None
+    assert _attribute_problem(field, [{"valueId": "0", "name": "1个月"}]) == "__unverified__"
+    module["validate_rule"]["unit_rules"].append({"unit_id": 6, "min": 2, "max": 10})
+    assert normalize_fields([raw])[0]["control"] == "unknown"
+    module["validate_rule"]["unit_rules"] = [{"unit_id": 6}]
+    assert normalize_fields([raw])[0]["control"] == "unknown"
+
+
 def test_real_measure_templates_and_plain_text_are_distinct():
     storage = real_fields("1000005146")
     toy = real_fields("1000001535")

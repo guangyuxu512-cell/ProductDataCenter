@@ -86,6 +86,7 @@ class CentralApplicationClient:
                                full_category_tree: bool = False,
                                require_schema_metadata: bool = False,
                                require_schema_hints: bool = False,
+                               require_schema_unit_rules: bool = False,
                                retry: dict | None = None) -> CentralWorkerPrecheckTicket:
         body = {"kind": "douyin.category_schema",
                 "context": {"product_id": claim["product_id"], "revision": claim["revision"],
@@ -105,6 +106,10 @@ class CentralApplicationClient:
             if operation != "schema":
                 raise ValueError("require_schema_hints is only valid for schema lookups")
             body["input"]["require_schema_hints"] = True
+        if require_schema_unit_rules:
+            if operation != "schema":
+                raise ValueError("require_schema_unit_rules is only valid for schema lookups")
+            body["input"]["require_schema_unit_rules"] = True
         if image_url is not None:
             body["input"]["image_url"] = image_url
         if shop_id is not None:

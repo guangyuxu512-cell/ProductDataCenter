@@ -34,7 +34,8 @@ def normalize_multi_values(field, values):
     return [value for value in result if not ((key := (value["valueId"], value["name"])) in seen or seen.add(key))]
 
 
-def measure_valid(value: str, templates) -> bool:
+def measure_valid(value: str, templates) -> bool | None:
+    uncertain = False
     for template in templates:
         patterns = []
         for index, module in enumerate(template.modules):
@@ -48,6 +49,7 @@ def measure_valid(value: str, templates) -> bool:
         if not match:
             continue
         valid = True
+        unknown_unit_rule = False
         has_number = False
         for index, module in enumerate(template.modules):
             number = match.group(f"n{index}")
@@ -68,12 +70,28 @@ def measure_valid(value: str, templates) -> bool:
                     or (module.precision is not None and digits > module.precision)):
                     valid = False
                     break
+                rules = getattr(module, "unitRules", None)
+                if rules is not None:
+                    unit_ids = {option.value for option in module.units if option.label == unit}
+                    matching = [item for item in rules if len(unit_ids) == 1 and item.unitId in unit_ids]
+                    if len(matching) != 1:
+                        # The platform supplied a unit but no corresponding
+                        # range; preserve it without declaring it valid.
+                        unknown_unit_rule = True
+                    else:
+                        current = matching[0]
+                        if ((current.minimum is not None and decimal < Decimal(str(current.minimum)))
+                                or (current.maximum is not None and decimal > Decimal(str(current.maximum)))):
+                            valid = False
+                            break
             except InvalidOperation:
                 valid = False
                 break
         if valid and has_number:
-            return True
-    return False
+            if not unknown_unit_rule:
+                return True
+            uncertain = True
+    return None if uncertain else False
 
 
 def multi_measure_valid(value: str, rule, options=()) -> bool | None:

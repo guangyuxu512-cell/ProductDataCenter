@@ -1,4 +1,5 @@
 """Category definitions returned by the authorized local Worker."""
+import math
 import re
 from uuid import UUID
 
@@ -123,9 +124,8 @@ def normalize_measure_templates(raw) -> list[dict]:
             rule = module.get("validate_rule")
             if not isinstance(rule, dict) or rule.get("data_type") not in {"float", "int"}:
                 return []
-            # Unknown linkage or per-unit validation must not be treated as
-            # validated until its platform semantics have been implemented.
-            if module.get("unit_linkage") not in (None, {}) or rule.get("unit_rules") not in (None, []):
+            # Unknown linkage must not be treated as validated.
+            if module.get("unit_linkage") not in (None, {}):
                 return []
             units = module.get("unit_options")
             if not isinstance(units, list):
@@ -139,13 +139,34 @@ def normalize_measure_templates(raw) -> list[dict]:
                     for value in (minimum, maximum))
                     or (precision is not None and (not isinstance(precision, int) or isinstance(precision, bool) or precision < 0))):
                 return []
+            unit_rules = rule.get("unit_rules")
+            normalized_rules = None
+            if unit_rules not in (None, []):
+                if not isinstance(unit_rules, list):
+                    return []
+                normalized_rules = []
+                unit_ids = {str(unit["value"]) for unit in units}
+                seen = set()
+                for item in unit_rules:
+                    if (not isinstance(item, dict) or set(item) != {"unit_id", "min", "max"}
+                            or type(item.get("unit_id")) is not int or item["unit_id"] <= 0):
+                        return []
+                    unit_id = str(item["unit_id"])
+                    low, high = item.get("min"), item.get("max")
+                    if (unit_id not in unit_ids or unit_id in seen
+                            or any(value is not None and (not isinstance(value, (int, float))
+                                   or isinstance(value, bool) or not math.isfinite(value)) for value in (low, high))
+                            or (low is not None and high is not None and low > high)):
+                        return []
+                    seen.add(unit_id)
+                    normalized_rules.append({"unitId": unit_id, "minimum": low, "maximum": high})
             modules.append({"id": str(module.get("module_id") or ""), "prefix": str(module.get("prefix") or ""),
                             "suffix": str(module.get("suffix") or ""), "required": module.get("value_required") is True,
                             "requiredTips": str(module.get("required_tips") or ""),
                             "placeholder": str(module.get("module_shading_words") or ""),
                             "units": [{"label": unit["label"], "value": str(unit["value"])} for unit in units],
                             "dataType": rule["data_type"], "minimum": minimum, "maximum": maximum,
-                            "precision": precision})
+                            "precision": precision, "unitRules": normalized_rules})
         if not modules:
             return []
         templates.append({"id": str(template.get("template_id") or ""),
@@ -181,6 +202,10 @@ def normalize_multi_measure(raw) -> dict | None:
             or any(not unit["label"].strip() for unit in normalized[0]["modules"][0]["units"])):
         return None
     measure = normalized[0]["modules"][0]
+    # Multi-value composition uses a separate contract that does not carry
+    # per-unit ranges. Keep such a rule unknown rather than dropping them.
+    if measure["unitRules"] is not None:
+        return None
     return {key: measure[key] for key in ("units", "minimum", "maximum", "precision", "dataType")}
 
 

@@ -1760,6 +1760,76 @@ test('真实玩具类目的尺寸和年龄旧编码保存重开', async ({ page 
   await expect(dialog.getByText('平台规则待核对，原值已保留')).toHaveCount(0)
 })
 
+test('真实保暖贴保质期非必填，可选择单位并保存重开', async ({ page }) => {
+  await fixtures(page)
+  let version = 'a'.repeat(64)
+  let payload: ProductPatch | null = null
+  let sourceAttributes: Array<{ id: string; name: string; values: string[];
+    valueItems: Array<{ valueId: string; name: string }> }> = []
+  await page.route('**/api/v1/capabilities', (route) => route.fulfill({ json: {
+    groupWrites: true, export: true, productEdit: true, importProducts: false, categoryLookup: true,
+  } }))
+  await page.route(`**/api/v1/products/${firstId}/edit`, (route) => route.fulfill({ json: {
+    version, specImageGroup: '规格', specImages: [{ id: '11', name: '默认', url: '' }],
+    specGroups: [{ index: 0, name: '规格', movable: false, values: [{ id: '11', name: '默认', url: '' }] }],
+    skus: [{ skuId: 'sku-1', specIds: ['11'], price: '19.99', stock: 9, enabled: true, merchantCode: '' }],
+  } }))
+  await page.route(`**/api/v1/products/${firstId}`, (route) => {
+    if (route.request().method() === 'PATCH') {
+      payload = route.request().postDataJSON() as ProductPatch
+      for (const item of payload.attributes ?? []) {
+        sourceAttributes = sourceAttributes.filter((attribute) => attribute.id !== item.id)
+        if (item.values.length) sourceAttributes.push({ id: item.id, name: item.name,
+          values: item.values.map((value) => value.name), valueItems: item.values.map((value) => ({ ...value })) })
+      }
+      version = 'b'.repeat(64)
+      return route.fulfill({ json: { version } })
+    }
+    return route.fulfill({ json: { product: product(firstId), sourceCategoryId: '1000009182', sourceAttributes,
+      targetCategory: [], targetAttributes: [],
+      skus: [{ sku_id: 'sku-1', sku_name: '规格: 默认', current_price: '19.99', image_rel_path: '', sort_order: 0 }],
+      images: [{ image_type: 'main', sort_order: 0, rel_path: '', source_url: image }] } })
+  })
+  await page.route('**/api/v1/category-lookup/schema/auto', (route) => route.fulfill({ json: {
+    shopId: '00000000-0000-4000-8000-000000000111', categoryId: '1000009182', attributes: [{
+      id: '2988', label: '保质期', required: false, control: 'measure', allowCustom: false,
+      ruleStatus: 'confirmed', options: [], measureTemplates: [{ id: '182', name: '天-月-年', modules: [{
+        id: '432', prefix: '', suffix: '', required: true, requiredTips: '该项为必填，请输入', placeholder: '请输入',
+        dataType: 'float', minimum: null, maximum: null, precision: 3,
+        units: [{ label: '天', value: '6' }, { label: '月', value: '7' },
+          { label: '年', value: '10' }, { label: '个月', value: '242' }],
+        unitRules: [{ unitId: '6', minimum: 1, maximum: 1825 },
+          { unitId: '7', minimum: 0.033, maximum: 60.833 }, { unitId: '10', minimum: 0.003, maximum: 5.069 }],
+      }] }],
+    }],
+  } }))
+  await page.goto('/#/products')
+  await page.getByRole('button', { name: '编辑', exact: true }).first().click()
+  let dialog = page.getByRole('dialog')
+  await dialog.getByRole('tab', { name: '商品属性' }).click()
+  let field = dialog.locator('[data-precheck-field="2988"]')
+  await expect(field).toContainText('保质期')
+  await expect(field.locator('.n-form-item-label__asterisk')).toHaveCount(0)
+  await expect(dialog.getByText('保质期未填写')).toHaveCount(0)
+  await field.locator('.n-base-selection').click()
+  for (const label of ['天', '月', '年', '个月']) await expect(page.getByText(label, { exact: true }).last()).toBeVisible()
+  await page.getByText('天', { exact: true }).last().click()
+  await dialog.getByRole('textbox', { name: '保质期 1' }).fill('0')
+  await expect(dialog.getByText(/保质期格式无效/u)).toBeVisible()
+  await dialog.getByRole('textbox', { name: '保质期 1' }).fill('30')
+  await expect(dialog.getByText(/保质期格式无效/u)).toHaveCount(0)
+  await dialog.getByRole('button', { name: '保存', exact: true }).click()
+  await expect.poll(() => payload?.attributes?.find((item) => item.id === '2988')?.values[0]?.name).toBe('30天')
+  await dialog.getByRole('button', { name: '关闭', exact: true }).click()
+  await page.reload()
+  await page.getByRole('button', { name: '编辑', exact: true }).first().click()
+  dialog = page.getByRole('dialog')
+  await dialog.getByRole('tab', { name: '商品属性' }).click()
+  field = dialog.locator('[data-precheck-field="2988"]')
+  await expect(dialog.getByRole('textbox', { name: '保质期 1' })).toHaveValue('30')
+  await expect(field.locator('.n-base-selection')).toContainText('天')
+})
+
 test('主图拖拽只改草稿，保存读回一致且图片预览 ESC 只关最上层', async ({ page }) => {
   await fixtures(page)
   const urls = ['https://example.test/a.svg', 'https://example.test/b.svg', 'https://example.test/c.svg']
