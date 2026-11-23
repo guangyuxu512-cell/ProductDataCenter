@@ -76,6 +76,7 @@ export interface AiWorkflowState {
   stageGroupName: string
   status: 'pending' | 'running' | 'paused' | 'routing' | 'manual' | 'completed' | 'conflict' | 'excluded' | 'untracked'
   participation?: 'active' | 'excluded'
+  hasStageRecord?: boolean
   maxFailures?: number
   autoRoutingEnabled?: boolean
   failureCount: number

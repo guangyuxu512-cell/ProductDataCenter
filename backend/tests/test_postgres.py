@@ -397,6 +397,10 @@ def test_ai_workflow_api_respects_group_scope_and_listing_exclusion(engine, tmp_
     try:
         with patch("app.core.security.access.get_settings", return_value=settings), \
              patch("app.modules.ai_workflow.api._service", return_value=workflow), TestClient(app) as client:
+            before = client.post("/api/v1/ai-workflow/query", json={"productIds": [product, listing_product]}).json()["items"]
+            initial = {item["productId"]: item for item in before}
+            assert initial[product]["status"] == "pending" and initial[product]["hasStageRecord"] is False
+            assert initial[listing_product]["status"] == "excluded" and initial[listing_product]["hasStageRecord"] is False
             claim = {"productId": product, "groupId": source, "attemptId": str(uuid4())}
             assert client.post("/api/v1/ai-workflow/claim", json=claim).status_code == 200
             failure = {**claim, "outcome": "failed", "reason": "缺少品牌"}
@@ -407,6 +411,7 @@ def test_ai_workflow_api_respects_group_scope_and_listing_exclusion(engine, tmp_
             items = client.post("/api/v1/ai-workflow/query", json={"productIds": [product, listing_product]}).json()["items"]
             by_id = {item["productId"]: item for item in items}
             assert by_id[product]["failureCount"] == 1
+            assert by_id[product]["hasStageRecord"] is True
             assert by_id[listing_product]["status"] == "excluded"
             assert by_id[listing_product]["participation"] == "excluded"
         limited = Principal("limited", principal.permissions, frozenset({source}))
@@ -449,6 +454,7 @@ def test_ai_workflow_completion_fences_saved_version_and_keeps_listing_separate(
         assert done["status"] == "pending" and done["failureCount"] == 0
         state = service.query([product], MASTER)[0]
         assert state["status"] == "excluded" and state["participation"] == "excluded"
+        assert state["hasStageRecord"] is True
         assert any(event["type"] == "completed" for event in state["history"])
         with engine.connect() as conn:
             assert conn.execute(text("SELECT group_id::text FROM products WHERE product_id=:id"), {"id": product}).scalar_one() == listing
@@ -457,6 +463,47 @@ def test_ai_workflow_completion_fences_saved_version_and_keeps_listing_separate(
             conn.execute(text("DELETE FROM products WHERE product_id=:id"), {"id": product})
             conn.execute(text("DELETE FROM product_groups WHERE group_id::text=ANY(CAST(:ids AS text[]))"),
                          {"ids": [source, manual, listing]})
+
+
+def test_ai_workflow_unrecorded_stage_keeps_previous_history(engine, tmp_path):
+    from uuid import uuid4
+    from app.core.security.scoped_tokens import MASTER
+    from app.modules.ai_workflow.service import WorkflowService
+    from app.modules.ai_workflow.store import WorkflowConfig, WorkflowStore
+
+    repo = ProductRepository(engine)
+    products = ProductService(repo, Settings(_env_file=None))
+    label = uuid4().hex[:8]
+    source = str(products.save_group("来源" + label)["group"]["groupId"])
+    other = str(products.save_group("下一环节" + label)["group"]["groupId"])
+    manual = str(products.save_group("人工" + label)["group"]["groupId"])
+    product = repo.create_manual("环节状态测试", group_id=source)
+    store = WorkflowStore(tmp_path / "unrecorded-stage.sqlite3")
+    store.save_config(WorkflowConfig(enabled=True, manualGroupId=manual))
+    workflow = WorkflowService(engine, store)
+    try:
+        attempt = str(uuid4())
+        workflow.claim(product, source, attempt, MASTER)
+        workflow.finish(product, attempt, "failed", "测试失败", None, MASTER)
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE products SET group_id=CAST(:group_id AS uuid) WHERE product_id=:id"),
+                         {"group_id": other, "id": product})
+        state = workflow.query([product], MASTER)[0]
+        assert state["status"] == "pending" and state["hasStageRecord"] is False
+        assert state["failureCount"] == 0 and any(event["reason"] == "测试失败" for event in state["history"])
+        assert store.read([product])[product]["stageGroupId"] == source  # Query is read-only.
+        next_attempt = str(uuid4())
+        claimed = workflow.claim(product, other, next_attempt, MASTER)
+        assert workflow.query([product], MASTER)[0]["hasStageRecord"] is True
+        workflow.finish(product, next_attempt, "completed", "", source, MASTER, claimed["version"])
+        advanced = workflow.query([product], MASTER)[0]
+        assert advanced["status"] == "pending" and advanced["hasStageRecord"] is True
+        assert advanced["failureCount"] == 0 and any(event["type"] == "completed" for event in advanced["history"])
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM products WHERE product_id=:id"), {"id": product})
+            conn.execute(text("DELETE FROM product_groups WHERE group_id::text=ANY(CAST(:ids AS text[]))"),
+                         {"ids": [source, other, manual]})
 
 
 def test_ai_workflow_excluding_running_group_keeps_failure_without_moving(engine, tmp_path):

@@ -384,11 +384,13 @@ function renderAiStatus(id: string) {
     : item.status === 'running' ? 'running' : item.status === 'completed' ? 'ready' : 'idle'
   const excluded = item.participation === 'excluded' && item.status !== 'excluded' ? '（已排除）' : ''
   const failures = item.failureCount ? ` · ${item.failureCount}${item.maxFailures ? `/${item.maxFailures}` : '次'}` : ''
-  const label = `AI ${labels[item.status]}${excluded}${failures}`
-  const button = h('button', { type: 'button', class: ['product-library-precheck', `product-library-precheck--${tone}`],
+  const statusLabel = item.status === 'pending' && item.hasStageRecord === false ? '暂无记录' : labels[item.status]
+  const label = `AI ${statusLabel}${excluded}${failures}`
+  const button = h('button', { type: 'button', class: ['product-library-precheck', 'product-library-ai-status', `product-library-precheck--${tone}`],
     'aria-label': `${id} ${label}`, onClick: () => { aiDetailId.value = id } }, [h('span', label)])
   return h(NTooltip, { placement: 'top-start' }, { trigger: () => button,
-    default: () => [`原分组：${item.stageGroupName}`, item.failureReason, item.routingError].filter(Boolean).join('；') })
+    default: () => [item.hasStageRecord === false ? '当前环节没有本流程的记录，不代表商品以前未处理' : `原分组：${item.stageGroupName}`,
+      item.failureReason, item.routingError].filter(Boolean).join('；') })
 }
 
 function productSaved(id: string, revision?: number | null) {
@@ -399,23 +401,25 @@ function productSaved(id: string, revision?: number | null) {
 }
 
 const columns = computed<DataTableColumns<ProductRow>>(() => [
-  { type: 'selection', width: 44, fixed: 'left' },
-  { title: '商品信息', key: 'title', width: 380, fixed: 'left', render: (row) => h(ProductInfoCell, {
+  { type: 'selection', width: 40, fixed: 'left' },
+  { title: '商品信息', key: 'title', width: 260, fixed: 'left', render: (row) => h(ProductInfoCell, {
     title: row.title, productId: row.source_product_id || row.product_id, imageUrl: row.main_image_url, density: 'compact',
   }, { 'id-after': () => [capabilities.data.value?.autoPrecheck ? renderPrecheckStatus(row.product_id) : null,
     renderListingStatus(row.product_id)] }) },
-  { title: '来源平台', key: 'source_platform', width: 110, align: 'center', render: (row) => {
+  { title: '来源平台', key: 'source_platform', width: 82, align: 'center', render: (row) => {
     const code = platformCode(row.source_platform)
     if (code === 'jushuitan') return '聚水潭'
     return code ? h(PlatformDisplay, { code }) : (row.source_platform || '—')
   } },
-  { title: '分组', key: 'group_name', width: 130, align: 'center', render: (row) => row.group_name || '未分组' },
-  { title: 'AI处理状态', key: 'ai_workflow', width: 160, align: 'center', render: (row) => renderAiStatus(row.product_id) },
-  { title: '店铺', key: 'shop_name', width: 140, align: 'center', ellipsis: { tooltip: true } },
-  { title: '类目', key: 'category_path', width: 260, align: 'center', render: (row) => h(NEllipsis, { tooltip: true, lineClamp: 2 }, () => categoryPath(row)) },
-  { title: '当前价格', key: 'price', width: 120, align: 'center', render: (row) => priceRange(row) },
-  { title: '采集时间', key: 'captured_at', width: 176, align: 'center', render: (row) => capturedTime(row.captured_at) },
-  { title: '操作', key: 'actions', width: 170, fixed: 'right', align: 'center', render: (row) => h('div', { class: 'product-library-actions' }, [
+  { title: '分组', key: 'group_name', width: 86, align: 'center',
+    render: (row) => h(NEllipsis, { tooltip: true, lineClamp: 2 }, () => row.group_name || '未分组') },
+  { title: 'AI处理状态', key: 'ai_workflow', width: 100, align: 'center', render: (row) => renderAiStatus(row.product_id) },
+  { title: '来源店铺', key: 'shop_name', width: 82, align: 'center', ellipsis: { tooltip: true },
+    render: (row) => row.shop_name?.trim() || '未采集' },
+  { title: '类目', key: 'category_path', width: 110, align: 'center', render: (row) => h(NEllipsis, { tooltip: true, lineClamp: 2 }, () => categoryPath(row)) },
+  { title: '当前价格', key: 'price', width: 100, align: 'center', render: (row) => priceRange(row) },
+  { title: '采集时间', key: 'captured_at', width: 152, align: 'center', render: (row) => capturedTime(row.captured_at) },
+  { title: '操作', key: 'actions', width: 118, fixed: 'right', align: 'center', render: (row) => h('div', { class: 'product-library-actions' }, [
     h(AppButton, { tone: 'link', size: 'small', onClick: () => { detailId.value = row.product_id } }, () => '编辑'),
     h(AppButton, { tone: 'link', size: 'small', disabled: busy.value, onClick: () => download([row.product_id]) }, () => '导出'),
     h(AppButton, { tone: 'link', size: 'small', disabled: busy.value || !capabilities.data.value?.productEdit,
@@ -463,10 +467,10 @@ const columns = computed<DataTableColumns<ProductRow>>(() => [
           <AppButton size="small" :disabled="busy" @click="refresh">刷新</AppButton>
         </template>
       </TableToolbar>
-      <DataTable :columns="columns" :data="rows" :loading="list.isFetching.value && (!(silentGroupRefresh || backgroundRefreshing) || list.isPlaceholderData.value)"
+      <DataTable class="product-library-table" :columns="columns" :data="rows" :loading="list.isFetching.value && (!(silentGroupRefresh || backgroundRefreshing) || list.isPlaceholderData.value)"
         :inert="(list.isFetching.value && (!(silentGroupRefresh || backgroundRefreshing) || list.isPlaceholderData.value)) || undefined"
         :error="list.error.value && !list.data.value ? errorText(list.error.value) : null" :row-key="(row: ProductRow) => row.product_id"
-        :checked-row-keys="selected" :scroll-x="1770" viewport="fill" appearance="list" show-header-when-empty
+        :checked-row-keys="selected" :scroll-x="1130" viewport="fill" appearance="list" show-header-when-empty
         empty-description="暂无商品" @update:checked-row-keys="selected = $event.map(String)" @retry="refresh" />
       <PaginationBar :inert="(list.isFetching.value && (!(silentGroupRefresh || backgroundRefreshing) || list.isPlaceholderData.value)) || undefined" :page="filters.page" :page-size="filters.pageSize" :item-count="total" density="compact"
         @update:page="filters.page = $event" @update:page-size="filters.pageSize = $event; filters.page = 1" />
@@ -519,6 +523,13 @@ const columns = computed<DataTableColumns<ProductRow>>(() => [
   gap: var(--space-3);
   white-space: nowrap;
 }
+.product-library-table :deep(.n-data-table-th),
+.product-library-table :deep(.n-data-table-td) { padding-left:var(--space-2); padding-right:var(--space-2); }
+.product-library-table :deep(.product-library-actions) { gap:var(--space-1); }
+.product-library-table :deep(.product-info-cell__id) { flex-wrap:wrap; }
+.product-library-table :deep(.product-info-cell__status:not(:empty)) { min-width:65px; }
+:global(.product-library-ai-status) { max-width:100%; overflow:hidden; }
+:global(.product-library-ai-status > span) { overflow:hidden; text-overflow:ellipsis; }
 :global(.product-library-precheck) { display:inline-flex; align-items:center; gap:4px; min-width:0; padding:0; border:0; background:transparent; font:inherit; white-space:nowrap; }
 :global(.product-library-precheck:not(:disabled)) { cursor:pointer; }
 :global(.product-library-precheck--idle) { color:var(--text-secondary); }
