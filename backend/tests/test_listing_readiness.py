@@ -54,6 +54,41 @@ def test_results_do_not_claim_success_with_issues_and_secrets_are_removed():
     assert "token=" not in value.issues[0].message
 
 
+def test_check_cache_is_shared_and_fenced_by_product_version(tmp_path):
+    store = ListingReadinessStore(tmp_path / "listing.sqlite3")
+    principal = Principal("one", frozenset({"product.read", "product.update"}), frozenset({GROUP}))
+    current = {PRODUCT: {"version": VERSION, "groupId": GROUP}}
+    app = create_application()
+    app.dependency_overrides[require_api_access] = lambda: principal
+    cache = {"schemaVersion": 1, "adapterVersion": "1", "accountKey": "b" * 64, "title": "测试商品",
+             "category": [{"id": "11", "name": "家居"}],
+             "supplierAttributes": [{"id": "0", "name": "品牌", "values": ["无品牌"]}],
+             "sizeTemplate": None, "warnings": []}
+    with patch("app.modules.prechecks.listing_readiness_api._store", side_effect=lambda: ListingReadinessStore(store.path)), \
+         patch("app.modules.prechecks.listing_readiness_api._versions", side_effect=lambda ids, groups:
+               {key: current[key] for key in ids if key in current and current[key]["groupId"] in groups}), \
+         TestClient(app) as client:
+        assert client.post("/api/v1/listing-readiness/reports", json={"reports": [
+            report(status="ready", issues=[], checkCache=cache)]}).json()["saved"] == 1
+        row = client.post("/api/v1/listing-readiness/query", json={"productIds": [PRODUCT]}).json()["reports"][0]
+        assert row["stale"] is False and row["checkCache"] == cache
+        current[PRODUCT] = {"version": "c" * 64, "groupId": GROUP}
+        row = client.post("/api/v1/listing-readiness/query", json={"productIds": [PRODUCT]}).json()["reports"][0]
+        assert row["stale"] is True
+
+
+def test_check_cache_rejects_credentials_unknown_fields_and_publish_records():
+    cache = {"schemaVersion": 1, "adapterVersion": "1", "accountKey": "b" * 64,
+             "category": [{"id": "11", "name": "家居"}]}
+    with pytest.raises(ValidationError):
+        ListingReport(**report(status="ready", issues=[], checkCache={**cache, "cookie": "secret"}))
+    with pytest.raises(ValidationError):
+        ListingReport(**report(status="ready", issues=[], checkCache={**cache,
+            "supplierAttributes": [{"id": "1", "name": "材质", "values": ["Bearer secret"]}]}))
+    with pytest.raises(ValidationError):
+        ListingReport(**report(stage="publish", status="success", issues=[], checkCache=cache))
+
+
 def test_api_fences_changed_product_and_scopes_reads(tmp_path):
     store = ListingReadinessStore(tmp_path / "listing.sqlite3")
     principal = Principal("one", frozenset({"product.read", "product.update"}), frozenset({GROUP}))
