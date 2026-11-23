@@ -1,6 +1,7 @@
 import { http } from '@/shared/api/http-client'
 import type { Capabilities, NasDetail, ProductFilters, ProductGroup, ProductListResponse } from '../model/nas-contracts'
 import type { AutoPrecheck } from '../model/precheck'
+import type { ListingReport } from '../model/listing-readiness'
 
 export async function uploadProductImage(file: File) {
   return (await http.post<{ url: string }>('/product-images', file, {
@@ -56,6 +57,10 @@ export async function createManualProduct(title: string, draftSeed?: string, edi
 
 export async function fetchAutoPrechecks(productIds: string[], signal?: AbortSignal) {
   return (await http.post<{ items: AutoPrecheck[] }>('/prechecks/query', { productIds }, { signal })).data.items
+}
+
+export async function fetchListingReadiness(productIds: string[], signal?: AbortSignal) {
+  return (await http.post<{ reports: ListingReport[] }>('/listing-readiness/query', { productIds }, { signal })).data.reports
 }
 
 export interface ResolvedProductCategory {

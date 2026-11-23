@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, h, ref, watch } from 'vue'
 import { useQuery } from '@tanstack/vue-query'
+import { useRoute } from 'vue-router'
 import { NDatePicker, NEllipsis, NFormItem, NSpin, NTooltip, useMessage, type DataTableColumns } from 'naive-ui'
 import { ProductInfoCell } from '@/entities/product'
 import { PlatformDisplay } from '@/entities/platform'
@@ -9,15 +10,20 @@ import { ContextSwitchBar, DataTable, FilterBar, FilterField, FormDialog,
 import { AppButton, AppInput, AppSelect } from '@/shared/ui'
 import { useProductLibrary } from '../model/useProductLibrary'
 import { capturedTime, platformCode, priceRange } from '../model/format'
-import { deleteProducts, exportProducts, fetchAutoPrechecks, moveProducts, queuePrechecks, resolveProductCategories } from '../api/products'
+import { deleteProducts, exportProducts, fetchAutoPrechecks, fetchListingReadiness, moveProducts, queuePrechecks, resolveProductCategories } from '../api/products'
 import type { LibraryProduct } from '../model/contracts'
 import type { ProductRow } from '../model/nas-contracts'
 import { mergePrecheck, precheckIssueCount, type AutoPrecheck, type PrecheckIssue } from '../model/precheck'
+import { currentListingIssues, listingFocus, type ListingReport } from '../model/listing-readiness'
 import ProductPreviewDialog from './ProductPreviewDialog.vue'
 import ProductGroupManager from './ProductGroupManager.vue'
 import PrecheckGroupRulesDialog from './PrecheckGroupRulesDialog.vue'
 
 const { filters, selected, detailId, list, groups, capabilities, detail, total, refresh, refreshAfterAutoGroup, backgroundRefreshing, reset } = useProductLibrary()
+const route = useRoute()
+watch(() => route.query.productId, (id) => {
+  if (typeof id === 'string' && /^(?:\d{8,}|[a-z][a-z0-9_-]{1,63}:\d{8,})$/i.test(id)) detailId.value = id
+}, { immediate: true })
 const message = useMessage()
 const keyword = ref(''), capturedFrom = ref<string | null>(null), capturedTo = ref<string | null>(null)
 const managerOpen = ref(false), rulesOpen = ref(false), moveOpen = ref(false), moveTarget = ref('ungrouped'), moveIds = ref<string[]>([]), busy = ref(false)
@@ -62,6 +68,18 @@ const autoChecks = useQuery({
   enabled: computed(() => capabilities.data.value?.autoPrecheck === true && autoIds.value.length > 0),
   queryFn: ({ signal, queryKey }) => fetchAutoPrechecks([...queryKey[1]], signal),
   refetchInterval: 5_000, retry: false,
+})
+const listingIds = computed(() => [...new Set([...(detailId.value ? [detailId.value] : []), ...rows.value.map((row) => row.product_id)])].slice(0, 200))
+const listingChecks = useQuery({
+  queryKey: computed(() => ['listing-readiness', listingIds.value] as const),
+  enabled: computed(() => !!capabilities.data.value && listingIds.value.length > 0),
+  queryFn: ({ signal, queryKey }) => fetchListingReadiness([...queryKey[1]], signal),
+  refetchInterval: 30_000, retry: false,
+})
+const listingById = computed(() => {
+  const byId = new Map<string, ListingReport[]>()
+  for (const report of listingChecks.data.value ?? []) byId.set(report.productId, [...(byId.get(report.productId) ?? []), report])
+  return byId
 })
 watch(() => autoChecks.data.value, (items) => {
   if (!items) return
@@ -325,17 +343,31 @@ function renderPrecheckStatus(id: string) {
     : status
 }
 
+function renderListingStatus(id: string) {
+  const issues = currentListingIssues(listingById.value.get(id) ?? [])
+  if (!issues.length) return null
+  const status = h('button', {
+    type: 'button', class: ['product-library-precheck', 'product-library-precheck--warning'],
+    'aria-label': `${id} 上架反馈 ${issues.length} 项`,
+    onClick: () => { requestedIssue.value = listingFocus(issues[0].issue); detailId.value = id },
+  }, [h('span', `上架反馈 ${issues.length}`)])
+  return h(NTooltip, { placement: 'top-start' }, { trigger: () => status,
+    default: () => issues.map(({ report, issue }) => `${report.shopName}：${issue.message}`).join('；') })
+}
+
 function productSaved(id: string, revision?: number | null) {
   requestedIssue.value = null
   void syncSavedPrecheck(id, revision)
   void refresh()
+  void listingChecks.refetch()
 }
 
 const columns = computed<DataTableColumns<ProductRow>>(() => [
   { type: 'selection', width: 44, fixed: 'left' },
   { title: '商品信息', key: 'title', width: 380, fixed: 'left', render: (row) => h(ProductInfoCell, {
     title: row.title, productId: row.source_product_id || row.product_id, imageUrl: row.main_image_url, density: 'compact',
-  }, capabilities.data.value?.autoPrecheck ? { 'id-after': () => renderPrecheckStatus(row.product_id) } : undefined) },
+  }, { 'id-after': () => [capabilities.data.value?.autoPrecheck ? renderPrecheckStatus(row.product_id) : null,
+    renderListingStatus(row.product_id)] }) },
   { title: '来源平台', key: 'source_platform', width: 110, align: 'center', render: (row) => {
     const code = platformCode(row.source_platform)
     if (code === 'jushuitan') return '聚水潭'
@@ -409,6 +441,7 @@ const columns = computed<DataTableColumns<ProductRow>>(() => [
       :batch-prediction="detailId && preview?.id === detailId ? autoResults[detailId]?.result?.prediction : undefined"
       :precheck-pending="!!detailId && precheckPending.has(detailId)"
       :precheck-request-error="detailId ? precheckRequestErrors[detailId] : undefined"
+      :listing-reports="detailId ? listingById.get(detailId) ?? [] : []"
       :focus-issue="requestedIssue"
       :loading="detail.isFetching.value" :error="detail.error.value ? errorText(detail.error.value) : null"
       :can-previous="previewIndex > 0 && !detail.isFetching.value"

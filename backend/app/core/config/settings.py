@@ -22,6 +22,8 @@ class Settings(BaseSettings):
     # User-configured precheck routing lives on the same private persistent
     # mount as other product-service settings, not in the shared collector DB.
     precheck_group_rules_file: Path | None = None
+    # Listing diagnostics are kept apart from product packages and normal prechecks.
+    listing_readiness_file: Path | None = None
     data_root: Path = Path("/data")
     # User-uploaded product images live on a persistent NAS mount.  A public
     # URL is configured explicitly; the incoming Host header is never trusted.
@@ -110,6 +112,11 @@ class Settings(BaseSettings):
         if self.precheck_group_rules_file:
             return self.precheck_group_rules_file
         return self.category_cache_file.with_name("precheck-group-rules.sqlite3") if self.category_cache_file else None
+
+    def configured_listing_readiness(self) -> Path | None:
+        if self.listing_readiness_file:
+            return self.listing_readiness_file
+        return self.category_cache_file.with_name("listing-readiness.sqlite3") if self.category_cache_file else None
 
 
 @lru_cache

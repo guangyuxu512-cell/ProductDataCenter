@@ -189,6 +189,47 @@ def engine():
     engine.dispose()
 
 
+def test_listing_feedback_uses_real_product_version_and_group_scope_without_product_writes(engine, tmp_path):
+    from datetime import datetime, timezone
+    from unittest.mock import patch
+    from fastapi.testclient import TestClient
+    from app.core.security.access import require_api_access
+    from app.core.security.scoped_tokens import Principal
+    from app.main import create_application
+    from app.modules.prechecks.listing_readiness import ListingReadinessStore
+    from app.modules.products.schemas import ProductEdit
+
+    repo = ProductRepository(engine)
+    service = ProductService(repo, Settings(_env_file=None))
+    group = service.save_group("上架反馈隔离测试")["group"]["groupId"]
+    product = repo.create_manual("待检查商品", group_id=group)
+    app = create_application()
+    app.dependency_overrides[require_api_access] = lambda: Principal(
+        "test", frozenset({"product.read", "product.update"}), frozenset({str(group)}))
+    store = ListingReadinessStore(tmp_path / "feedback.sqlite3")
+    try:
+        version = repo.edit_snapshot(product)["version"]
+        with engine.connect() as conn:
+            before = conn.execute(text("SELECT uu_json::text FROM products WHERE product_id=:id"), {"id": product}).scalar_one()
+        with patch("app.modules.prechecks.listing_readiness_api.get_database_engine", return_value=engine), \
+             patch("app.modules.prechecks.listing_readiness_api._store", return_value=store), TestClient(app) as client:
+            item = {"productId": product, "version": version, "groupId": str(group), "shopId": "101", "shopName": "测试店",
+                    "stage": "check", "status": "blocked", "observedAt": datetime.now(timezone.utc).isoformat(),
+                    "issues": [{"kind": "product", "code": "missing_attribute", "message": "缺少材质", "tab": "attributes", "fieldId": "20"}]}
+            response = client.post("/api/v1/listing-readiness/reports", json={"reports": [item]})
+            assert response.status_code == 200 and response.json()["saved"] == 1
+            assert client.post("/api/v1/listing-readiness/query", json={"productIds": [product]}).json()["reports"][0]["stale"] is False
+            with engine.connect() as conn:
+                assert conn.execute(text("SELECT uu_json::text FROM products WHERE product_id=:id"), {"id": product}).scalar_one() == before
+            repo.save_edit(product, ProductEdit(expectedVersion=version, title="用户完善后的商品"))
+            assert client.post("/api/v1/listing-readiness/query", json={"productIds": [product]}).json()["reports"][0]["stale"] is True
+            assert client.post("/api/v1/listing-readiness/reports", json={"reports": [item]}).json()["stale"] == [product]
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM products WHERE product_id=:id"), {"id": product})
+            conn.execute(text("DELETE FROM product_groups WHERE group_id=:id"), {"id": group})
+
+
 def test_scoped_tokens_enforce_group_boundaries_across_real_database_operations(engine, tmp_path):
     """The same group boundary applies to reads, writes, export, precheck and RPA."""
     import io
