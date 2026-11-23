@@ -525,6 +525,51 @@ def test_real_schema_attribute_values_roundtrip_to_export_and_rpa(engine, tmp_pa
             conn.execute(text("DELETE FROM products WHERE product_id=:id"), {"id": product_id})
 
 
+def test_warm_patch_shelf_life_roundtrip_to_export_and_rpa(engine, tmp_path):
+    from io import BytesIO
+    from unittest.mock import patch
+    from zipfile import ZipFile
+    from fastapi.testclient import TestClient
+    from app.core.config import get_settings
+    from app.main import create_application
+    from app.modules.products.api import get_service
+    from app.modules.products.schemas import ProductEdit
+
+    repo = ProductRepository(engine)
+    product_id = repo.create_manual("保质期隔离商品")
+    try:
+        snapshot = repo.edit_snapshot(product_id)
+        repo.save_edit(product_id, ProductEdit(expectedVersion=snapshot["version"], category=[
+            {"id": "1000003462", "name": "个人护理"}, {"id": "1000003466", "name": "身体护理"},
+            {"id": "1000009182", "name": "保暖贴"}], attributes=[
+            {"id": "2988", "name": "保质期", "values": [{"valueId": "0", "name": "30天"}]}]))
+        reread = repo.edit_snapshot(product_id)
+        assert reread["category"][-1]["id"] == "1000009182"
+        assert next(item for item in reread["attributes"] if item["id"] == "2988")["values"] == [
+            {"id": "0", "name": "30天"}]
+        settings = Settings(data_root=tmp_path, api_token="admin-test", rpa_api_token="rpa-test")
+        app = create_application()
+        app.dependency_overrides[get_settings] = lambda: settings
+        app.dependency_overrides[get_service] = lambda: ProductService(repo, settings)
+        with patch("app.core.security.access.get_settings", return_value=settings), TestClient(app) as client:
+            rpa = client.get(f"/rpa/v1/products/{product_id}/uu", headers={"Authorization": "Bearer rpa-test"})
+            exported = client.post("/api/v1/products/export-uu", headers={"Authorization": "Bearer admin-test"},
+                                   json={"productIds": [product_id]})
+        assert rpa.status_code == exported.status_code == 200
+        with ZipFile(BytesIO(exported.content)) as archive:
+            filename = next(name for name in archive.namelist() if name.startswith("UU/") and name.endswith("_UU.txt"))
+            package = json.loads(archive.read(filename))
+        assert package["category_properties_value"] == rpa.json()["category_properties_value"]
+        assert [(item["value_id"], item["value_name"]) for item in
+                package["category_properties_value"]["value"]["2988"]] == [("0", "30天")]
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT state FROM product_prechecks WHERE product_id=:id"),
+                                {"id": product_id}).scalar_one() == "pending"
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM products WHERE product_id=:id"), {"id": product_id})
+
+
 def test_manual_create_saves_complete_package_atomically_with_restricted_role(engine, tmp_path):
     from contextlib import contextmanager
     from decimal import Decimal

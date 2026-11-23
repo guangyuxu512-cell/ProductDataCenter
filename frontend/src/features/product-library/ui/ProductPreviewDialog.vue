@@ -294,7 +294,7 @@ function attributeProblem(item: CategoryAttribute): string | null {
     if (problem) return problem
   }
   if (attributeControl(item) === 'measure' && (values.length !== 1 ||
-      !(item.measureTemplates ?? []).some((template) => validMeasure(template, values[0].name)))) return '格式无效'
+      (item.measureTemplates ?? []).every((template) => validMeasure(template, values[0].name) === false))) return '格式无效'
   if (attributeControl(item) === 'number' && values.some((value) => !value.name.trim() || !Number.isFinite(Number(value.name)))) return '数字无效'
   if (item.control !== 'multi_measure' && item.options.length && item.allowCustom !== true && values.some((value) =>
     value.valueId !== '0'

@@ -13,6 +13,7 @@ export interface MeasureModule {
   minimum: number | null
   maximum: number | null
   precision: number | null
+  unitRules?: Array<{ unitId: string; minimum: number | null; maximum: number | null }> | null
 }
 export interface MeasureTemplate { id: string; name: string; modules: MeasureModule[] }
 export interface CategoryAttribute {

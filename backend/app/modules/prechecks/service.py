@@ -75,8 +75,14 @@ def _attribute_problem(field, values: list[dict]) -> str | None:
                 return "不可重复"
             if sum(part[1] for part in parts) != Decimal("100"):
                 return "含量总和需为100%"
-    if control == "measure" and (len(values) != 1 or not measure_valid(values[0]["name"], getattr(field, "measureTemplates", []))):
-        return "格式无效"
+    if control == "measure":
+        if len(values) != 1:
+            return "格式无效"
+        valid = measure_valid(values[0]["name"], getattr(field, "measureTemplates", []))
+        if valid is None:
+            return UNVERIFIED
+        if not valid:
+            return "格式无效"
     if control == "number":
         try:
             if any(not Decimal(value["name"]).is_finite() for value in values):

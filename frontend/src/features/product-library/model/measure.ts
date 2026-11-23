@@ -31,19 +31,28 @@ export function formatMeasure(template: MeasureTemplate, parts: MeasurePart[]): 
   }).join('')
 }
 
-export function validMeasure(template: MeasureTemplate, text: string): boolean {
+export function validMeasure(template: MeasureTemplate, text: string): boolean | null {
   const parts = parseMeasure(template, text)
   if (!parts) return false
-  return template.modules.every((module, index) => {
+  let unknownUnitRule = false
+  for (const [index, module] of template.modules.entries()) {
     const part = parts[index]
     if ((module.required && !part.value) || (part.value && module.units.length > 0 && !part.unit) || (part.unit && !part.value)) return false
-    if (!part.value) return true
+    if (!part.value) continue
     const number = Number(part.value)
     const decimals = part.value.includes('.') ? part.value.split('.')[1].length : 0
-    return Number.isFinite(number) && (module.dataType !== 'int' || Number.isInteger(number)) &&
+    if (!(Number.isFinite(number) && (module.dataType !== 'int' || Number.isInteger(number)) &&
       (module.minimum === null || number >= module.minimum) && (module.maximum === null || number <= module.maximum) &&
-      (module.precision === null || decimals <= module.precision)
-  })
+      (module.precision === null || decimals <= module.precision))) return false
+    if (module.unitRules != null) {
+      const ids = new Set(module.units.filter((option) => option.label === part.unit).map((option) => option.value))
+      const matching = module.unitRules.filter((rule) => ids.size === 1 && ids.has(rule.unitId))
+      if (matching.length !== 1) unknownUnitRule = true
+      else if ((matching[0].minimum !== null && number < matching[0].minimum) ||
+               (matching[0].maximum !== null && number > matching[0].maximum)) return false
+    }
+  }
+  return unknownUnitRule ? null : true
 }
 
 export function validMultiMeasure(rule: CategoryAttribute['multiMeasureRule'], value: string,

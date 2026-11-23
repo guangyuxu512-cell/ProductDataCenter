@@ -158,6 +158,12 @@ class Option(BaseModel):
     value: str
 
 
+class MeasureUnitRule(BaseModel):
+    unitId: str
+    minimum: float | None = None
+    maximum: float | None = None
+
+
 class MeasureModule(BaseModel):
     id: str
     prefix: str = ""
@@ -170,6 +176,7 @@ class MeasureModule(BaseModel):
     minimum: float | None = None
     maximum: float | None = None
     precision: int | None = None
+    unitRules: list[MeasureUnitRule] | None = None
 
 
 class MeasureTemplate(BaseModel):

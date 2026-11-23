@@ -23,6 +23,27 @@ describe('按平台度量模板处理尺寸', () => {
   })
 })
 
+it('按保暖贴平台返回的单位范围校验保质期，缺少范围的单位保持未确定', () => {
+  const shelf: MeasureTemplate = { id: '182', name: '天-月-年', modules: [{
+    id: '432', prefix: '', suffix: '', required: true, requiredTips: '该项为必填，请输入',
+    placeholder: '请输入', units: [{ label: '天', value: '6' }, { label: '月', value: '7' },
+      { label: '年', value: '10' }, { label: '个月', value: '242' }],
+    dataType: 'float', minimum: null, maximum: null, precision: 3,
+    unitRules: [{ unitId: '6', minimum: 1, maximum: 1825 },
+      { unitId: '7', minimum: 0.033, maximum: 60.833 },
+      { unitId: '10', minimum: 0.003, maximum: 5.069 }],
+  }] }
+  expect(formatMeasure(shelf, [{ value: '30', unit: '天' }])).toBe('30天')
+  expect(parseMeasure(shelf, '30天')).toEqual([{ value: '30', unit: '天' }])
+  for (const value of ['1天', '1825天', '0.033月', '60.833月', '0.003年', '5.069年']) {
+    expect(validMeasure(shelf, value)).toBe(true)
+  }
+  for (const value of ['0天', '1825.001天', '0.032月', '60.834月', '0.002年', '5.070年', '30']) {
+    expect(validMeasure(shelf, value)).toBe(false)
+  }
+  expect(validMeasure(shelf, '1个月')).toBeNull()
+})
+
 it('依据真实复合多值规则检查材质和百分比', () => {
   const rule = { units: [{ label: '%', value: '15' }], minimum: 0.01, maximum: 100, precision: 2, dataType: 'float' as const }
   const options = [{ label: '聚酯纤维', value: '5673' }]

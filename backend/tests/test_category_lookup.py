@@ -435,6 +435,10 @@ def test_legacy_schema_cache_is_one_time_miss_and_current_version_keeps_controls
         db.execute("UPDATE category_cache SET payload=? WHERE kind='schema' AND shop_id='shop' AND cache_key='legacy'",
                    (json.dumps({"formatVersion": 3, "attributes": [{"id": "785", "control": "multi_measure"}]}),))
     assert cache.get("schema", "shop", "legacy") is None
+    with cache._transaction() as db:
+        db.execute("UPDATE category_cache SET payload=? WHERE kind='schema' AND shop_id='shop' AND cache_key='legacy'",
+                   (json.dumps({"formatVersion": 4, "attributes": [{"id": "2988", "control": "unknown"}]}),))
+    assert cache.get("schema", "shop", "legacy") is None
     value = [{"id": "1", "control": "multi", "allowCustom": True, "ruleStatus": "confirmed"}]
     cache.put("schema", "shop", "legacy", value)
     assert cache.get("schema", "shop", "legacy") == value

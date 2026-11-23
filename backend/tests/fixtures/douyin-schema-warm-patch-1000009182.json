@@ -1,0 +1,44 @@
+{
+  "id": "2988",
+  "label": "保质期",
+  "hidden": false,
+  "required": false,
+  "available": true,
+  "placeholder": "请输入",
+  "additions": {
+    "ui_type": "measure",
+    "diy_type": 0,
+    "measure_templates": [
+      {
+        "template_id": 182,
+        "display_name": "天-月-年",
+        "value_modules": [
+          {
+            "prefix": "",
+            "suffix": "",
+            "module_id": 432,
+            "input_type": "input",
+            "unit_linkage": null,
+            "unit_options": [
+              {"label": "天", "value": 6},
+              {"label": "月", "value": 7},
+              {"label": "年", "value": 10},
+              {"label": "个月", "value": 242}
+            ],
+            "required_tips": "该项为必填，请输入",
+            "validate_rule": {
+              "max": null,
+              "min": null,
+              "data_type": "float",
+              "precision": 3,
+              "unit_rules": [{"present": true}]
+            },
+            "value_options": [],
+            "value_required": true,
+            "module_shading_words": "请输入"
+          }
+        ]
+      }
+    ]
+  }
+}
