@@ -470,6 +470,8 @@ test('中控布局、内部滚动、详情、复制和分页总数复用', async
   const { listRequests } = await fixtures(page)
   await page.goto('/#/products')
   await expect(page.locator('.pagination-bar')).toContainText('共 60 条')
+  await expect(page.getByRole('columnheader', { name: 'SKU', exact: true })).toHaveCount(0)
+  await expect(page.locator('.n-data-table-tbody tr').first().getByText('19.99–29.99')).toBeVisible()
   const metrics = await page.evaluate(() => {
     const sidebar = document.querySelector('.app-shell__sidebar')!.getBoundingClientRect()
     const topbar = document.querySelector('.app-shell__topbar')!.getBoundingClientRect()

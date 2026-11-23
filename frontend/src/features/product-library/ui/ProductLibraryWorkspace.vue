@@ -414,7 +414,6 @@ const columns = computed<DataTableColumns<ProductRow>>(() => [
   { title: '店铺', key: 'shop_name', width: 140, align: 'center', ellipsis: { tooltip: true } },
   { title: '类目', key: 'category_path', width: 260, align: 'center', render: (row) => h(NEllipsis, { tooltip: true, lineClamp: 2 }, () => categoryPath(row)) },
   { title: '当前价格', key: 'price', width: 120, align: 'center', render: (row) => priceRange(row) },
-  { title: 'SKU', key: 'sku_count', width: 80, align: 'center' },
   { title: '采集时间', key: 'captured_at', width: 176, align: 'center', render: (row) => capturedTime(row.captured_at) },
   { title: '操作', key: 'actions', width: 170, fixed: 'right', align: 'center', render: (row) => h('div', { class: 'product-library-actions' }, [
     h(AppButton, { tone: 'link', size: 'small', onClick: () => { detailId.value = row.product_id } }, () => '编辑'),
@@ -467,7 +466,7 @@ const columns = computed<DataTableColumns<ProductRow>>(() => [
       <DataTable :columns="columns" :data="rows" :loading="list.isFetching.value && (!(silentGroupRefresh || backgroundRefreshing) || list.isPlaceholderData.value)"
         :inert="(list.isFetching.value && (!(silentGroupRefresh || backgroundRefreshing) || list.isPlaceholderData.value)) || undefined"
         :error="list.error.value && !list.data.value ? errorText(list.error.value) : null" :row-key="(row: ProductRow) => row.product_id"
-        :checked-row-keys="selected" :scroll-x="1850" viewport="fill" appearance="list" show-header-when-empty
+        :checked-row-keys="selected" :scroll-x="1770" viewport="fill" appearance="list" show-header-when-empty
         empty-description="暂无商品" @update:checked-row-keys="selected = $event.map(String)" @retry="refresh" />
       <PaginationBar :inert="(list.isFetching.value && (!(silentGroupRefresh || backgroundRefreshing) || list.isPlaceholderData.value)) || undefined" :page="filters.page" :page-size="filters.pageSize" :item-count="total" density="compact"
         @update:page="filters.page = $event" @update:page-size="filters.pageSize = $event; filters.page = 1" />
