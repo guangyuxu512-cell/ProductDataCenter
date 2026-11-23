@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -29,6 +29,68 @@ class ListingIssue(BaseModel):
         return re.sub(r"\b(?:cookie|token|authorization)\s*[:=]\s*\S+", "[凭据已隐藏]", value, flags=re.I)
 
 
+CacheText = Annotated[str, Field(min_length=1, max_length=200)]
+
+
+def _cache_text(value: str) -> str:
+    if re.search(r"https?://|pdc_[A-Za-z0-9_-]+|Bearer\s+|\b(?:cookie|token|authorization)\s*[:=]", value, re.I):
+        raise ValueError("检查缓存不能包含链接或凭据")
+    if any(ord(c) < 32 for c in value):
+        raise ValueError("检查缓存包含无效字符")
+    return value
+
+
+class ListingCachedCategory(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str = Field(pattern=r"^\d{1,30}$")
+    name: CacheText
+    _safe_name = field_validator("name")(_cache_text)
+
+
+class ListingCachedAttribute(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: CacheText
+    name: CacheText
+    values: list[CacheText] = Field(max_length=30)
+
+    @field_validator("id", "name")
+    @classmethod
+    def safe_field(cls, value: str) -> str:
+        return _cache_text(value)
+
+    @field_validator("values")
+    @classmethod
+    def safe_values(cls, values: list[str]) -> list[str]:
+        return [_cache_text(value) for value in values]
+
+
+class ListingCachedSizeTemplate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: CacheText
+    name: str = Field(default="", max_length=200)
+    _safe_fields = field_validator("id", "name")(_cache_text)
+
+
+class ListingCheckCache(BaseModel):
+    """Only the non-secret, versioned information required for conversion."""
+    model_config = ConfigDict(extra="forbid")
+    schemaVersion: Literal[1]
+    adapterVersion: str = Field(min_length=1, max_length=40, pattern=r"^[a-zA-Z0-9.-]+$")
+    accountKey: str = Field(pattern=r"^[a-f0-9]{64}$")
+    title: str = Field(default="", max_length=200)
+    category: list[ListingCachedCategory] = Field(default_factory=list, max_length=4)
+    supplierAttributes: list[ListingCachedAttribute] = Field(default_factory=list, max_length=80)
+    sizeTemplate: ListingCachedSizeTemplate | None = None
+    warnings: list[CacheText] = Field(default_factory=list, max_length=20)
+
+    _safe_title = field_validator("title")(_cache_text)
+
+    @field_validator("warnings")
+    @classmethod
+    def safe_warnings(cls, values: list[str]) -> list[str]:
+        return [_cache_text(value) for value in values]
+
+
 class ListingReport(BaseModel):
     model_config = ConfigDict(extra="forbid")
     productId: str = Field(min_length=8, max_length=128, pattern=r"(?i)^(?:\d{8,}|[a-z][a-z0-9_-]{1,63}:\d{8,})$")
@@ -41,6 +103,7 @@ class ListingReport(BaseModel):
     observedAt: datetime
     clockAdjusted: bool = False
     issues: list[ListingIssue] = Field(default_factory=list, max_length=100)
+    checkCache: ListingCheckCache | None = None
 
     @field_validator("observedAt")
     @classmethod
@@ -59,6 +122,10 @@ class ListingReport(BaseModel):
             raise ValueError("通过结果不能包含问题")
         if self.status in {"blocked", "failed"} and not self.issues:
             raise ValueError("未通过时需要说明原因")
+        if self.checkCache is not None and self.stage != "check":
+            raise ValueError("只有检查结果可以包含缓存")
+        if self.checkCache is not None and self.status == "ready" and not self.checkCache.category:
+            raise ValueError("通过的检查缓存必须包含类目")
         return self
 
 
