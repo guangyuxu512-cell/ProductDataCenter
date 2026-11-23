@@ -362,6 +362,48 @@ test('AI 状态读取失败可重试，排除分组仍可查看历史', async ({
   await expect(detail).toContainText('待改图 · 失败：图片处理失败')
 })
 
+test('商品列表显示真实来源店铺并区分 AI 无记录，常用宽屏无需横滚', async ({ page }) => {
+  await fixtures(page)
+  const secondId = String(BigInt(firstId) + 1n)
+  const baseState = { stageGroupId: null, stageGroupName: '百货【已优化】', status: 'pending',
+    participation: 'active', failureCount: 0, failureReason: '', lastFailureAt: null, manualGroupId: null,
+    routingError: null, updatedAt: '2026-11-23T01:00:00Z', history: [] }
+  await page.route('**/api/v1/capabilities', (route) => route.fulfill({ json: {
+    groupWrites: true, aiWorkflow: true, autoPrecheck: true, productEdit: true,
+    permissions: ['product.read', 'product.update', 'group.assign'],
+  } }))
+  await page.route('**/api/v1/products?*', (route) => route.fulfill({ json: {
+    items: [{ ...product(firstId, 'jushuitan'), shop_name: '', group_name: '百货【已优化】' },
+      { ...product(secondId), shop_name: '测试店铺', group_name: '百货【已优化】' }],
+    total: 2, totalIncluded: true, limit: 20, offset: 0,
+  } }))
+  await page.route('**/api/v1/ai-workflow/query', (route) => route.fulfill({ json: { items: [
+    { ...baseState, productId: firstId, hasStageRecord: false },
+    { ...baseState, productId: secondId, hasStageRecord: true },
+  ] } }))
+  await page.route('**/api/v1/prechecks/query', (route) => route.fulfill({ json: { items: [
+    { productId: firstId, revision: 1, state: 'done', result: { productId: firstId, title: '测试',
+      status: 'ready', issues: [] }, error: null, updatedAt: '2026-11-23T01:00:00Z' },
+  ] } }))
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto('/#/products')
+  const first = page.locator('.n-data-table-tbody tr').filter({ hasText: firstId })
+  const second = page.locator('.n-data-table-tbody tr').filter({ hasText: secondId })
+  await expect(page.getByRole('columnheader', { name: '来源店铺' })).toBeVisible()
+  await expect(first.getByText('未采集', { exact: true })).toBeVisible()
+  await expect(second.getByText('测试店铺', { exact: true })).toBeVisible()
+  await expect(first.getByRole('button', { name: `${firstId} 预检通过` })).toBeVisible()
+  await expect(first.getByRole('button', { name: `${firstId} AI 暂无记录` })).toBeVisible()
+  await expect(second.getByRole('button', { name: `${secondId} AI 待处理` })).toBeVisible()
+  for (const width of [1440, 1600, 1920]) {
+    await page.setViewportSize({ width, height: 900 })
+    const scroll = page.locator('.data-table .n-scrollbar-container').first()
+    await expect.poll(() => scroll.evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1)
+  }
+  await first.getByRole('button', { name: `${firstId} AI 暂无记录` }).click()
+  await expect(page.getByRole('dialog').filter({ hasText: 'AI 处理记录' })).toContainText('商品可能以前已由人工或其他系统处理')
+})
+
 for (const platform of ['douyin', 'pinduoduo']) {
   test(`${platform} 图片链接和本地替换保存后读回，规格关联保持不变`, async ({ page }) => {
     await fixtures(page)

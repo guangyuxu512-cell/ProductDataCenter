@@ -45,7 +45,7 @@ AI 处理状态不是随意 PATCH 一个 `status` 字段，而是通过领取和
 {"productIds":["manual:12345678901234567890"]}
 ```
 
-返回 `items`。每项包含 `productId`、`stageGroupId`、`stageGroupName`、`status`、`failureCount`、`failureReason`、`lastFailureAt`、`history`、`participation`、`maxFailures` 和 `autoRoutingEnabled`。单次最多查询 200 个 ID；无权访问或不存在的商品不会出现在结果里。
+返回 `items`。每项包含 `productId`、`stageGroupId`、`stageGroupName`、`status`、`failureCount`、`failureReason`、`lastFailureAt`、`history`、`participation`、`hasStageRecord`、`maxFailures` 和 `autoRoutingEnabled`。`hasStageRecord=false` 表示当前环节没有本工作流的持久记录，并不代表商品以前未由人工或其他系统处理；网页对此显示“暂无记录”。单次最多查询 200 个 ID；无权访问或不存在的商品不会出现在结果里。
 
 | `status` | 含义 |
 | --- | --- |

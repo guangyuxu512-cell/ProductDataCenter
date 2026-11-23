@@ -35,7 +35,8 @@ async function confirm() {
     :show-negative="state?.status === 'manual'" :loading="saving" :positive-disabled="saving || (state?.status === 'manual' && !writable)"
     @update:show="!saving && emit('update:show', $event)" @confirm="confirm">
     <NSpace v-if="state" vertical>
-      <div>当前状态：{{ labels[state.status] || state.status }}</div>
+      <div>当前状态：{{ state.status === 'pending' && state.hasStageRecord === false ? '暂无记录' : labels[state.status] || state.status }}</div>
+      <NText v-if="state.hasStageRecord === false && state.status === 'pending'" depth="3">当前环节没有本流程的处理记录；商品可能以前已由人工或其他系统处理。</NText>
       <div>原分组：{{ state.stageGroupName || '未分组' }}</div>
       <div>连续失败：{{ state.failureCount }} 次</div>
       <NText v-if="state.participation === 'excluded'" depth="3">当前分组不接受新的 AI 处理任务，也不会自动转人工；已有处理记录保留。</NText>

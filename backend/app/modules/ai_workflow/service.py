@@ -132,6 +132,7 @@ class WorkflowService:
             # a person can see the product's previous processing records.
             is_excluded = product["group_id"] in excluded or _listing_group(product["group_name"])
             state = records.get(product["product_id"])
+            has_stage_record = state is not None
             if not state:
                 state = _new_state(product)  # Read-only projection, no persisted work is created.
                 if is_excluded:
@@ -148,6 +149,7 @@ class WorkflowService:
             else:
                 valid_groups = {state.get("stageGroupId")}
             if product["group_id"] not in valid_groups:
+                has_stage_record = False
                 projected = _new_state(product, state.get("history", []))
                 projected["updatedAt"] = state.get("updatedAt")
                 if is_excluded:
@@ -161,7 +163,8 @@ class WorkflowService:
                 # in a listing group. It is not available to claim there.
                 state = {**state, "status": "excluded"}
             result.append({**public_state(state), "participation": "excluded" if is_excluded else "active",
-                           "maxFailures": config.maxFailures, "autoRoutingEnabled": config.enabled})
+                           "hasStageRecord": has_stage_record, "maxFailures": config.maxFailures,
+                           "autoRoutingEnabled": config.enabled})
         return result
 
     def claim(self, product_id: str, expected_group: str | None, attempt_id: str, principal: Principal) -> dict:
