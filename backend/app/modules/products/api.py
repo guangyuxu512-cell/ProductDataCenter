@@ -46,6 +46,7 @@ def capabilities(principal: Annotated[Principal, Depends(require_api_access)]):
                         export=can("product.export"), categoryLookup=settings.douyin_category_lookup_enabled and settings.worker_precheck_enabled and can("category.read"),
                         autoPrecheck=settings.auto_precheck_enabled and can("precheck.read") and can("precheck.run"),
                         sourceProductIdentity=True,
+                        jushuitanSupplierName=True,
                         aiWorkflow=settings.configured_ai_workflow() is not None and can("product.read"),
                         aiWorkflowManage=settings.configured_ai_workflow() is not None and settings.enable_group_writes
                         and principal.groups is None and all(can(p) for p in ("group.read", "group.assign", "precheck.group_rules")),
@@ -63,6 +64,10 @@ def products(request: Request, service: Service, principal: Actor):
 @router.post("/products", dependencies=[Depends(require_permission("product.create")), Depends(require_product_writes)])
 def create_manual_product(body: ManualProductCreate, service: Service, principal: Actor):
     require_group(principal, body.groupId)
+    if body.sourceShopName is not None:
+        return service.create_manual(body.title, body.draftSeed, body.edit, group_id=body.groupId,
+                                     source_platform=body.sourcePlatform, source_product_id=body.sourceProductId,
+                                     source_shop_name=body.sourceShopName)
     if body.sourcePlatform != "douyin" or body.sourceProductId is not None:
         return service.create_manual(body.title, body.draftSeed, body.edit, group_id=body.groupId,
                                      source_platform=body.sourcePlatform, source_product_id=body.sourceProductId)

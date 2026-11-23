@@ -23,6 +23,17 @@ def test_create_source_identity_preserves_long_string_and_platform():
         ManualProductCreate(title="商品", sourcePlatform="unknown")
 
 
+def test_jushuitan_source_shop_name_is_explicit_and_validated():
+    item = ManualProductCreate(title="商品", sourcePlatform="jushuitan", sourceShopName="  青山百货旗舰店  ")
+    assert item.sourceShopName == "青山百货旗舰店"
+    assert ManualProductCreate(title="商品", sourcePlatform="jushuitan", sourceShopName=" ").sourceShopName is None
+    for value in (123, "异常\n名称", "x" * 201):
+        with pytest.raises(ValidationError):
+            ManualProductCreate(title="商品", sourcePlatform="jushuitan", sourceShopName=value)
+    with pytest.raises(ValidationError):
+        ManualProductCreate(title="商品", sourceShopName="青山百货旗舰店")
+
+
 def test_exact_source_lookup_is_parameterized_and_platform_scoped():
     options = parse_product_list_options({"sourceProductId": " SKU-A.12 ", "platform": "jushuitan"})
     query, count = build_product_list_queries(options)

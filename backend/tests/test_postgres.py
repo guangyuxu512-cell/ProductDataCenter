@@ -697,10 +697,15 @@ def test_scoped_tokens_enforce_group_boundaries_across_real_database_operations(
             assert c.post("/api/v1/products", headers=auth, json={"title": "重复采集",
                           "sourceProductId": source_id, "groupId": str(group_a)}).status_code == 409
             created_response = c.post("/api/v1/products", headers=auth,
-                                      json={"title": "限定分组新建", "groupId": str(group_a), "sourcePlatform": "jushuitan"})
+                                      json={"title": "限定分组新建", "groupId": str(group_a), "sourcePlatform": "jushuitan",
+                                            "sourceShopName": "  青山百货旗舰店  "})
             assert created_response.status_code == 200, created_response.text
             created.append(created_response.json()["productId"])
-            assert c.get(f"/api/v1/products/{created[-1]}", headers=auth).json()["product"]["source_platform"] == "jushuitan"
+            created_detail = c.get(f"/api/v1/products/{created[-1]}", headers=auth).json()["product"]
+            assert created_detail["source_platform"] == "jushuitan"
+            assert created_detail["shop_name"] == "青山百货旗舰店"
+            items = c.get("/api/v1/products", headers=auth, params={"sourceProductId": "", "q": "青山百货"}).json()["items"]
+            assert any(item["product_id"] == created[-1] and item["shop_name"] == "青山百货旗舰店" for item in items)
             assert c.post("/api/v1/products", headers=auth,
                           json={"title": "不允许新建", "groupId": str(group_b)}).status_code == 403
             deleted = c.post("/api/v1/products/delete", headers=auth, json={"productIds": [a, b]})
