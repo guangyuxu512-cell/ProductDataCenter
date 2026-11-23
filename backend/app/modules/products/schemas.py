@@ -159,6 +159,7 @@ class Capabilities(BaseModel):
     categoryLookup: bool = False
     autoPrecheck: bool = False
     sourceProductIdentity: bool = False
+    jushuitanSupplierName: bool = False
     aiWorkflow: bool = False
     aiWorkflowManage: bool = False
     permissions: list[str] = Field(default_factory=list)
@@ -381,11 +382,26 @@ class ManualProductCreate(BaseModel):
     groupId: UUID | None = None
     sourcePlatform: Literal["douyin", "jushuitan"] = "douyin"
     sourceProductId: str | None = None
+    sourceShopName: str | None = None
 
     @field_validator("sourceProductId", mode="before")
     @classmethod
     def valid_source_product_id(cls, value):
         return _source_product_id(value)
+
+    @field_validator("sourceShopName", mode="before")
+    @classmethod
+    def valid_source_shop_name(cls, value):
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("来源店铺名称必须是字符串")
+        value = value.strip()
+        if not value:
+            return None
+        if len(value) > 200 or any(ord(char) < 32 or ord(char) == 127 for char in value):
+            raise ValueError("来源店铺名称无效")
+        return value
 
     @field_validator("title")
     @classmethod
@@ -394,6 +410,8 @@ class ManualProductCreate(BaseModel):
 
     @model_validator(mode="after")
     def valid_draft(self):
+        if self.sourceShopName is not None and self.sourcePlatform != "jushuitan":
+            raise ValueError("来源店铺名称目前只支持聚水潭采集")
         if self.edit is not None and self.draftSeed is None:
             raise ValueError("新建商品缺少草稿标识")
         if self.edit is not None and self.edit.title != self.title:

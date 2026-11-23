@@ -193,7 +193,7 @@ class ProductRepository:
 
     def create_manual(self, title: str, draft_seed: str | None = None, edit=None, group_id=None,
                       source_platform: str = "douyin", source_product_id: str | None = None,
-                      verified_douyin_target: list[dict] | None = None) -> str:
+                      verified_douyin_target: list[dict] | None = None, source_shop_name: str | None = None) -> str:
         product_id = "manual:" + str(uuid4().int)
         package, sku_id = manual_package(title, draft_seed, source_product_id if source_platform == "douyin" else None)
         if source_platform == "jushuitan" and edit is not None and edit.category:
@@ -208,12 +208,13 @@ class ProductRepository:
             with self.engine.begin() as conn:
                 _require_unused_source(conn, source_platform, source_product_id)
                 saved = conn.execute(text("""INSERT INTO products
-                    (product_id, source_platform, source_product_id, title, title_status, sku_count, captured_at, uu_json, group_id)
-                    VALUES (:id, :platform, :source_id, :title, :status, 1, now(), CAST(:package AS jsonb), :group_id)
+                    (product_id, source_platform, source_product_id, title, title_status, shop_name, sku_count, captured_at, uu_json, group_id)
+                    VALUES (:id, :platform, :source_id, :title, :status, :shop_name, 1, now(), CAST(:package AS jsonb), :group_id)
                     RETURNING uu_json::text"""),
                     {"id": product_id, "platform": source_platform, "source_id": source_product_id,
                      "status": "采集完成" if source_product_id or source_platform == "jushuitan" else "手动创建",
-                     "title": title, "package": json.dumps(package, ensure_ascii=False), "group_id": group_id}).scalar_one()
+                     "title": title, "shop_name": source_shop_name or "", "package": json.dumps(package, ensure_ascii=False),
+                     "group_id": group_id}).scalar_one()
                 conn.execute(text("""INSERT INTO product_skus(product_id, sku_id, sku_name, sort_order)
                     VALUES (:id, :sku, '规格: 默认', 0)"""), {"id": product_id, "sku": sku_id})
                 if edit is not None:
