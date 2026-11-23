@@ -274,6 +274,7 @@ test('配置 AI 转人工规则并查看原分组和失败原因，人工可恢�
   const origin = '00000000-0000-4000-8000-000000000011'
   const manual = '00000000-0000-4000-8000-000000000012'
   const listing = '00000000-0000-4000-8000-000000000013'
+  const attributes = '00000000-0000-4000-8000-000000000014'
   let config = { version: 0, enabled: false, maxFailures: 3, manualGroupId: null as string | null, excludedGroupIds: [] as string[] }
   let state: AiWorkflowState = { productId: firstId, stageGroupId: origin, stageGroupName: '待改图', status: 'manual', failureCount: 3,
     failureReason: '图片替换失败', lastFailureAt: '2026-11-23T01:00:00Z', manualGroupId: manual, routingError: null,
@@ -286,7 +287,7 @@ test('配置 AI 转人工规则并查看原分组和失败原因，人工可恢�
   } }))
   await page.route('**/api/v1/product-groups', (route) => route.fulfill({ json: { groups: [
     { groupId: origin, name: '待改图', productCount: 0 }, { groupId: manual, name: '待人工处理', productCount: 1 },
-    { groupId: listing, name: '待上架', productCount: 0 },
+    { groupId: listing, name: '待上架', productCount: 0 }, { groupId: attributes, name: '待完善属性', productCount: 0 },
   ] } }))
   await page.route('**/api/v1/products?*', (route) => route.fulfill({ json: {
     items: [{ ...product(firstId), group_id: state.status === 'manual' ? manual : origin,
@@ -306,13 +307,25 @@ test('配置 AI 转人工规则并查看原分组和失败原因，人工可恢�
   })
   await page.goto('/#/products')
   const row = page.locator('.n-data-table-tbody tr').filter({ hasText: firstId })
+  await expect(page.getByRole('columnheader', { name: 'AI处理状态' })).toBeVisible()
   await expect(row.getByRole('button', { name: `${firstId} AI 待人工 · 3次` })).toBeVisible()
   await page.getByRole('button', { name: 'AI 处理规则', exact: true }).click()
   const rules = page.getByRole('dialog').filter({ hasText: 'AI 处理规则' })
   await rules.getByRole('switch', { name: '启用自动转人工' }).click()
+  await rules.locator('[aria-label="排除分组"]').click()
+  await page.locator('.n-base-select-option:visible').filter({ hasText: /^待改图$/ }).click()
+  await page.locator('.n-base-select-option:visible').filter({ hasText: /^待完善属性$/ }).click()
   await rules.getByRole('button', { name: '保存规则' }).click()
   await expect.poll(() => config.version).toBe(1)
-  expect(config).toMatchObject({ enabled: true, maxFailures: 3, manualGroupId: manual, excludedGroupIds: [listing] })
+  expect(config).toMatchObject({ enabled: true, maxFailures: 3, manualGroupId: manual, excludedGroupIds: [listing, origin, attributes] })
+  await page.getByRole('button', { name: 'AI 处理规则', exact: true }).click()
+  await expect(rules).toContainText('待改图')
+  await expect(rules).toContainText('待完善属性')
+  await rules.locator('[aria-label="排除分组"]').getByText('待改图', { exact: true }).locator('..')
+    .getByRole('button', { name: 'close' }).click()
+  await rules.getByRole('button', { name: '保存规则' }).click()
+  await expect.poll(() => config.version).toBe(2)
+  expect(config.excludedGroupIds).toEqual([listing, attributes])
   await row.getByRole('button', { name: `${firstId} AI 待人工 · 3次` }).click()
   const detail = page.getByRole('dialog').filter({ hasText: 'AI 处理记录' })
   await expect(detail).toContainText('原分组：待改图')
@@ -320,6 +333,33 @@ test('配置 AI 转人工规则并查看原分组和失败原因，人工可恢�
   await detail.getByRole('button', { name: '恢复处理' }).click()
   await expect.poll(() => destination).toBe('origin')
   await expect(detail).not.toBeVisible()
+})
+
+test('AI 状态读取失败可重试，排除分组仍可查看历史', async ({ page }) => {
+  await fixtures(page)
+  let queryCount = 0
+  await page.route('**/api/v1/capabilities', (route) => route.fulfill({ json: {
+    groupWrites: true, aiWorkflow: true, aiWorkflowManage: true, productEdit: true,
+    permissions: ['product.read', 'product.update', 'group.assign'],
+  } }))
+  await page.route('**/api/v1/products?*', (route) => route.fulfill({ json: {
+    items: [{ ...product(firstId), group_name: '待上架' }], total: 1, totalIncluded: true, limit: 20, offset: 0,
+  } }))
+  await page.route('**/api/v1/ai-workflow/query', (route) => {
+    queryCount++
+    if (queryCount === 1) return route.fulfill({ status: 503, json: { detail: '暂时无法读取' } })
+    return route.fulfill({ json: { items: [{ productId: firstId, stageGroupId: null, stageGroupName: '待上架',
+      status: 'excluded', participation: 'excluded', failureCount: 0, failureReason: '', lastFailureAt: null,
+      manualGroupId: null, routingError: null, updatedAt: '2026-11-23T01:00:00Z', maxFailures: 3,
+      history: [{ type: 'failed', groupId: null, groupName: '待改图', reason: '图片处理失败', at: '2026-11-23T01:00:00Z' }] }] } })
+  })
+  await page.goto('/#/products')
+  const row = page.locator('.n-data-table-tbody tr').filter({ hasText: firstId })
+  await row.getByRole('button', { name: `${firstId} AI 状态读取失败，重试` }).click()
+  await row.getByRole('button', { name: `${firstId} AI 不参与` }).click()
+  const detail = page.getByRole('dialog').filter({ hasText: 'AI 处理记录' })
+  await expect(detail).toContainText('当前状态：不参与')
+  await expect(detail).toContainText('待改图 · 失败：图片处理失败')
 })
 
 for (const platform of ['douyin', 'pinduoduo']) {

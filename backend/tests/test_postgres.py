@@ -358,7 +358,10 @@ def test_ai_workflow_api_respects_group_scope_and_listing_exclusion(engine, tmp_
             excluded = {"productId": listing_product, "groupId": listing, "attemptId": str(uuid4())}
             assert client.post("/api/v1/ai-workflow/claim", json=excluded).status_code == 409
             items = client.post("/api/v1/ai-workflow/query", json={"productIds": [product, listing_product]}).json()["items"]
-            assert [item["productId"] for item in items] == [product]
+            by_id = {item["productId"]: item for item in items}
+            assert by_id[product]["failureCount"] == 1
+            assert by_id[listing_product]["status"] == "excluded"
+            assert by_id[listing_product]["participation"] == "excluded"
         limited = Principal("limited", principal.permissions, frozenset({source}))
         with pytest.raises(Exception) as error:
             workflow.claim(product, source, str(uuid4()), limited)
@@ -397,7 +400,9 @@ def test_ai_workflow_completion_fences_saved_version_and_keeps_listing_separate(
         assert error.value.status == 409
         done = service.finish(product, attempt, "completed", "", listing, MASTER, saved["version"])
         assert done["status"] == "pending" and done["failureCount"] == 0
-        assert service.query([product], MASTER) == []
+        state = service.query([product], MASTER)[0]
+        assert state["status"] == "excluded" and state["participation"] == "excluded"
+        assert any(event["type"] == "completed" for event in state["history"])
         with engine.connect() as conn:
             assert conn.execute(text("SELECT group_id::text FROM products WHERE product_id=:id"), {"id": product}).scalar_one() == listing
     finally:
@@ -405,6 +410,42 @@ def test_ai_workflow_completion_fences_saved_version_and_keeps_listing_separate(
             conn.execute(text("DELETE FROM products WHERE product_id=:id"), {"id": product})
             conn.execute(text("DELETE FROM product_groups WHERE group_id::text=ANY(CAST(:ids AS text[]))"),
                          {"ids": [source, manual, listing]})
+
+
+def test_ai_workflow_excluding_running_group_keeps_failure_without_moving(engine, tmp_path):
+    from uuid import UUID, uuid4
+    from app.core.security.scoped_tokens import MASTER
+    from app.modules.ai_workflow.service import WorkflowError, WorkflowService
+    from app.modules.ai_workflow.store import WorkflowConfig, WorkflowStore
+
+    repo = ProductRepository(engine)
+    products = ProductService(repo, Settings(_env_file=None))
+    label = uuid4().hex[:8]
+    source = str(products.save_group("排除来源" + label)["group"]["groupId"])
+    manual = str(products.save_group("排除人工" + label)["group"]["groupId"])
+    product = repo.create_manual("排除时正在处理", group_id=source)
+    store = WorkflowStore(tmp_path / "exclude-running.sqlite3")
+    config = store.save_config(WorkflowConfig(enabled=True, manualGroupId=manual, maxFailures=1))
+    workflow = WorkflowService(engine, store)
+    try:
+        attempt = str(uuid4())
+        workflow.claim(product, source, attempt, MASTER)
+        store.save_config(config.model_copy(update={"excludedGroupIds": [UUID(source)]}))
+        result = workflow.finish(product, attempt, "failed", "图片处理失败", None, MASTER)
+        assert result["status"] == "pending" and result["failureCount"] == 1
+        state = workflow.query([product], MASTER)[0]
+        assert state["participation"] == "excluded" and state["failureReason"] == "图片处理失败"
+        assert state["failureCount"] == 1 and state["maxFailures"] == 1
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT group_id::text FROM products WHERE product_id=:id"), {"id": product}).scalar_one() == source
+        with pytest.raises(WorkflowError) as error:
+            workflow.claim(product, source, str(uuid4()), MASTER)
+        assert error.value.status == 409
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM products WHERE product_id=:id"), {"id": product})
+            conn.execute(text("DELETE FROM product_groups WHERE group_id::text=ANY(CAST(:ids AS text[]))"),
+                         {"ids": [source, manual]})
 
 
 def test_ai_workflow_preserves_failure_if_manual_group_disappears(engine, tmp_path):

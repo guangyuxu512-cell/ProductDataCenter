@@ -74,7 +74,10 @@ export interface AiWorkflowState {
   productId: string
   stageGroupId: string | null
   stageGroupName: string
-  status: 'pending' | 'running' | 'paused' | 'routing' | 'manual' | 'completed' | 'conflict'
+  status: 'pending' | 'running' | 'paused' | 'routing' | 'manual' | 'completed' | 'conflict' | 'excluded' | 'untracked'
+  participation?: 'active' | 'excluded'
+  maxFailures?: number
+  autoRoutingEnabled?: boolean
   failureCount: number
   failureReason: string
   lastFailureAt: string | null
