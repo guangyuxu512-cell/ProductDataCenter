@@ -15,7 +15,7 @@ const options = computed(() => [
     .map((group) => ({ label: group.name, value: group.groupId })),
 ])
 const labels: Record<string, string> = { pending: '待处理', running: '处理中', paused: '已暂停', routing: '转组中',
-  manual: '待人工处理', completed: '已完成', conflict: '待核对' }
+  manual: '待人工处理', completed: '已完成', conflict: '待核对', excluded: '不参与', untracked: '暂无记录' }
 const eventLabels: Record<string, string> = { claimed: '领取', failed: '失败', paused: '暂停', completed: '完成',
   expired: '领取超时', resumed: '人工恢复' }
 watch(() => props.show, () => { destination.value = 'origin' })
@@ -38,6 +38,8 @@ async function confirm() {
       <div>当前状态：{{ labels[state.status] || state.status }}</div>
       <div>原分组：{{ state.stageGroupName || '未分组' }}</div>
       <div>连续失败：{{ state.failureCount }} 次</div>
+      <NText v-if="state.participation === 'excluded'" depth="3">当前分组不接受新的 AI 处理任务，也不会自动转人工；已有处理记录保留。</NText>
+      <NText v-else-if="state.autoRoutingEnabled === false" depth="3">自动转人工未启用。</NText>
       <div v-if="state.failureReason">最近原因：{{ state.failureReason }}</div>
       <div v-if="state.routingError">{{ state.routingError }}</div>
       <NFormItem v-if="state.status === 'manual'" label="恢复到"><AppSelect v-model="destination" :options="options" filterable aria-label="恢复分组" /></NFormItem>

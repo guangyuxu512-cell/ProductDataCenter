@@ -128,16 +128,16 @@ class WorkflowService:
         result = []
         for row in rows:
             product = dict(row)
-            # Listing is a shared per-shop random-selection pool, never a
-            # single AI-owned product-stage queue.
-            if product["group_id"] in excluded or _listing_group(product["group_name"]):
-                continue
+            # Exclusion controls new work and automatic routing, not whether
+            # a person can see the product's previous processing records.
+            is_excluded = product["group_id"] in excluded or _listing_group(product["group_name"])
             state = records.get(product["product_id"])
             if not state:
-                if (not config.enabled or product["group_id"] in excluded or product["group_id"] == manual
-                        or _listing_group(product["group_name"])):
-                    continue
                 state = _new_state(product)  # Read-only projection, no persisted work is created.
+                if is_excluded:
+                    state["status"] = "excluded"
+                elif manual is not None and product["group_id"] == manual:
+                    state["status"] = "untracked"
             move = state.get("pendingMove") or {}
             if state.get("status") == "routing":
                 valid_groups = {move.get("sourceGroupId"), move.get("targetGroupId")}
@@ -148,12 +148,20 @@ class WorkflowService:
             else:
                 valid_groups = {state.get("stageGroupId")}
             if product["group_id"] not in valid_groups:
-                if product["group_id"] in excluded or product["group_id"] == manual or _listing_group(product["group_name"]):
-                    continue
                 projected = _new_state(product, state.get("history", []))
                 projected["updatedAt"] = state.get("updatedAt")
+                if is_excluded:
+                    projected["status"] = "excluded"
+                elif manual is not None and product["group_id"] == manual:
+                    projected["status"] = "untracked"
                 state = projected
-            result.append(public_state(state))
+            elif (is_excluded and state.get("status") == "pending"
+                    and not state.get("failureCount") and not state.get("failureReason")):
+                # A completed handoff may have persisted an empty pending state
+                # in a listing group. It is not available to claim there.
+                state = {**state, "status": "excluded"}
+            result.append({**public_state(state), "participation": "excluded" if is_excluded else "active",
+                           "maxFailures": config.maxFailures, "autoRoutingEnabled": config.enabled})
         return result
 
     def claim(self, product_id: str, expected_group: str | None, attempt_id: str, principal: Principal) -> dict:
@@ -263,7 +271,10 @@ class WorkflowService:
                     elif outcome == "failed":
                         state.update(status="pending", failureCount=state.get("failureCount", 0) + 1,
                                      failureReason=reason, lastFailureAt=timestamp())
-                        if config.enabled and state["failureCount"] >= config.maxFailures:
+                        excluded = {str(x) for x in config.excludedGroupIds}
+                        if (config.enabled and product["group_id"] not in excluded
+                                and not _listing_group(product["group_name"])
+                                and state["failureCount"] >= config.maxFailures):
                             target = str(config.manualGroupId)
                             _group_allowed(principal, target)
                             try:

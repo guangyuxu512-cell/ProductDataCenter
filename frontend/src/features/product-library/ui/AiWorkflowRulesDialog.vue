@@ -12,6 +12,10 @@ const loading = ref(false), saving = ref(false)
 const config = ref<AiWorkflowConfig>({ version: 0, enabled: false, maxFailures: 3, manualGroupId: null, excludedGroupIds: [] })
 const options = computed(() => props.groups.map((group) => ({ label: group.name, value: group.groupId })))
 
+function updateExcludedGroups(values: Array<string | number>) {
+  config.value.excludedGroupIds = values.map(String)
+}
+
 watch(() => props.show, async (show) => {
   if (!show) return
   loading.value = true
@@ -56,8 +60,10 @@ async function save() {
       <NFormItem label="自动转人工"><NSwitch v-model:value="config.enabled" aria-label="启用自动转人工" /></NFormItem>
       <NFormItem label="连续失败次数"><NInputNumber v-model:value="config.maxFailures" :min="1" :max="20" :precision="0" aria-label="连续失败次数" /></NFormItem>
       <NFormItem label="待人工处理分组"><AppSelect v-model="config.manualGroupId" :options="options" filterable aria-label="待人工处理分组" /></NFormItem>
-      <NFormItem label="不参与 AI 处理的分组"><AppSelect v-model="config.excludedGroupIds" :options="options" multiple filterable aria-label="排除分组" /></NFormItem>
-      <NText depth="3">“待上架”不参与前置 AI 处理；新建分组默认使用此规则，可在这里排除。</NText>
+      <NFormItem label="不参与 AI 处理的分组"><AppSelect :model-value="config.excludedGroupIds" :options="options"
+        multiple filterable aria-label="排除分组" @update:values="updateExcludedGroups" /></NFormItem>
+      <NText depth="3">排除的分组不接受新的 AI 处理任务，也不会触发自动转人工；仍可正常查看、编辑和上架。已开始的任务可以上报结果。</NText>
+      <NText depth="3">“待上架”和“已上架”不参与前置 AI 处理；新建分组默认使用此规则，可在这里排除。</NText>
     </NSpace>
   </AppDialog>
 </template>

@@ -372,12 +372,19 @@ function renderListingStatus(id: string) {
 
 function renderAiStatus(id: string) {
   const item = aiWorkflowById.value.get(id)
-  if (!item) return null
+  if (!item) {
+    if (aiWorkflow.isError.value) return h('button', { type: 'button', class: 'product-library-precheck product-library-precheck--warning',
+      'aria-label': `${id} AI 状态读取失败，重试`, onClick: () => { void aiWorkflow.refetch() } }, '读取失败，重试')
+    if (!capabilities.data.value?.aiWorkflow) return '未启用'
+    return aiWorkflow.isFetching.value ? '加载中' : '暂无记录'
+  }
   const labels = { pending: '待处理', running: '处理中', paused: '已暂停', routing: '转组中',
-    manual: '待人工', completed: '已完成', conflict: '待核对' }
+    manual: '待人工', completed: '已完成', conflict: '待核对', excluded: '不参与', untracked: '暂无记录' }
   const tone = item.status === 'manual' || item.status === 'paused' || item.status === 'conflict' ? 'warning'
     : item.status === 'running' ? 'running' : item.status === 'completed' ? 'ready' : 'idle'
-  const label = `AI ${labels[item.status]}${item.failureCount ? ` · ${item.failureCount}次` : ''}`
+  const excluded = item.participation === 'excluded' && item.status !== 'excluded' ? '（已排除）' : ''
+  const failures = item.failureCount ? ` · ${item.failureCount}${item.maxFailures ? `/${item.maxFailures}` : '次'}` : ''
+  const label = `AI ${labels[item.status]}${excluded}${failures}`
   const button = h('button', { type: 'button', class: ['product-library-precheck', `product-library-precheck--${tone}`],
     'aria-label': `${id} ${label}`, onClick: () => { aiDetailId.value = id } }, [h('span', label)])
   return h(NTooltip, { placement: 'top-start' }, { trigger: () => button,
@@ -402,9 +409,8 @@ const columns = computed<DataTableColumns<ProductRow>>(() => [
     if (code === 'jushuitan') return '聚水潭'
     return code ? h(PlatformDisplay, { code }) : (row.source_platform || '—')
   } },
-  { title: '分组', key: 'group_name', width: 130, align: 'center', render: (row) => h('div', [
-    h('div', row.group_name || '未分组'), renderAiStatus(row.product_id),
-  ]) },
+  { title: '分组', key: 'group_name', width: 130, align: 'center', render: (row) => row.group_name || '未分组' },
+  { title: 'AI处理状态', key: 'ai_workflow', width: 160, align: 'center', render: (row) => renderAiStatus(row.product_id) },
   { title: '店铺', key: 'shop_name', width: 140, align: 'center', ellipsis: { tooltip: true } },
   { title: '类目', key: 'category_path', width: 260, align: 'center', render: (row) => h(NEllipsis, { tooltip: true, lineClamp: 2 }, () => categoryPath(row)) },
   { title: '当前价格', key: 'price', width: 120, align: 'center', render: (row) => priceRange(row) },
@@ -461,7 +467,7 @@ const columns = computed<DataTableColumns<ProductRow>>(() => [
       <DataTable :columns="columns" :data="rows" :loading="list.isFetching.value && (!(silentGroupRefresh || backgroundRefreshing) || list.isPlaceholderData.value)"
         :inert="(list.isFetching.value && (!(silentGroupRefresh || backgroundRefreshing) || list.isPlaceholderData.value)) || undefined"
         :error="list.error.value && !list.data.value ? errorText(list.error.value) : null" :row-key="(row: ProductRow) => row.product_id"
-        :checked-row-keys="selected" :scroll-x="1690" viewport="fill" appearance="list" show-header-when-empty
+        :checked-row-keys="selected" :scroll-x="1850" viewport="fill" appearance="list" show-header-when-empty
         empty-description="暂无商品" @update:checked-row-keys="selected = $event.map(String)" @retry="refresh" />
       <PaginationBar :inert="(list.isFetching.value && (!(silentGroupRefresh || backgroundRefreshing) || list.isPlaceholderData.value)) || undefined" :page="filters.page" :page-size="filters.pageSize" :item-count="total" density="compact"
         @update:page="filters.page = $event" @update:page-size="filters.pageSize = $event; filters.page = 1" />
