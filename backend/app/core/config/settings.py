@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     precheck_group_rules_file: Path | None = None
     # Listing diagnostics are kept apart from product packages and normal prechecks.
     listing_readiness_file: Path | None = None
+    # Product AI handoffs are service-owned metadata, never part of UU packages.
+    ai_workflow_file: Path | None = None
     data_root: Path = Path("/data")
     # User-uploaded product images live on a persistent NAS mount.  A public
     # URL is configured explicitly; the incoming Host header is never trusted.
@@ -117,6 +119,11 @@ class Settings(BaseSettings):
         if self.listing_readiness_file:
             return self.listing_readiness_file
         return self.category_cache_file.with_name("listing-readiness.sqlite3") if self.category_cache_file else None
+
+    def configured_ai_workflow(self) -> Path | None:
+        if self.ai_workflow_file:
+            return self.ai_workflow_file
+        return self.category_cache_file.with_name("ai-workflow.sqlite3") if self.category_cache_file else None
 
 
 @lru_cache

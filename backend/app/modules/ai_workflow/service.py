@@ -1,0 +1,348 @@
+"""Product-stage attempts and crash-recoverable group handoffs."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import hashlib
+import re
+from uuid import UUID
+
+from sqlalchemy import text
+
+from app.core.security.scoped_tokens import Principal
+from app.modules.products.queries import group_scope_sql
+from .store import WorkflowStore
+
+LEASE = timedelta(minutes=30)
+
+
+class WorkflowError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+
+
+def now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def timestamp() -> str:
+    return now().isoformat(timespec="seconds")
+
+
+def clean_reason(value: str) -> str:
+    value = " ".join(value.split())
+    value = re.sub(r"https?://\S+", "[链接已隐藏]", value, flags=re.I)
+    value = re.sub(r"pdc_[A-Za-z0-9_-]+|Bearer\s+\S+", "[凭据已隐藏]", value, flags=re.I)
+    return re.sub(r"\b(?:cookie|token|authorization)\s*[:=]\s*\S+", "[凭据已隐藏]", value, flags=re.I)[:500]
+
+
+def _actor(principal: Principal) -> str:
+    return principal.token_id or "legacy-admin"
+
+
+def _listing_group(name: str | None) -> bool:
+    return bool(name and ("待上架" in name or "已上架" in name))
+
+
+def _group_allowed(principal: Principal, group_id: str | None) -> None:
+    if principal.groups is not None and (group_id or "ungrouped") not in principal.groups:
+        raise WorkflowError(403, "当前 Token 无权访问目标分组")
+
+
+def _owner(state: dict, principal: Principal) -> None:
+    if not principal.master and state.get("actor") != _actor(principal):
+        raise WorkflowError(403, "该处理任务由其他 Token 领取")
+
+
+def _new_state(product: dict, history: list | None = None) -> dict:
+    return {"productId": product["product_id"], "stageGroupId": product["group_id"],
+            "stageGroupName": product["group_name"] or "未分组", "status": "pending",
+            "failureCount": 0, "failureReason": "", "lastFailureAt": None,
+            "attemptId": None, "actor": None, "leaseUntil": None, "pendingMove": None,
+            "manualGroupId": None, "history": history or [], "updatedAt": timestamp()}
+
+
+def _event(state: dict, kind: str, attempt_id: str | None, reason: str = "") -> None:
+    state.setdefault("history", []).append({"type": kind, "attemptId": attempt_id,
+        "groupId": state.get("stageGroupId"), "groupName": state.get("stageGroupName"),
+        "reason": reason, "at": timestamp(), "actor": state.get("actor")})
+
+
+def public_state(state: dict) -> dict:
+    result = {k: state.get(k) for k in ("productId", "stageGroupId", "stageGroupName", "status", "failureCount",
+                                        "failureReason", "lastFailureAt", "leaseUntil", "manualGroupId", "updatedAt")}
+    result["routingError"] = state.get("routingError") or None
+    result["history"] = [{k: v for k, v in item.items() if k not in {"actor", "attemptId"}}
+                         for item in state.get("history", [])]
+    return result
+
+
+class WorkflowService:
+    def __init__(self, engine, store: WorkflowStore):
+        self.engine = engine
+        self.store = store
+
+    @staticmethod
+    def _product(conn, product_id: str, principal: Principal | None = None, lock: bool = True) -> dict | None:
+        scope, params = group_scope_sql(principal.groups if principal else None, "p")
+        query = ("SELECT p.product_id,p.group_id::text AS group_id,g.group_name,p.uu_json::text AS package FROM products p "
+                 "LEFT JOIN product_groups g ON g.group_id=p.group_id "
+                 "WHERE p.product_id=:id" + scope + (" FOR UPDATE OF p" if lock else ""))
+        row = conn.execute(text(query), {"id": product_id, **params}).mappings().first()
+        return dict(row) if row else None
+
+    @staticmethod
+    def _destination(conn, group_id: str | None) -> str:
+        if group_id is None:
+            return "未分组"
+        row = conn.execute(text("SELECT group_name FROM product_groups WHERE group_id=CAST(:id AS uuid) FOR KEY SHARE"),
+                           {"id": group_id}).first()
+        if not row:
+            raise WorkflowError(409, "目标分组不存在，请重新设置")
+        return row[0]
+
+    @staticmethod
+    def _begin_move(conn, db, store, product: dict, state: dict, target: str | None, kind: str) -> None:
+        target_name = WorkflowService._destination(conn, target)
+        state["status"] = "routing"
+        state["pendingMove"] = {"sourceGroupId": product["group_id"], "targetGroupId": target,
+                                "targetGroupName": target_name, "kind": kind}
+        state["routingError"] = None
+        state["updatedAt"] = timestamp()
+        store.put_locked(db, state)
+        conn.execute(text("UPDATE products SET group_id=CAST(:target AS uuid) WHERE product_id=:id"),
+                     {"target": target, "id": product["product_id"]})
+
+    def query(self, ids: list[str], principal: Principal) -> list[dict]:
+        if not ids:
+            return []
+        scope, params = group_scope_sql(principal.groups, "p")
+        with self.engine.connect() as conn:
+            rows = conn.execute(text("SELECT p.product_id,p.group_id::text AS group_id,g.group_name FROM products p "
+                "LEFT JOIN product_groups g ON g.group_id=p.group_id WHERE p.product_id=ANY(CAST(:ids AS text[]))" + scope),
+                {"ids": ids, **params}).mappings().all()
+        records = self.store.read([row["product_id"] for row in rows])
+        config = self.store.config()
+        excluded = {str(x) for x in config.excludedGroupIds}
+        manual = str(config.manualGroupId) if config.manualGroupId else None
+        result = []
+        for row in rows:
+            product = dict(row)
+            # Listing is a shared per-shop random-selection pool, never a
+            # single AI-owned product-stage queue.
+            if product["group_id"] in excluded or _listing_group(product["group_name"]):
+                continue
+            state = records.get(product["product_id"])
+            if not state:
+                if (not config.enabled or product["group_id"] in excluded or product["group_id"] == manual
+                        or _listing_group(product["group_name"])):
+                    continue
+                state = _new_state(product)  # Read-only projection, no persisted work is created.
+            move = state.get("pendingMove") or {}
+            if state.get("status") == "routing":
+                valid_groups = {move.get("sourceGroupId"), move.get("targetGroupId")}
+            elif state.get("status") == "manual":
+                valid_groups = {state.get("manualGroupId")}
+            elif state.get("status") == "conflict":
+                valid_groups = {state.get("conflictGroupId")}
+            else:
+                valid_groups = {state.get("stageGroupId")}
+            if product["group_id"] not in valid_groups:
+                if product["group_id"] in excluded or product["group_id"] == manual or _listing_group(product["group_name"]):
+                    continue
+                projected = _new_state(product, state.get("history", []))
+                projected["updatedAt"] = state.get("updatedAt")
+                state = projected
+            result.append(public_state(state))
+        return result
+
+    def claim(self, product_id: str, expected_group: str | None, attempt_id: str, principal: Principal) -> dict:
+        with self.engine.begin() as conn:
+            product = self._product(conn, product_id, principal)
+            if not product:
+                raise WorkflowError(404, "商品不存在或无权访问")
+            if product["group_id"] != expected_group:
+                raise WorkflowError(409, "商品分组已变化，请重新读取")
+            if product["package"] is None:
+                raise WorkflowError(409, "商品缺少数据包，无法开始处理")
+            version = hashlib.sha256(product["package"].encode("utf-8")).hexdigest()
+            with self.store.transaction() as db:
+                config = self.store.config_locked(db)
+                manual = str(config.manualGroupId) if config.manualGroupId else None
+                excluded = {str(x) for x in config.excludedGroupIds}
+                if product["group_id"] == manual and manual is not None:
+                    raise WorkflowError(409, "待人工处理商品请先由人工恢复")
+                if product["group_id"] in excluded or _listing_group(product["group_name"]):
+                    raise WorkflowError(409, "此分组不属于前置 AI 处理流程")
+                if config.enabled:
+                    _group_allowed(principal, manual)
+                    self._destination(conn, manual)
+                state = self.store.get_locked(db, product_id)
+                if state and state.get("status") == "routing":
+                    raise WorkflowError(409, "商品正在转组，请稍后重试")
+                if not state or state.get("stageGroupId") != product["group_id"]:
+                    state = _new_state(product, state.get("history", []) if state else None)
+                if state.get("status") == "manual":
+                    raise WorkflowError(409, "商品待人工处理，请先恢复")
+                if state.get("status") == "running":
+                    expiry = datetime.fromisoformat(state["leaseUntil"])
+                    if expiry > now():
+                        if state.get("attemptId") == attempt_id:
+                            _owner(state, principal)
+                            return {**public_state(state), "attemptId": attempt_id, "version": version}
+                        raise WorkflowError(409, "商品正在由其他处理任务使用")
+                    if state.get("attemptId") == attempt_id:
+                        raise WorkflowError(409, "处理任务已过期，请使用新的任务编号")
+                    _event(state, "expired", state.get("attemptId"), "处理任务超时，未计为商品失败")
+                if state.get("status") == "completed":
+                    raise WorkflowError(409, "本环节已完成，请先移动到下一环节")
+                if any(event.get("attemptId") == attempt_id and event.get("type") in {"failed", "paused", "completed"}
+                       for event in state.get("history", [])):
+                    raise WorkflowError(409, "此处理任务已经结束，请使用新的任务编号")
+                state.update(status="running", attemptId=attempt_id, actor=_actor(principal),
+                             leaseUntil=(now() + LEASE).isoformat(timespec="seconds"), updatedAt=timestamp())
+                _event(state, "claimed", attempt_id)
+                self.store.put_locked(db, state)
+        return {**public_state(state), "attemptId": attempt_id, "version": version}
+
+    def heartbeat(self, product_id: str, attempt_id: str, principal: Principal) -> dict:
+        with self.engine.begin() as conn:
+            product = self._product(conn, product_id, principal)
+            if not product:
+                raise WorkflowError(404, "商品不存在或无权访问")
+            with self.store.transaction() as db:
+                state = self.store.get_locked(db, product_id)
+                self._check_running(state, product, attempt_id, principal)
+                state["leaseUntil"] = (now() + LEASE).isoformat(timespec="seconds")
+                state["updatedAt"] = timestamp()
+                self.store.put_locked(db, state)
+        return {**public_state(state), "attemptId": attempt_id}
+
+    @staticmethod
+    def _check_running(state: dict | None, product: dict, attempt_id: str, principal: Principal) -> None:
+        if not state or state.get("status") != "running" or state.get("attemptId") != attempt_id:
+            raise WorkflowError(409, "处理任务已结束或已被替换")
+        _owner(state, principal)
+        if state.get("stageGroupId") != product["group_id"]:
+            raise WorkflowError(409, "商品分组已变化，请重新读取")
+        if datetime.fromisoformat(state["leaseUntil"]) <= now():
+            raise WorkflowError(409, "处理任务已过期，请重新领取")
+
+    def finish(self, product_id: str, attempt_id: str, outcome: str, reason: str,
+               next_group: str | None, principal: Principal, expected_version: str | None = None) -> dict:
+        move = False
+        with self.engine.begin() as conn:
+            product = self._product(conn, product_id, principal)
+            if not product:
+                raise WorkflowError(404, "商品不存在或无权访问")
+            with self.store.transaction() as db:
+                state = self.store.get_locked(db, product_id)
+                # A repeated report cannot consume an additional failure.
+                duplicate = next((e for e in reversed((state or {}).get("history", []))
+                                  if e.get("attemptId") == attempt_id and e.get("type") in {"failed", "paused", "completed"}), None)
+                if duplicate:
+                    if not principal.master and duplicate.get("actor") != _actor(principal):
+                        raise WorkflowError(403, "该处理任务由其他 Token 领取")
+                    if duplicate["type"] != outcome:
+                        raise WorkflowError(409, "该处理任务已经以其他结果结束")
+                    move = state.get("status") == "routing"
+                else:
+                    self._check_running(state, product, attempt_id, principal)
+                    if outcome == "completed":
+                        version = hashlib.sha256((product["package"] or "").encode("utf-8")).hexdigest()
+                        if not expected_version or version != expected_version:
+                            raise WorkflowError(409, "商品内容已变化，请读取最新版本后确认完成")
+                    config = self.store.config_locked(db)
+                    reason = clean_reason(reason)
+                    if outcome in {"failed", "paused"} and not reason:
+                        raise WorkflowError(422, "请填写失败原因")
+                    _event(state, outcome, attempt_id, reason)
+                    state.update(attemptId=None, leaseUntil=None, updatedAt=timestamp())
+                    if outcome == "paused":
+                        state.update(status="paused", failureReason=reason)
+                    elif outcome == "failed":
+                        state.update(status="pending", failureCount=state.get("failureCount", 0) + 1,
+                                     failureReason=reason, lastFailureAt=timestamp())
+                        if config.enabled and state["failureCount"] >= config.maxFailures:
+                            target = str(config.manualGroupId)
+                            _group_allowed(principal, target)
+                            try:
+                                self._begin_move(conn, db, self.store, product, state, target, "manual")
+                            except WorkflowError:
+                                # Preserve the third failure and retry when the
+                                # selected destination becomes available.
+                                state.update(status="routing", routingError="目标分组不存在，请检查设置",
+                                    pendingMove={"sourceGroupId": product["group_id"], "targetGroupId": target,
+                                                 "targetGroupName": "待人工处理", "kind": "manual"})
+                            move = True
+                    else:
+                        state.update(status="completed", failureCount=0, failureReason="", lastFailureAt=None)
+                        if next_group != product["group_id"] and next_group is not None:
+                            _group_allowed(principal, next_group)
+                            self._begin_move(conn, db, self.store, product, state, next_group, "advance")
+                            move = True
+                    self.store.put_locked(db, state)
+        if move:
+            self.reconcile(product_id)
+            state = self.store.read([product_id]).get(product_id, state)
+        return public_state(state)
+
+    def resume(self, product_id: str, destination: str, principal: Principal) -> dict:
+        with self.engine.begin() as conn:
+            product = self._product(conn, product_id, principal)
+            if not product:
+                raise WorkflowError(404, "商品不存在或无权访问")
+            with self.store.transaction() as db:
+                state = self.store.get_locked(db, product_id)
+                if not state or state.get("status") != "manual" or state.get("manualGroupId") != product["group_id"]:
+                    raise WorkflowError(409, "商品不在待人工处理状态")
+                target = state.get("stageGroupId") if destination == "origin" else None if destination == "ungrouped" else str(UUID(destination))
+                _group_allowed(principal, target)
+                if target == product["group_id"]:
+                    raise WorkflowError(409, "请选择待人工分组以外的环节")
+                _event(state, "resumed", None)
+                self._begin_move(conn, db, self.store, product, state, target, "resume")
+        self.reconcile(product_id)
+        return public_state(self.store.read([product_id])[product_id])
+
+    def reconcile(self, product_id: str) -> bool:
+        """Finish an interrupted cross-store move without moving a changed product.
+
+        The intent is committed in SQLite before PostgreSQL commits. If the
+        process dies between commits, a later pass safely applies or confirms
+        only the recorded source-to-target transition.
+        """
+        moved = False
+        with self.engine.begin() as conn:
+            product = self._product(conn, product_id)
+            with self.store.transaction() as db:
+                state = self.store.get_locked(db, product_id)
+                if not state or state.get("status") != "routing":
+                    return False
+                move = state.get("pendingMove") or {}
+                if not product:
+                    state.update(status="conflict", routingError="商品已不存在", updatedAt=timestamp())
+                elif product["group_id"] == move.get("targetGroupId"):
+                    kind = move.get("kind")
+                    if kind == "manual":
+                        state.update(status="manual", manualGroupId=product["group_id"], pendingMove=None,
+                                     routingError=None, updatedAt=timestamp())
+                    else:
+                        state = _new_state(product, state.get("history", []))
+                    moved = True
+                elif product["group_id"] != move.get("sourceGroupId"):
+                    state.update(status="conflict", conflictGroupId=product["group_id"],
+                                 routingError="商品分组已变更，未自动覆盖", updatedAt=timestamp())
+                else:
+                    try:
+                        self._destination(conn, move.get("targetGroupId"))
+                    except WorkflowError:
+                        state.update(routingError="目标分组不存在，请检查设置", updatedAt=timestamp())
+                    else:
+                        conn.execute(text("UPDATE products SET group_id=CAST(:target AS uuid) WHERE product_id=:id"),
+                                     {"target": move.get("targetGroupId"), "id": product_id})
+                        moved = True
+                self.store.put_locked(db, state)
+        if moved and state.get("status") == "routing":
+            return self.reconcile(product_id)
+        return moved

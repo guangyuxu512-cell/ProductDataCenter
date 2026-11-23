@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
-import type { ProductPatch } from '../src/features/product-library/api/products'
+import type { AiWorkflowState, ProductPatch } from '../src/features/product-library/api/products'
 
 const firstId = '3760269504500859111'
 const image = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120"><rect width="120" height="120" fill="#e2e8f0"/><rect x="30" y="25" width="60" height="75" rx="8" fill="#94a3b8"/></svg>')
@@ -267,6 +267,59 @@ test('配置自动分组规则并重新打开读回', async ({ page }) => {
   await page.getByRole('button', { name: '自动分组', exact: true }).click()
   await expect(dialog.getByText('规则 1', { exact: true })).toBeVisible()
   await expect(dialog).toContainText('正价品')
+})
+
+test('配置 AI 转人工规则并查看原分组和失败原因，人工可恢复', async ({ page }) => {
+  await fixtures(page)
+  const origin = '00000000-0000-4000-8000-000000000011'
+  const manual = '00000000-0000-4000-8000-000000000012'
+  const listing = '00000000-0000-4000-8000-000000000013'
+  let config = { version: 0, enabled: false, maxFailures: 3, manualGroupId: null as string | null, excludedGroupIds: [] as string[] }
+  let state: AiWorkflowState = { productId: firstId, stageGroupId: origin, stageGroupName: '待改图', status: 'manual', failureCount: 3,
+    failureReason: '图片替换失败', lastFailureAt: '2026-11-23T01:00:00Z', manualGroupId: manual, routingError: null,
+    updatedAt: '2026-11-23T01:00:00Z', history: [{ type: 'failed', groupId: origin, groupName: '待改图',
+      reason: '图片替换失败', at: '2026-11-23T01:00:00Z' }] }
+  let destination = ''
+  await page.route('**/api/v1/capabilities', (route) => route.fulfill({ json: {
+    groupWrites: true, aiWorkflow: true, aiWorkflowManage: true, productEdit: true, export: true,
+    permissions: ['product.read', 'product.update', 'group.assign'],
+  } }))
+  await page.route('**/api/v1/product-groups', (route) => route.fulfill({ json: { groups: [
+    { groupId: origin, name: '待改图', productCount: 0 }, { groupId: manual, name: '待人工处理', productCount: 1 },
+    { groupId: listing, name: '待上架', productCount: 0 },
+  ] } }))
+  await page.route('**/api/v1/products?*', (route) => route.fulfill({ json: {
+    items: [{ ...product(firstId), group_id: state.status === 'manual' ? manual : origin,
+      group_name: state.status === 'manual' ? '待人工处理' : '待改图' }], total: 1, totalIncluded: true, limit: 20, offset: 0,
+  } }))
+  await page.route('**/api/v1/ai-workflow/query', (route) => route.fulfill({ json: { items: [state] } }))
+  await page.route('**/api/v1/ai-workflow/config', (route) => {
+    if (route.request().method() === 'PUT') {
+      config = { ...route.request().postDataJSON(), version: config.version + 1 }
+    }
+    return route.fulfill({ json: config })
+  })
+  await page.route('**/api/v1/ai-workflow/resume', (route) => {
+    destination = route.request().postDataJSON().destination
+    state = { ...state, status: 'pending', failureCount: 0, failureReason: '', manualGroupId: null }
+    return route.fulfill({ json: state })
+  })
+  await page.goto('/#/products')
+  const row = page.locator('.n-data-table-tbody tr').filter({ hasText: firstId })
+  await expect(row.getByRole('button', { name: `${firstId} AI 待人工 · 3次` })).toBeVisible()
+  await page.getByRole('button', { name: 'AI 处理规则', exact: true }).click()
+  const rules = page.getByRole('dialog').filter({ hasText: 'AI 处理规则' })
+  await rules.getByRole('switch', { name: '启用自动转人工' }).click()
+  await rules.getByRole('button', { name: '保存规则' }).click()
+  await expect.poll(() => config.version).toBe(1)
+  expect(config).toMatchObject({ enabled: true, maxFailures: 3, manualGroupId: manual, excludedGroupIds: [listing] })
+  await row.getByRole('button', { name: `${firstId} AI 待人工 · 3次` }).click()
+  const detail = page.getByRole('dialog').filter({ hasText: 'AI 处理记录' })
+  await expect(detail).toContainText('原分组：待改图')
+  await expect(detail).toContainText('最近原因：图片替换失败')
+  await detail.getByRole('button', { name: '恢复处理' }).click()
+  await expect.poll(() => destination).toBe('origin')
+  await expect(detail).not.toBeVisible()
 })
 
 for (const platform of ['douyin', 'pinduoduo']) {

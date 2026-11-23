@@ -69,6 +69,8 @@ Remove-Item Env:GIT_LFS_SKIP_SMUDGE
 
 ## 验证与部署
 
+AI 商品处理状态、按环节失败计数和统一转人工规则见 [AI 商品处理说明](docs/ai-product-workflow.md)。此功能不接管待上架商品池或上架软件的多店随机选择。
+
 ```sh
 python scripts/verify-source-baseline.py
 # 在 backend 目录

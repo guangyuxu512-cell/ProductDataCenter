@@ -1,0 +1,169 @@
+"""Service-owned workflow state on the existing private persistent mount.
+
+The collector owns PostgreSQL migrations; do not add columns to product
+packages or collector tables. Each product has one bounded state record.
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import sqlite3
+import stat
+from typing import Iterator
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+from uuid import UUID
+
+
+class WorkflowConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    version: int = Field(default=0, ge=0)
+    enabled: bool = False
+    maxFailures: int = Field(default=3, ge=1, le=20)
+    manualGroupId: UUID | None = None
+    excludedGroupIds: list[UUID] = Field(default_factory=list, max_length=200)
+
+    @model_validator(mode="after")
+    def validate_config(self):
+        if self.enabled and self.manualGroupId is None:
+            raise ValueError("启用前请选择待人工处理分组")
+        if len(set(self.excludedGroupIds)) != len(self.excludedGroupIds):
+            raise ValueError("排除分组重复")
+        if self.manualGroupId and self.manualGroupId in self.excludedGroupIds:
+            raise ValueError("待人工处理分组不能同时排除")
+        return self
+
+
+class WorkflowStoreUnavailable(Exception):
+    pass
+
+
+class WorkflowConfigConflict(Exception):
+    pass
+
+
+class WorkflowStore:
+    def __init__(self, path: Path | None):
+        self.path = Path(path) if path else None
+
+    def _open(self, create: bool):
+        if self.path is None or self.path.is_symlink():
+            raise WorkflowStoreUnavailable()
+        try:
+            if not create and not self.path.exists():
+                return None
+            if create:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                except FileExistsError:
+                    pass
+                else:
+                    os.close(fd)
+            info = self.path.stat()
+            if not stat.S_ISREG(info.st_mode) or (os.name != "nt" and info.st_mode & 0o077):
+                raise WorkflowStoreUnavailable()
+            db = sqlite3.connect(str(self.path), timeout=15)
+            if create:
+                db.execute("CREATE TABLE IF NOT EXISTS workflow_config (id INTEGER PRIMARY KEY CHECK(id=1), "
+                           "version INTEGER NOT NULL, payload TEXT NOT NULL)")
+                db.execute("CREATE TABLE IF NOT EXISTS workflow_state (product_id TEXT PRIMARY KEY, "
+                           "status TEXT NOT NULL, payload TEXT NOT NULL, updated_at TEXT NOT NULL)")
+                db.execute("CREATE INDEX IF NOT EXISTS workflow_pending_moves ON workflow_state(status) "
+                           "WHERE status='routing'")
+                db.commit()
+            return db
+        except (OSError, sqlite3.Error):
+            raise WorkflowStoreUnavailable() from None
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        db = self._open(True)
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+            db.commit()
+        except (sqlite3.Error, OSError, ValueError, TypeError):
+            db.rollback()
+            raise WorkflowStoreUnavailable() from None
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    def config(self) -> WorkflowConfig:
+        db = self._open(False)
+        if db is None:
+            return WorkflowConfig()
+        try:
+            row = db.execute("SELECT version,payload FROM workflow_config WHERE id=1").fetchone()
+            return WorkflowConfig(version=row[0], **json.loads(row[1])) if row else WorkflowConfig()
+        except (sqlite3.Error, ValueError, TypeError):
+            raise WorkflowStoreUnavailable() from None
+        finally:
+            db.close()
+
+    def save_config(self, config: WorkflowConfig) -> WorkflowConfig:
+        try:
+            with self.transaction() as db:
+                row = db.execute("SELECT version FROM workflow_config WHERE id=1").fetchone()
+                version = row[0] if row else 0
+                if version != config.version:
+                    raise WorkflowConfigConflict()
+                payload = config.model_dump(mode="json", exclude={"version"})
+                db.execute("INSERT INTO workflow_config VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET "
+                           "version=excluded.version,payload=excluded.payload", (version + 1, json.dumps(payload)))
+                return WorkflowConfig(version=version + 1, **payload)
+        except (sqlite3.Error, OSError):
+            raise WorkflowStoreUnavailable() from None
+
+    @staticmethod
+    def get_locked(db: sqlite3.Connection, product_id: str) -> dict | None:
+        row = db.execute("SELECT payload FROM workflow_state WHERE product_id=?", (product_id,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    @staticmethod
+    def config_locked(db: sqlite3.Connection) -> WorkflowConfig:
+        row = db.execute("SELECT version,payload FROM workflow_config WHERE id=1").fetchone()
+        return WorkflowConfig(version=row[0], **json.loads(row[1])) if row else WorkflowConfig()
+
+    @staticmethod
+    def put_locked(db: sqlite3.Connection, state: dict) -> None:
+        # Keep a bounded history. Latest failures and their source remain when
+        # a product moves to manual handling or a later stage.
+        state["history"] = state.get("history", [])[-20:]
+        db.execute("INSERT INTO workflow_state VALUES(?,?,?,?) ON CONFLICT(product_id) DO UPDATE SET "
+                   "status=excluded.status,payload=excluded.payload,updated_at=excluded.updated_at",
+                   (state["productId"], state["status"], json.dumps(state, ensure_ascii=False, separators=(",", ":")),
+                    state["updatedAt"]))
+
+    def read(self, product_ids: list[str]) -> dict[str, dict]:
+        if not product_ids:
+            return {}
+        db = self._open(False)
+        if db is None:
+            return {}
+        try:
+            marks = ",".join("?" for _ in product_ids)
+            return {row[0]: json.loads(row[1]) for row in db.execute(
+                f"SELECT product_id,payload FROM workflow_state WHERE product_id IN ({marks})", product_ids)}
+        except (sqlite3.Error, ValueError, TypeError):
+            raise WorkflowStoreUnavailable() from None
+        finally:
+            db.close()
+
+    def pending(self, limit: int = 50) -> list[str]:
+        db = self._open(False)
+        if db is None:
+            return []
+        try:
+            return [row[0] for row in db.execute("SELECT product_id FROM workflow_state "
+                                                 "WHERE status='routing' ORDER BY updated_at LIMIT ?", (limit,))]
+        except sqlite3.Error:
+            raise WorkflowStoreUnavailable() from None
+        finally:
+            db.close()

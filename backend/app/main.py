@@ -13,6 +13,7 @@ from app.modules.prechecks.api import router as precheck_router
 from app.modules.prechecks.listing_readiness_api import router as listing_readiness_router
 from app.modules.prechecks.worker_delivery import router as worker_precheck_results_router
 from app.modules.access_tokens.api import router as access_tokens_router
+from app.modules.ai_workflow.api import router as ai_workflow_router
 
 
 @asynccontextmanager
@@ -20,16 +21,26 @@ async def lifespan(app: FastAPI):
     from app.core.config import get_settings
     settings = get_settings()
     runner = None
+    workflow_recovery = None
     if settings.auto_precheck_enabled:
         from app.core.database.session import get_database_engine
         from app.modules.prechecks.runner import PrecheckRunner
         runner = PrecheckRunner(get_database_engine(), settings)
         runner.start()
+    if settings.enable_group_writes and settings.configured_ai_workflow() and settings.database_url:
+        from app.core.database.session import get_database_engine
+        from app.modules.ai_workflow.recovery import WorkflowRecovery
+        from app.modules.ai_workflow.service import WorkflowService
+        from app.modules.ai_workflow.store import WorkflowStore
+        workflow_recovery = WorkflowRecovery(WorkflowService(get_database_engine(), WorkflowStore(settings.configured_ai_workflow())))
+        workflow_recovery.start()
     try:
         yield
     finally:
         if runner:
             runner.stop()
+        if workflow_recovery:
+            workflow_recovery.stop()
 
 
 def create_application() -> FastAPI:
@@ -46,6 +57,7 @@ def create_application() -> FastAPI:
     app.include_router(listing_readiness_router)
     app.include_router(worker_precheck_results_router)
     app.include_router(access_tokens_router)
+    app.include_router(ai_workflow_router)
     # 现有库的 schema_migrations 由手机采集项目唯一管理，本服务不执行 DDL。
     return app
 
