@@ -189,6 +189,251 @@ def engine():
     engine.dispose()
 
 
+def test_ai_workflow_three_failures_resume_and_precheck_protection(engine, tmp_path):
+    from uuid import uuid4
+    from app.core.security.scoped_tokens import MASTER
+    from app.modules.ai_workflow.service import WorkflowError, WorkflowService
+    from app.modules.ai_workflow.store import WorkflowConfig, WorkflowStore
+    from app.modules.prechecks.group_rules import GroupRule, GroupRules, GroupRuleStore
+    from app.modules.prechecks.queue import PrecheckQueue
+
+    repo = ProductRepository(engine)
+    products = ProductService(repo, Settings(_env_file=None))
+    label = uuid4().hex[:8]
+    source = str(products.save_group("AI 原分组" + label)["group"]["groupId"])
+    manual = str(products.save_group("AI 待人工" + label)["group"]["groupId"])
+    unexpected = str(products.save_group("预检目标" + label)["group"]["groupId"])
+    product = repo.create_manual("AI 流程隔离商品", group_id=source)
+    store = WorkflowStore(tmp_path / "ai-workflow.sqlite3")
+    store.save_config(WorkflowConfig(enabled=True, manualGroupId=manual))
+    workflow = WorkflowService(engine, store)
+    try:
+        with engine.connect() as conn:
+            original = conn.execute(text("SELECT uu_json::text FROM products WHERE product_id=:id"), {"id": product}).scalar_one()
+        ids = [str(uuid4()) for _ in range(3)]
+        for index, attempt in enumerate(ids):
+            claimed = workflow.claim(product, source, attempt, MASTER)
+            assert claimed["status"] == "running"
+            result = workflow.finish(product, attempt, "failed", "图片处理失败", None, MASTER)
+            assert result["failureCount"] == index + 1
+            assert result["status"] == ("manual" if index == 2 else "pending")
+        assert result["stageGroupId"] == source and result["manualGroupId"] == manual
+        assert result["stageGroupName"] == "AI 原分组" + label and result["failureReason"] == "图片处理失败"
+        assert workflow.finish(product, ids[-1], "failed", "图片处理失败", None, MASTER)["failureCount"] == 3
+        with pytest.raises(WorkflowError):
+            workflow.claim(product, manual, str(uuid4()), MASTER)
+
+        rules = GroupRuleStore(tmp_path / "rules.sqlite3")
+        rules.save(GroupRules(rules=[GroupRule(source="all", passed=unexpected, incomplete=unexpected)]))
+        queue = PrecheckQueue(engine, rules, store)
+        with engine.begin() as conn:
+            claim = dict(conn.execute(text("UPDATE product_prechecks SET state='running',attempts=99 "
+                "WHERE product_id=:id RETURNING product_id,revision,attempts"), {"id": product}).mappings().one())
+        assert queue.complete(claim, {"status": "ready", "title": "隔离商品", "issues": []})
+        with engine.connect() as conn:
+            current = conn.execute(text("SELECT group_id::text,uu_json::text FROM products WHERE product_id=:id"),
+                                   {"id": product}).one()
+        assert current == (manual, original)
+        resumed = workflow.resume(product, "origin", MASTER)
+        assert resumed["status"] == "pending" and resumed["failureCount"] == 0
+        assert any(event["type"] == "failed" for event in resumed["history"])
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT group_id::text FROM products WHERE product_id=:id"), {"id": product}).scalar_one() == source
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM products WHERE product_id=:id"), {"id": product})
+            conn.execute(text("DELETE FROM product_groups WHERE group_id::text=ANY(CAST(:ids AS text[]))"),
+                         {"ids": [source, manual, unexpected]})
+
+
+def test_ai_workflow_concurrent_claims_and_system_pause(engine, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from uuid import uuid4
+    from app.core.security.scoped_tokens import MASTER
+    from app.modules.ai_workflow.service import WorkflowError, WorkflowService
+    from app.modules.ai_workflow.store import WorkflowStore
+
+    repo = ProductRepository(engine)
+    product = repo.create_manual("AI 并发隔离商品")
+    service = WorkflowService(engine, WorkflowStore(tmp_path / "concurrent.sqlite3"))
+    attempts = [str(uuid4()), str(uuid4())]
+    def claim(attempt):
+        try:
+            return service.claim(product, None, attempt, MASTER)
+        except WorkflowError as error:
+            return error.status
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(claim, attempts))
+        winner = next(item for item in results if isinstance(item, dict))
+        assert results.count(409) == 1
+        paused = service.finish(product, winner["attemptId"], "paused", "网络不可用", None, MASTER)
+        assert paused["status"] == "paused" and paused["failureCount"] == 0
+        next_attempt = str(uuid4())
+        assert service.claim(product, None, next_attempt, MASTER)["status"] == "running"
+        with pytest.raises(WorkflowError):
+            service.finish(product, winner["attemptId"], "failed", "旧结果", None, MASTER)
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM products WHERE product_id=:id"), {"id": product})
+
+
+def test_ai_workflow_recovery_never_overwrites_an_external_move(engine, tmp_path):
+    from uuid import uuid4
+    from app.modules.ai_workflow.service import WorkflowService
+    from app.modules.ai_workflow.store import WorkflowStore
+
+    repo = ProductRepository(engine)
+    product_service = ProductService(repo, Settings(_env_file=None))
+    label = uuid4().hex[:8]
+    source = str(product_service.save_group("恢复来源" + label)["group"]["groupId"])
+    manual = str(product_service.save_group("恢复人工" + label)["group"]["groupId"])
+    other = str(product_service.save_group("用户移动" + label)["group"]["groupId"])
+    product = repo.create_manual("AI 恢复隔离商品", group_id=source)
+    store = WorkflowStore(tmp_path / "recovery.sqlite3")
+    service = WorkflowService(engine, store)
+    state = {"productId": product, "stageGroupId": source, "stageGroupName": "恢复来源" + label,
+             "status": "routing", "failureCount": 3, "failureReason": "保存失败",
+             "lastFailureAt": "2026-01-01T00:00:00Z", "attemptId": None, "actor": "legacy-admin",
+             "leaseUntil": None, "manualGroupId": None, "history": [], "updatedAt": "2026-01-01T00:00:00Z",
+             "pendingMove": {"sourceGroupId": source, "targetGroupId": manual,
+                             "targetGroupName": "恢复人工" + label, "kind": "manual"}}
+    try:
+        with store.transaction() as db:
+            store.put_locked(db, dict(state))
+        assert service.reconcile(product)
+        assert store.read([product])[product]["status"] == "manual"
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE products SET group_id=CAST(:id AS uuid) WHERE product_id=:product"),
+                         {"id": other, "product": product})
+        with store.transaction() as db:
+            store.put_locked(db, dict(state))
+        assert not service.reconcile(product)
+        record = store.read([product])[product]
+        assert record["status"] == "conflict" and record["failureCount"] == 3
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT group_id::text FROM products WHERE product_id=:id"), {"id": product}).scalar_one() == other
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM products WHERE product_id=:id"), {"id": product})
+            conn.execute(text("DELETE FROM product_groups WHERE group_id::text=ANY(CAST(:ids AS text[]))"),
+                         {"ids": [source, manual, other]})
+
+
+def test_ai_workflow_api_respects_group_scope_and_listing_exclusion(engine, tmp_path):
+    from unittest.mock import patch
+    from uuid import uuid4
+    from fastapi.testclient import TestClient
+    from app.core.security.access import require_api_access
+    from app.core.security.scoped_tokens import Principal
+    from app.main import create_application
+    from app.modules.ai_workflow.service import WorkflowService
+    from app.modules.ai_workflow.store import WorkflowConfig, WorkflowStore
+
+    repo = ProductRepository(engine)
+    products = ProductService(repo, Settings(_env_file=None))
+    label = uuid4().hex[:8]
+    source = str(products.save_group("API 来源" + label)["group"]["groupId"])
+    manual = str(products.save_group("API 人工" + label)["group"]["groupId"])
+    listing = str(products.save_group("API 待上架" + label)["group"]["groupId"])
+    product = repo.create_manual("AI API 测试", group_id=source)
+    listing_product = repo.create_manual("待上架不参与", group_id=listing)
+    store = WorkflowStore(tmp_path / "api-workflow.sqlite3")
+    store.save_config(WorkflowConfig(enabled=True, manualGroupId=manual))
+    workflow = WorkflowService(engine, store)
+    settings = Settings(_env_file=None, enable_group_writes=True, enable_product_writes=True,
+                        ai_workflow_file=tmp_path / "api-workflow.sqlite3")
+    principal = Principal("ai", frozenset({"product.read", "product.update", "group.assign"}),
+                          frozenset({source, manual, listing}))
+    app = create_application()
+    app.dependency_overrides[require_api_access] = lambda: principal
+    try:
+        with patch("app.core.security.access.get_settings", return_value=settings), \
+             patch("app.modules.ai_workflow.api._service", return_value=workflow), TestClient(app) as client:
+            claim = {"productId": product, "groupId": source, "attemptId": str(uuid4())}
+            assert client.post("/api/v1/ai-workflow/claim", json=claim).status_code == 200
+            failure = {**claim, "outcome": "failed", "reason": "缺少品牌"}
+            assert client.post("/api/v1/ai-workflow/result", json=failure).json()["failureCount"] == 1
+            assert client.post("/api/v1/ai-workflow/result", json=failure).json()["failureCount"] == 1
+            excluded = {"productId": listing_product, "groupId": listing, "attemptId": str(uuid4())}
+            assert client.post("/api/v1/ai-workflow/claim", json=excluded).status_code == 409
+            items = client.post("/api/v1/ai-workflow/query", json={"productIds": [product, listing_product]}).json()["items"]
+            assert [item["productId"] for item in items] == [product]
+        limited = Principal("limited", principal.permissions, frozenset({source}))
+        with pytest.raises(Exception) as error:
+            workflow.claim(product, source, str(uuid4()), limited)
+        assert getattr(error.value, "status", None) == 403
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM products WHERE product_id=ANY(CAST(:ids AS text[]))"),
+                         {"ids": [product, listing_product]})
+            conn.execute(text("DELETE FROM product_groups WHERE group_id::text=ANY(CAST(:ids AS text[]))"),
+                         {"ids": [source, manual, listing]})
+
+
+def test_ai_workflow_completion_fences_saved_version_and_keeps_listing_separate(engine, tmp_path):
+    from uuid import uuid4
+    from app.core.security.scoped_tokens import MASTER
+    from app.modules.ai_workflow.service import WorkflowError, WorkflowService
+    from app.modules.ai_workflow.store import WorkflowConfig, WorkflowStore
+    from app.modules.products.schemas import ProductEdit
+
+    repo = ProductRepository(engine)
+    products = ProductService(repo, Settings(_env_file=None))
+    label = uuid4().hex[:8]
+    source = str(products.save_group("AI 保存" + label)["group"]["groupId"])
+    manual = str(products.save_group("AI 人工" + label)["group"]["groupId"])
+    listing = str(products.save_group("AI 排除上架" + label)["group"]["groupId"])
+    product = repo.create_manual("保存前的商品", group_id=source)
+    store = WorkflowStore(tmp_path / "version.sqlite3")
+    store.save_config(WorkflowConfig(enabled=True, manualGroupId=manual, excludedGroupIds=[listing]))
+    service = WorkflowService(engine, store)
+    try:
+        attempt = str(uuid4())
+        claimed = service.claim(product, source, attempt, MASTER)
+        saved = repo.save_edit(product, ProductEdit(expectedVersion=claimed["version"], title="已保存的新标题"))
+        with pytest.raises(WorkflowError) as error:
+            service.finish(product, attempt, "completed", "", listing, MASTER, claimed["version"])
+        assert error.value.status == 409
+        done = service.finish(product, attempt, "completed", "", listing, MASTER, saved["version"])
+        assert done["status"] == "pending" and done["failureCount"] == 0
+        assert service.query([product], MASTER) == []
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT group_id::text FROM products WHERE product_id=:id"), {"id": product}).scalar_one() == listing
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM products WHERE product_id=:id"), {"id": product})
+            conn.execute(text("DELETE FROM product_groups WHERE group_id::text=ANY(CAST(:ids AS text[]))"),
+                         {"ids": [source, manual, listing]})
+
+
+def test_ai_workflow_preserves_failure_if_manual_group_disappears(engine, tmp_path):
+    from uuid import uuid4
+    from app.core.security.scoped_tokens import MASTER
+    from app.modules.ai_workflow.service import WorkflowService
+    from app.modules.ai_workflow.store import WorkflowConfig, WorkflowStore
+
+    repo = ProductRepository(engine)
+    products = ProductService(repo, Settings(_env_file=None))
+    manual = str(products.save_group("丢失目标" + uuid4().hex[:8])["group"]["groupId"])
+    product = repo.create_manual("保留失败记录")
+    store = WorkflowStore(tmp_path / "missing-target.sqlite3")
+    store.save_config(WorkflowConfig(enabled=True, manualGroupId=manual, maxFailures=1))
+    workflow = WorkflowService(engine, store)
+    try:
+        attempt = str(uuid4())
+        workflow.claim(product, None, attempt, MASTER)
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM product_groups WHERE group_id=CAST(:id AS uuid)"), {"id": manual})
+        result = workflow.finish(product, attempt, "failed", "修改失败", None, MASTER)
+        assert result["status"] == "routing" and result["failureCount"] == 1
+        assert result["failureReason"] == "修改失败" and result["routingError"]
+        assert workflow.finish(product, attempt, "failed", "修改失败", None, MASTER)["failureCount"] == 1
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM products WHERE product_id=:id"), {"id": product})
+
+
 def test_listing_feedback_uses_real_product_version_and_group_scope_without_product_writes(engine, tmp_path):
     from datetime import datetime, timezone
     from unittest.mock import patch

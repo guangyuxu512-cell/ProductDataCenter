@@ -54,9 +54,10 @@ def present_result(result):
 
 
 class PrecheckQueue:
-    def __init__(self, engine: Engine, group_rules: GroupRuleStore | None = None):
+    def __init__(self, engine: Engine, group_rules: GroupRuleStore | None = None, workflow_store=None):
         self.engine = engine
         self.group_rules = group_rules
+        self.workflow_store = workflow_store
 
     def claim(self, limit: int) -> list[dict]:
         with self.engine.begin() as conn:
@@ -121,7 +122,31 @@ class PrecheckQueue:
                 product = conn.execute(text("SELECT group_id::text FROM products WHERE product_id=:product_id FOR UPDATE"),
                                        claim).first()
                 if product is not None:
-                    target = destination(config, product[0], present_result(result)["status"])
+                    protected = False
+                    if self.workflow_store is not None:
+                        try:
+                            workflow_config = self.workflow_store.config()
+                            workflow = self.workflow_store.read([claim["product_id"]]).get(claim["product_id"])
+                            manual = str(workflow_config.manualGroupId) if workflow_config.manualGroupId else None
+                            tracked_groups = set()
+                            if workflow:
+                                if workflow.get("status") == "routing":
+                                    pending = workflow.get("pendingMove") or {}
+                                    tracked_groups.update((pending.get("sourceGroupId"), pending.get("targetGroupId")))
+                                elif workflow.get("status") == "manual":
+                                    tracked_groups.add(workflow.get("manualGroupId"))
+                                elif workflow.get("status") == "conflict":
+                                    tracked_groups.add(workflow.get("conflictGroupId"))
+                                else:
+                                    tracked_groups.add(workflow.get("stageGroupId"))
+                            protected = bool(manual and product[0] == manual) or product[0] in tracked_groups
+                        except Exception:
+                            # Never move potentially in-progress/manual work if
+                            # its service-owned state cannot be checked.
+                            protected = True
+                            result = {**result, "groupRoutingError": "AI 处理状态暂不可用"}
+                    if not protected:
+                        target = destination(config, product[0], present_result(result)["status"])
                 if target and target != "ungrouped":
                     exists = conn.execute(text("SELECT group_id FROM product_groups WHERE group_id::text=:target FOR KEY SHARE"),
                                           {"target": target}).first()

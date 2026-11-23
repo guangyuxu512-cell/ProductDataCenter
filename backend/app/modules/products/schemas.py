@@ -159,6 +159,8 @@ class Capabilities(BaseModel):
     categoryLookup: bool = False
     autoPrecheck: bool = False
     sourceProductIdentity: bool = False
+    aiWorkflow: bool = False
+    aiWorkflowManage: bool = False
     permissions: list[str] = Field(default_factory=list)
     groupIds: list[str] | None = None
 

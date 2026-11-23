@@ -22,6 +22,7 @@ from .group_rules import GroupRuleStore
 from .retry_store import PrecheckRetryStore, RetryStoreUnavailable
 from .service import _main_image, check_product
 from .worker_schema import WorkerSchemaResultError, read_worker_schema
+from app.modules.ai_workflow.store import WorkflowStore
 
 log = logging.getLogger(__name__)
 
@@ -59,7 +60,9 @@ def _worker_request(product_id: str, detail: dict, repository):
 class PrecheckRunner:
     def __init__(self, engine, settings):
         rules_path = settings.configured_precheck_group_rules() if settings.enable_group_writes else None
-        self.queue = PrecheckQueue(engine, GroupRuleStore(rules_path) if rules_path else None)
+        workflow_path = settings.configured_ai_workflow() if settings.enable_group_writes else None
+        self.queue = PrecheckQueue(engine, GroupRuleStore(rules_path) if rules_path else None,
+                                   WorkflowStore(workflow_path) if workflow_path else None)
         self.service = ProductService(ProductRepository(engine), settings)
         self.central = CentralApplicationClient(settings)
         self.lookup = DouyinCategoryClient(settings)

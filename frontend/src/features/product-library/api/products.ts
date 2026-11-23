@@ -63,6 +63,46 @@ export async function fetchListingReadiness(productIds: string[], signal?: Abort
   return (await http.post<{ reports: ListingReport[] }>('/listing-readiness/query', { productIds }, { signal })).data.reports
 }
 
+export interface AiWorkflowEvent {
+  type: string
+  groupId: string | null
+  groupName: string
+  reason: string
+  at: string
+}
+export interface AiWorkflowState {
+  productId: string
+  stageGroupId: string | null
+  stageGroupName: string
+  status: 'pending' | 'running' | 'paused' | 'routing' | 'manual' | 'completed' | 'conflict'
+  failureCount: number
+  failureReason: string
+  lastFailureAt: string | null
+  manualGroupId: string | null
+  routingError: string | null
+  updatedAt: string
+  history: AiWorkflowEvent[]
+}
+export interface AiWorkflowConfig {
+  version: number
+  enabled: boolean
+  maxFailures: number
+  manualGroupId: string | null
+  excludedGroupIds: string[]
+}
+export async function fetchAiWorkflow(productIds: string[], signal?: AbortSignal) {
+  return (await http.post<{ items: AiWorkflowState[] }>('/ai-workflow/query', { productIds }, { signal })).data.items
+}
+export async function fetchAiWorkflowConfig() {
+  return (await http.get<AiWorkflowConfig>('/ai-workflow/config')).data
+}
+export async function saveAiWorkflowConfig(config: AiWorkflowConfig) {
+  return (await http.put<AiWorkflowConfig>('/ai-workflow/config', config)).data
+}
+export async function resumeAiWorkflow(productId: string, destination: string) {
+  return (await http.post<AiWorkflowState>('/ai-workflow/resume', { productId, destination })).data
+}
+
 export interface ResolvedProductCategory {
   productId: string
   status: 'resolved' | 'unavailable' | 'unsupported'

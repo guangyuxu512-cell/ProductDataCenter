@@ -10,7 +10,7 @@ import { ContextSwitchBar, DataTable, FilterBar, FilterField, FormDialog,
 import { AppButton, AppInput, AppSelect } from '@/shared/ui'
 import { useProductLibrary } from '../model/useProductLibrary'
 import { capturedTime, platformCode, priceRange } from '../model/format'
-import { deleteProducts, exportProducts, fetchAutoPrechecks, fetchListingReadiness, moveProducts, queuePrechecks, resolveProductCategories } from '../api/products'
+import { deleteProducts, exportProducts, fetchAiWorkflow, fetchAutoPrechecks, fetchListingReadiness, moveProducts, queuePrechecks, resolveProductCategories } from '../api/products'
 import type { LibraryProduct } from '../model/contracts'
 import type { ProductRow } from '../model/nas-contracts'
 import { mergePrecheck, precheckIssueCount, type AutoPrecheck, type PrecheckIssue } from '../model/precheck'
@@ -18,6 +18,8 @@ import { currentListingIssues, listingFocus, type ListingReport } from '../model
 import ProductPreviewDialog from './ProductPreviewDialog.vue'
 import ProductGroupManager from './ProductGroupManager.vue'
 import PrecheckGroupRulesDialog from './PrecheckGroupRulesDialog.vue'
+import AiWorkflowRulesDialog from './AiWorkflowRulesDialog.vue'
+import AiWorkflowDetailDialog from './AiWorkflowDetailDialog.vue'
 
 const { filters, selected, detailId, list, groups, capabilities, detail, total, refresh, refreshAfterAutoGroup, backgroundRefreshing, reset } = useProductLibrary()
 const route = useRoute()
@@ -27,6 +29,7 @@ watch(() => route.query.productId, (id) => {
 const message = useMessage()
 const keyword = ref(''), capturedFrom = ref<string | null>(null), capturedTo = ref<string | null>(null)
 const managerOpen = ref(false), rulesOpen = ref(false), moveOpen = ref(false), moveTarget = ref('ungrouped'), moveIds = ref<string[]>([]), busy = ref(false)
+const aiRulesOpen = ref(false), aiDetailId = ref<string | null>(null)
 const manualOpen = ref(false), manualSeed = ref('')
 const manualProduct = ref<LibraryProduct | null>(null)
 const precheckRunning = ref(false)
@@ -81,6 +84,18 @@ const listingById = computed(() => {
   for (const report of listingChecks.data.value ?? []) byId.set(report.productId, [...(byId.get(report.productId) ?? []), report])
   return byId
 })
+const aiWorkflowIds = computed(() => [...new Set([...(aiDetailId.value ? [aiDetailId.value] : []),
+  ...rows.value.map((row) => row.product_id)])].slice(0, 200))
+const aiWorkflow = useQuery({
+  queryKey: computed(() => ['ai-workflow', aiWorkflowIds.value] as const),
+  enabled: computed(() => capabilities.data.value?.aiWorkflow === true && aiWorkflowIds.value.length > 0),
+  queryFn: ({ signal, queryKey }) => fetchAiWorkflow([...queryKey[1]], signal),
+  refetchInterval: 5_000, retry: false,
+})
+const aiWorkflowById = computed(() => new Map((aiWorkflow.data.value ?? []).map((item) => [item.productId, item])))
+const aiDetail = computed(() => aiDetailId.value ? aiWorkflowById.value.get(aiDetailId.value) ?? null : null)
+const canResumeAi = computed(() => !!capabilities.data.value?.permissions?.includes('product.update') &&
+  !!capabilities.data.value?.permissions?.includes('group.assign'))
 watch(() => autoChecks.data.value, (items) => {
   if (!items) return
   const next = { ...precheckRecords.value }
@@ -355,6 +370,20 @@ function renderListingStatus(id: string) {
     default: () => issues.map(({ report, issue }) => `${report.shopName}：${issue.message}`).join('；') })
 }
 
+function renderAiStatus(id: string) {
+  const item = aiWorkflowById.value.get(id)
+  if (!item) return null
+  const labels = { pending: '待处理', running: '处理中', paused: '已暂停', routing: '转组中',
+    manual: '待人工', completed: '已完成', conflict: '待核对' }
+  const tone = item.status === 'manual' || item.status === 'paused' || item.status === 'conflict' ? 'warning'
+    : item.status === 'running' ? 'running' : item.status === 'completed' ? 'ready' : 'idle'
+  const label = `AI ${labels[item.status]}${item.failureCount ? ` · ${item.failureCount}次` : ''}`
+  const button = h('button', { type: 'button', class: ['product-library-precheck', `product-library-precheck--${tone}`],
+    'aria-label': `${id} ${label}`, onClick: () => { aiDetailId.value = id } }, [h('span', label)])
+  return h(NTooltip, { placement: 'top-start' }, { trigger: () => button,
+    default: () => [`原分组：${item.stageGroupName}`, item.failureReason, item.routingError].filter(Boolean).join('；') })
+}
+
 function productSaved(id: string, revision?: number | null) {
   requestedIssue.value = null
   void syncSavedPrecheck(id, revision)
@@ -373,7 +402,9 @@ const columns = computed<DataTableColumns<ProductRow>>(() => [
     if (code === 'jushuitan') return '聚水潭'
     return code ? h(PlatformDisplay, { code }) : (row.source_platform || '—')
   } },
-  { title: '分组', key: 'group_name', width: 130, align: 'center', render: (row) => row.group_name || '未分组' },
+  { title: '分组', key: 'group_name', width: 130, align: 'center', render: (row) => h('div', [
+    h('div', row.group_name || '未分组'), renderAiStatus(row.product_id),
+  ]) },
   { title: '店铺', key: 'shop_name', width: 140, align: 'center', ellipsis: { tooltip: true } },
   { title: '类目', key: 'category_path', width: 260, align: 'center', render: (row) => h(NEllipsis, { tooltip: true, lineClamp: 2 }, () => categoryPath(row)) },
   { title: '当前价格', key: 'price', width: 120, align: 'center', render: (row) => priceRange(row) },
@@ -421,6 +452,7 @@ const columns = computed<DataTableColumns<ProductRow>>(() => [
           <AppButton size="small" :disabled="!selected.length || busy || !capabilities.data.value?.productEdit" @click="removeProducts(selected)">批量删除</AppButton>
           <AppButton size="small" :disabled="!selected.length || precheckRunning || !capabilities.data.value?.autoPrecheck" @click="startPrecheck">批量预检</AppButton>
           <AppButton size="small" :disabled="!capabilities.data.value?.autoGroupRules || !capabilities.data.value?.autoPrecheck" @click="rulesOpen = true">自动分组</AppButton>
+          <AppButton size="small" :disabled="!capabilities.data.value?.aiWorkflowManage" @click="aiRulesOpen = true">AI 处理规则</AppButton>
           <span v-if="precheckIds.length" class="product-library-precheck-progress">{{ precheckCompleted }}/{{ precheckIds.length }}</span>
           <AppButton size="small" :disabled="!selected.length || busy || !canWriteGroups" @click="openMove(selected)">移动分组</AppButton>
           <AppButton size="small" :disabled="busy" @click="refresh">刷新</AppButton>
@@ -453,6 +485,9 @@ const columns = computed<DataTableColumns<ProductRow>>(() => [
       @export="download([$event.id])" @group="openMove([$event.id])" />
     <ProductGroupManager v-model:show="managerOpen" :groups="groupItems" :writable="canWriteGroups" @changed="groupsChanged" />
     <PrecheckGroupRulesDialog v-model:show="rulesOpen" :groups="groupItems" />
+    <AiWorkflowRulesDialog v-model:show="aiRulesOpen" :groups="groupItems" @changed="aiWorkflow.refetch()" />
+    <AiWorkflowDetailDialog :show="aiDetailId !== null" :state="aiDetail" :groups="groupItems" :writable="canResumeAi"
+      @update:show="!$event && (aiDetailId = null)" @changed="aiWorkflow.refetch(); refreshAfterAutoGroup()" />
     <ProductPreviewDialog :show="manualOpen" :product="manualProduct" :manual-seed="manualSeed"
       creating :editable="capabilities.data.value?.productEdit === true"
       :category-lookup-enabled="capabilities.data.value?.categoryLookup === true"
