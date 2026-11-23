@@ -278,8 +278,24 @@ class ProductRepository:
                 for row in rows:
                     parts, _ = _target_fields({"category": row["category"]})
                     targets[row["product_id"]] = " → ".join(part["name"] for part in parts)
-            result = [{**self._display_source_category(item),
-                       "target_category_path": targets.get(item["product_id"], "")} for item in items]
+            # Some collector packages have SKU prices but no product-level
+            # summary. Read only this page's missing summaries in one query;
+            # don't rewrite shared collector data or override a saved summary.
+            missing_price_ids = [item["product_id"] for item in items
+                                 if item["current_price_min"] is None and item["current_price_max"] is None]
+            prices = {}
+            if missing_price_ids:
+                rows = conn.execute(text("""SELECT product_id, min(current_price) AS lowest,
+                    max(current_price) AS highest FROM product_skus
+                    WHERE product_id=ANY(CAST(:ids AS text[])) AND current_price > 0 GROUP BY product_id"""),
+                    {"ids": missing_price_ids}).mappings()
+                prices = {row["product_id"]: (row["lowest"], row["highest"]) for row in rows}
+            result = []
+            for item in items:
+                product = self._display_source_category(item)
+                self._use_sku_prices_when_missing(product, prices.get(item["product_id"]))
+                product["target_category_path"] = targets.get(item["product_id"], "")
+                result.append(product)
         return {"items": result,
                 "total": total, "totalIncluded": count is not None,
                 "limit": options.limit, "offset": options.offset}
@@ -289,6 +305,11 @@ class ProductRepository:
         product = dict(row)
         product["category_path"] = source_category_path(product["source_platform"], product["category_path"] or "")
         return product
+
+    @staticmethod
+    def _use_sku_prices_when_missing(product: dict, prices: tuple | None) -> None:
+        if product["current_price_min"] is None and product["current_price_max"] is None and prices:
+            product["current_price_min"], product["current_price_max"] = prices
 
     def detail(self, product_id: str, allowed_groups=None) -> dict | None:
         listing, _ = build_product_list_queries(ProductListOptions(product_id=product_id, include_total=False,
@@ -336,6 +357,8 @@ class ProductRepository:
                 target_category, target_attributes = _target_fields(target)
             skus = conn.execute(text("""SELECT sku_id, sku_name, current_price, image_rel_path, sort_order
                 FROM product_skus WHERE product_id=:id ORDER BY sort_order, sku_id"""), {"id": product_id}).mappings().all()
+            prices = [sku["current_price"] for sku in skus if sku["current_price"] is not None and sku["current_price"] > 0]
+            self._use_sku_prices_when_missing(product, (min(prices), max(prices)) if prices else None)
             images = conn.execute(text("""SELECT image_type, sort_order, rel_path, source_url
                 FROM product_images WHERE product_id=:id ORDER BY image_type, sort_order"""), {"id": product_id}).mappings().all()
             product["target_category_path"] = " → ".join(part["name"] for part in target_category)

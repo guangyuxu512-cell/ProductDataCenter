@@ -16,6 +16,53 @@ from app.modules.products.service import ProductService
 pytestmark = pytest.mark.integration
 
 
+def test_missing_product_prices_read_from_current_skus_without_writing(engine):
+    from decimal import Decimal
+    from uuid import uuid4
+
+    ids = [f"manual:{uuid4().int}" for _ in range(4)]
+    with engine.begin() as conn:
+        for identity in ids:
+            conn.execute(text("""INSERT INTO products(product_id,source_platform,title,uu_json)
+                VALUES (:id,'jushuitan','价格隔离测试','{}'::jsonb)"""), {"id": identity})
+        conn.execute(text("""UPDATE products SET current_price_min=6,current_price_max=8 WHERE product_id=:id"""),
+                     {"id": ids[1]})
+        conn.execute(text("""UPDATE products SET current_price_min=5 WHERE product_id=:id"""), {"id": ids[3]})
+        for identity, sku, amount in [(ids[0], 'a', '9.90'), (ids[0], 'b', '19.90'),
+                                      (ids[0], 'invalid', '0'), (ids[1], 'other', '25'),
+                                      (ids[2], 'invalid', '0'), (ids[3], 'other', '40')]:
+            conn.execute(text("""INSERT INTO product_skus(product_id,sku_id,sku_name,current_price,sort_order)
+                VALUES (:id,:sku,:sku,:price,0)"""), {"id": identity, "sku": sku, "price": amount})
+    repo = ProductRepository(engine)
+    try:
+        with engine.connect() as conn:
+            before = conn.execute(text("""SELECT p.uu_json::text,p.current_price_min,p.current_price_max,q.revision
+                FROM products p JOIN product_prechecks q USING(product_id) WHERE p.product_id=:id"""), {"id": ids[0]}).one()
+        def listed(identity):
+            return repo.list(parse_product_list_options({"productId": identity}))["items"][0]
+
+        first = listed(ids[0])
+        assert (first["current_price_min"], first["current_price_max"]) == (Decimal("9.90"), Decimal("19.90"))
+        detail = repo.detail(ids[0])["product"]
+        assert (detail["current_price_min"], detail["current_price_max"]) == (Decimal("9.90"), Decimal("19.90"))
+        saved = listed(ids[1])
+        assert (saved["current_price_min"], saved["current_price_max"]) == (Decimal("6"), Decimal("8"))
+        assert listed(ids[2])["current_price_min"] is None
+        partial = listed(ids[3])
+        assert (partial["current_price_min"], partial["current_price_max"]) == (Decimal("5"), None)
+        with engine.connect() as conn:
+            after = conn.execute(text("""SELECT p.uu_json::text,p.current_price_min,p.current_price_max,q.revision
+                FROM products p JOIN product_prechecks q USING(product_id) WHERE p.product_id=:id"""), {"id": ids[0]}).one()
+        assert after == before
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE product_skus SET current_price=25.50 WHERE product_id=:id AND sku_id='b'"),
+                         {"id": ids[0]})
+        assert listed(ids[0])["current_price_max"] == Decimal("25.50")
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM products WHERE product_id=ANY(CAST(:ids AS text[]))"), {"ids": ids})
+
+
 def test_jushuitan_collector_chinese_id_verified_target_and_queue(engine, tmp_path):
     from app.modules.category_lookup.cache import CategoryCache
     from app.modules.prechecks.runner import _worker_request
