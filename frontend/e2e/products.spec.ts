@@ -19,6 +19,7 @@ async function fixtures(page: Page) {
   await page.route('**/api/v1/**', async (route) => {
     const url = new URL(route.request().url())
     const method = route.request().method()
+    if (url.pathname === '/api/v1/listing-readiness/query') return route.fulfill({ json: { reports: [] } })
     if (url.pathname === '/api/v1/capabilities') return route.fulfill({ json: { groupWrites: true, export: true, productEdit: false, importProducts: false } })
     if (url.pathname === '/api/v1/product-groups' && method === 'GET') return route.fulfill({ json: { groups } })
     if (url.pathname === '/api/v1/product-groups' && method === 'POST') {
@@ -66,6 +67,28 @@ async function confirmImageLink(page: Page, value: string) {
   await page.getByRole('textbox', { name: '图片链接', exact: true }).fill(value)
   await page.getByRole('dialog').last().getByRole('button', { name: '确定', exact: true }).click()
 }
+
+test('上架反馈在商品库定位真实缺项，并支持从上架工具直达商品', async ({ page }) => {
+  await fixtures(page)
+  await page.route('**/api/v1/listing-readiness/query', (route) => route.fulfill({ json: { reports: [{
+    productId: firstId, version: 'a'.repeat(64), groupId: '00000000-0000-4000-8000-000000000001',
+    shopId: '101', shopName: '测试店', stage: 'check', status: 'blocked', observedAt: '2026-11-22T00:00:00Z', stale: false,
+    issues: [{ kind: 'product', code: 'missing_attribute', message: '缺少必填属性：材质', tab: 'attributes', fieldId: '20' },
+      { kind: 'shop', code: 'size_template', message: '店铺没有尺码模板' }],
+  }] } }))
+  await page.goto('/#/products')
+  const row = page.locator('.n-data-table-tbody tr').filter({ hasText: firstId })
+  await expect(row.getByRole('button', { name: `${firstId} 上架反馈 2 项` })).toBeVisible()
+  await row.getByRole('button', { name: `${firstId} 上架反馈 2 项` }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByText('上架反馈 2 项').click()
+  await expect(dialog.getByText('测试店 · 商品资料 · 检查：缺少必填属性：材质')).toBeVisible()
+  await expect(dialog.getByText('测试店 · 店铺设置 · 检查：店铺没有尺码模板')).toBeVisible()
+  await dialog.getByRole('button', { name: '定位问题', exact: true }).last().click()
+  await expect(dialog.getByRole('tab', { name: '商品属性' })).toHaveAttribute('aria-selected', 'true')
+  await page.goto(`/#/products?productId=${firstId}`)
+  await expect(page.getByRole('dialog')).toContainText(firstId)
+})
 
 test('采集商品优先显示来源 ID，聚水潭来源可筛选和打开', async ({ page }) => {
   await fixtures(page)
@@ -505,7 +528,8 @@ test('商品范围在左，四个页签读取当前商品并支持连续查看',
   await fixtures(page)
   const writes: string[] = []
   page.on('request', (request) => {
-    if (request.url().includes('/api/v1/') && request.method() !== 'GET') writes.push(request.method())
+    if (request.url().includes('/api/v1/') && request.method() !== 'GET' &&
+        !request.url().endsWith('/listing-readiness/query')) writes.push(request.method())
   })
   await page.goto('/#/products')
   await page.getByRole('button', { name: '编辑', exact: true }).first().click()

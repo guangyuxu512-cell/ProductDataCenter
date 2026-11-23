@@ -20,6 +20,7 @@ import { normalizeMultiValues, originalAttributeValues, pddAttributeValues } fro
 import { fabricCompositionProblem, validMeasure, validMultiMeasure } from '../model/measure'
 import { titleUnits } from '../model/title'
 import type { AutoPrecheck, CategoryPrediction, PrecheckIssue } from '../model/precheck'
+import { currentListingIssues, listingFocus, type ListingReport } from '../model/listing-readiness'
 import DeferredPreviewThumbnail from './DeferredPreviewThumbnail.vue'
 import CategoryPicker from './CategoryPicker.vue'
 import ProductImageList from './ProductImageList.vue'
@@ -46,12 +47,13 @@ const props = withDefaults(defineProps<{
   precheckPending?: boolean
   precheckRequestError?: string
   focusIssue?: PrecheckIssue | null
+  listingReports?: ListingReport[]
   navigationItems?: ReadonlyArray<{ id: string; title: string; subtitle: string; imageUrl: string | null }>
 }>(), {
   loading: false, error: null, canPrevious: false, canNext: false,
   positionLabel: '', exportable: true, groupable: true, categoryLookupEnabled: false, editable: false,
   creating: false, manualSeed: '', precheckPending: false, precheckRequestError: '', focusIssue: null,
-  navigationItems: () => [],
+  navigationItems: () => [], listingReports: () => [],
 })
 const emit = defineEmits<{
   'update:show': [value: boolean]
@@ -894,6 +896,8 @@ const serverIssues = computed<PrecheckIssue[]>(() => {
 })
 const localPrecheckMode = computed(() => dirty.value || props.creating || (!props.autoResult && !!editVersion.value))
 const displayedPrecheckIssues = computed(() => localPrecheckMode.value ? draftIssues.value : serverIssues.value)
+const listingIssues = computed(() => currentListingIssues(props.listingReports))
+const listingKind = { product: '商品资料', shop: '店铺设置', compatibility: '适配待确认', platform: '平台或连接' } as const
 const precheckSummary = computed(() => {
   if (props.precheckPending) return { text: '自动预检：排队中', tone: 'default' as const }
   if (props.precheckRequestError) return { text: `商品已保存；预检请求失败：${props.precheckRequestError}`, tone: 'error' as const }
@@ -1096,6 +1100,17 @@ const skuColumns = computed<DataTableColumns<ProductSku>>(() => {
           <NText :type="precheckSummary.tone === 'default' ? undefined : precheckSummary.tone">{{ precheckSummary.text }}</NText>
           <AppButton v-if="displayedPrecheckIssues.length" tone="link" size="small"
             @click="focusPrecheckIssue(displayedPrecheckIssues[0])">定位问题</AppButton>
+        </div>
+        <details v-if="listingIssues.length" class="product-preview__missing" data-testid="listing-issues">
+          <summary>上架反馈 {{ listingIssues.length }} 项</summary>
+          <div v-for="({ report, issue }, index) in listingIssues" :key="`${report.shopId}-${report.stage}-${issue.code}-${index}`">
+            <NText>{{ report.shopName }} · {{ listingKind[issue.kind] }} · {{ report.stage === 'check' ? '检查' : '上架' }}：{{ issue.message }}</NText>
+            <AppButton v-if="listingFocus(issue)" tone="link" size="small"
+              @click="focusPrecheckIssue(listingFocus(issue))">定位问题</AppButton>
+          </div>
+        </details>
+        <div v-else-if="listingReports.some((report) => report.stale)" class="product-preview__missing">
+          上架检查记录已过期，请重新检查
         </div>
         <div class="product-preview__content" :inert="loading || undefined">
           <section v-if="tab === 'base'" class="product-preview__section">
