@@ -14,7 +14,7 @@ import { deleteProducts, exportProducts, fetchAiWorkflow, fetchAutoPrechecks, fe
 import type { LibraryProduct } from '../model/contracts'
 import type { ProductRow } from '../model/nas-contracts'
 import { mergePrecheck, precheckIssueCount, type AutoPrecheck, type PrecheckIssue } from '../model/precheck'
-import { currentListingIssues, listingFocus, type ListingReport } from '../model/listing-readiness'
+import { currentListingIssues, listingCheckView, listingFocus, type ListingCheckView, type ListingReport } from '../model/listing-readiness'
 import ProductPreviewDialog from './ProductPreviewDialog.vue'
 import ProductGroupManager from './ProductGroupManager.vue'
 import PrecheckGroupRulesDialog from './PrecheckGroupRulesDialog.vue'
@@ -370,6 +370,23 @@ function renderListingStatus(id: string) {
     default: () => issues.map(({ report, issue }) => `${report.shopName}：${issue.message}`).join('；') })
 }
 
+function listingState(id: string): ListingCheckView {
+  if (listingChecks.isError.value) return { label: '聚水潭状态读取失败', tone: 'failed' }
+  if (!listingChecks.data.value) return { label: '聚水潭状态读取中', tone: 'running' }
+  return listingCheckView(listingById.value.get(id) ?? [])
+}
+
+function renderListingCheck(id: string) {
+  const state = listingState(id)
+  const status = h('button', {
+    type: 'button', class: ['product-library-precheck', `product-library-precheck--${state.tone}`],
+    'aria-label': `${id} ${state.label}`,
+    onClick: () => { if (listingChecks.isError.value) void listingChecks.refetch(); else detailId.value = id },
+  }, [h('span', state.label)])
+  return state.report ? h(NTooltip, { placement: 'top-start' }, { trigger: () => status,
+    default: () => `检查店铺：${state.report!.shopName}` }) : status
+}
+
 function renderAiStatus(id: string) {
   const item = aiWorkflowById.value.get(id)
   if (!item) {
@@ -402,10 +419,14 @@ function productSaved(id: string, revision?: number | null) {
 
 const columns = computed<DataTableColumns<ProductRow>>(() => [
   { type: 'selection', width: 40, fixed: 'left' },
-  { title: '商品信息', key: 'title', width: 260, fixed: 'left', render: (row) => h(ProductInfoCell, {
-    title: row.title, productId: row.source_product_id || row.product_id, imageUrl: row.main_image_url, density: 'compact',
-  }, { 'id-after': () => [capabilities.data.value?.autoPrecheck ? renderPrecheckStatus(row.product_id) : null,
-    renderListingStatus(row.product_id)] }) },
+  { title: '商品信息', key: 'title', width: 260, fixed: 'left', render: (row) => {
+    const auto = capabilities.data.value?.autoPrecheck ? renderPrecheckStatus(row.product_id) : null
+    const feedback = renderListingStatus(row.product_id)
+    return h(ProductInfoCell, {
+      title: row.title, productId: row.source_product_id || row.product_id, imageUrl: row.main_image_url, density: 'compact',
+    }, { 'id-after': () => [...(auto ? [auto, ' · '] : []), renderListingCheck(row.product_id),
+      ...(feedback ? [' · ', feedback] : [])] })
+  } },
   { title: '来源平台', key: 'source_platform', width: 82, align: 'center', render: (row) => {
     const code = platformCode(row.source_platform)
     if (code === 'jushuitan') return '聚水潭'
@@ -483,6 +504,7 @@ const columns = computed<DataTableColumns<ProductRow>>(() => [
       :precheck-pending="!!detailId && precheckPending.has(detailId)"
       :precheck-request-error="detailId ? precheckRequestErrors[detailId] : undefined"
       :listing-reports="detailId ? listingById.get(detailId) ?? [] : []"
+      :listing-check-state="detailId ? listingState(detailId) : undefined"
       :focus-issue="requestedIssue"
       :loading="detail.isFetching.value" :error="detail.error.value ? errorText(detail.error.value) : null"
       :can-previous="previewIndex > 0 && !detail.isFetching.value"

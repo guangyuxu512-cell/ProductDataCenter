@@ -20,7 +20,7 @@ import { normalizeMultiValues, originalAttributeValues, pddAttributeValues } fro
 import { fabricCompositionProblem, validMeasure, validMultiMeasure } from '../model/measure'
 import { titleUnits } from '../model/title'
 import type { AutoPrecheck, CategoryPrediction, PrecheckIssue } from '../model/precheck'
-import { currentListingIssues, listingFocus, type ListingReport } from '../model/listing-readiness'
+import { currentListingIssues, listingFocus, type ListingCheckView, type ListingReport } from '../model/listing-readiness'
 import DeferredPreviewThumbnail from './DeferredPreviewThumbnail.vue'
 import CategoryPicker from './CategoryPicker.vue'
 import ProductImageList from './ProductImageList.vue'
@@ -48,6 +48,7 @@ const props = withDefaults(defineProps<{
   precheckRequestError?: string
   focusIssue?: PrecheckIssue | null
   listingReports?: ListingReport[]
+  listingCheckState?: ListingCheckView
   navigationItems?: ReadonlyArray<{ id: string; title: string; subtitle: string; imageUrl: string | null }>
 }>(), {
   loading: false, error: null, canPrevious: false, canNext: false,
@@ -1100,6 +1101,9 @@ const skuColumns = computed<DataTableColumns<ProductSku>>(() => {
           <NText :type="precheckSummary.tone === 'default' ? undefined : precheckSummary.tone">{{ precheckSummary.text }}</NText>
           <AppButton v-if="displayedPrecheckIssues.length" tone="link" size="small"
             @click="focusPrecheckIssue(displayedPrecheckIssues[0])">定位问题</AppButton>
+        </div>
+        <div v-if="!creating && listingCheckState" class="product-preview__missing" role="status">
+          <NText :type="listingCheckState.tone === 'ready' ? 'success' : listingCheckState.tone === 'failed' ? 'error' : listingCheckState.tone === 'warning' ? 'warning' : undefined">{{ listingCheckState.label }}</NText>
         </div>
         <details v-if="listingIssues.length" class="product-preview__missing" data-testid="listing-issues">
           <summary>上架反馈 {{ listingIssues.length }} 项</summary>
