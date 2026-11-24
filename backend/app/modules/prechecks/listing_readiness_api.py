@@ -73,6 +73,10 @@ def query_reports(body: ProductIds, principal: Actor):
         raise HTTPException(503, "上架问题记录暂不可用") from None
     for report in reports:
         item = current[report["productId"]]
-        report["stale"] = (report["version"] != item["version"] or report["groupId"] != item["groupId"]
-                           or report.get("clockAdjusted") is True)
+        # The listing tool can reuse a passed product check after a group move,
+        # but not after a product change or an unreliable device clock. Keep
+        # the existing stale flag for older clients and expose that distinction.
+        report["productVersionCurrent"] = (report["version"] == item["version"]
+                                           and report.get("clockAdjusted") is not True)
+        report["stale"] = not report["productVersionCurrent"] or report["groupId"] != item["groupId"]
     return {"reports": reports}

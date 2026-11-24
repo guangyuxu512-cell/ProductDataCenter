@@ -20,7 +20,7 @@ import { normalizeMultiValues, originalAttributeValues, pddAttributeValues } fro
 import { fabricCompositionProblem, validMeasure, validMultiMeasure } from '../model/measure'
 import { titleUnits } from '../model/title'
 import type { AutoPrecheck, CategoryPrediction, PrecheckIssue } from '../model/precheck'
-import { currentListingIssues, listingFocus, type ListingReport } from '../model/listing-readiness'
+import { currentListingIssues, listingFocus, type ListingCheckView, type ListingReport } from '../model/listing-readiness'
 import DeferredPreviewThumbnail from './DeferredPreviewThumbnail.vue'
 import CategoryPicker from './CategoryPicker.vue'
 import ProductImageList from './ProductImageList.vue'
@@ -48,6 +48,7 @@ const props = withDefaults(defineProps<{
   precheckRequestError?: string
   focusIssue?: PrecheckIssue | null
   listingReports?: ListingReport[]
+  listingCheckState?: ListingCheckView
   navigationItems?: ReadonlyArray<{ id: string; title: string; subtitle: string; imageUrl: string | null }>
 }>(), {
   loading: false, error: null, canPrevious: false, canNext: false,
@@ -897,6 +898,8 @@ const serverIssues = computed<PrecheckIssue[]>(() => {
 const localPrecheckMode = computed(() => dirty.value || props.creating || (!props.autoResult && !!editVersion.value))
 const displayedPrecheckIssues = computed(() => localPrecheckMode.value ? draftIssues.value : serverIssues.value)
 const listingIssues = computed(() => currentListingIssues(props.listingReports))
+const hasStaleListingReports = computed(() => props.listingReports.some((report) => report.stale &&
+  !(report.stage === 'check' && report.status === 'ready' && report.productVersionCurrent)))
 const listingKind = { product: '商品资料', shop: '店铺设置', compatibility: '适配待确认', platform: '平台或连接' } as const
 const precheckSummary = computed(() => {
   if (props.precheckPending) return { text: '自动预检：排队中', tone: 'default' as const }
@@ -1101,6 +1104,9 @@ const skuColumns = computed<DataTableColumns<ProductSku>>(() => {
           <AppButton v-if="displayedPrecheckIssues.length" tone="link" size="small"
             @click="focusPrecheckIssue(displayedPrecheckIssues[0])">定位问题</AppButton>
         </div>
+        <div v-if="!creating && listingCheckState" class="product-preview__listing-check">
+          <NText :type="listingCheckState.tone === 'ready' ? 'success' : listingCheckState.tone === 'failed' ? 'error' : listingCheckState.tone === 'warning' ? 'warning' : undefined">{{ listingCheckState.label }}</NText>
+        </div>
         <details v-if="listingIssues.length" class="product-preview__missing" data-testid="listing-issues">
           <summary>上架反馈 {{ listingIssues.length }} 项</summary>
           <div v-for="({ report, issue }, index) in listingIssues" :key="`${report.shopId}-${report.stage}-${issue.code}-${index}`">
@@ -1109,7 +1115,7 @@ const skuColumns = computed<DataTableColumns<ProductSku>>(() => {
               @click="focusPrecheckIssue(listingFocus(issue))">定位问题</AppButton>
           </div>
         </details>
-        <div v-else-if="listingReports.some((report) => report.stale)" class="product-preview__missing">
+        <div v-else-if="hasStaleListingReports" class="product-preview__missing">
           上架检查记录已过期，请重新检查
         </div>
         <div class="product-preview__content" :inert="loading || undefined">
@@ -1312,7 +1318,7 @@ const skuColumns = computed<DataTableColumns<ProductSku>>(() => {
 .product-preview__header { display:flex; align-items:flex-start; justify-content:space-between; gap:var(--space-3); padding-bottom:var(--space-3); }
 .product-preview__meta,.product-preview__actions { display:flex; align-items:center; gap:var(--space-2); flex-wrap:wrap; }
 .product-preview__predictions { display:flex; gap:var(--space-2); flex-wrap:wrap; }
-.product-preview__missing { display:flex; align-items:center; gap:var(--space-2); padding:var(--space-2) 0; }
+.product-preview__missing, .product-preview__listing-check { display:flex; align-items:center; gap:var(--space-2); padding:var(--space-2) 0; }
 .product-preview__meta { color:var(--text-secondary); font-size:var(--font-size-secondary); }
 .product-preview__tabs { flex:0 0 auto; }
 .product-preview__content { min-width:0; min-height:0; flex:1; overflow:auto; padding:var(--space-3) var(--space-1) var(--space-3) 0; scrollbar-gutter:stable; }

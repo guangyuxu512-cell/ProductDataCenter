@@ -19,6 +19,29 @@ export interface ListingReport {
   observedAt: string
   issues: ListingIssue[]
   stale: boolean
+  productVersionCurrent?: boolean
+}
+
+export interface ListingCheckView {
+  label: string
+  tone: 'ready' | 'warning' | 'idle' | 'failed' | 'running'
+  report?: ListingReport
+}
+
+// One valid pass is reusable across shops. Keep per-shop publishing issues
+// separate so a pass does not hide an actual store-specific failure.
+export function listingCheckView(reports: ListingReport[]): ListingCheckView {
+  const checks = reports.filter((report) => report.stage === 'check')
+  const current = checks.filter((report) => report.productVersionCurrent ?? !report.stale)
+    .sort((a, b) => Date.parse(b.observedAt) - Date.parse(a.observedAt))
+  const passed = current.find((report) => report.status === 'ready' && !report.issues.length)
+  if (passed) return { label: '聚水潭预检通过', tone: 'ready', report: passed }
+  // A blocked result is specific to the checked shop and group; unlike a
+  // pass, the listing tool does not reuse it after a group move.
+  const blocked = current.find((report) => report.status === 'blocked' && !report.stale)
+  if (blocked) return { label: '聚水潭预检未通过', tone: 'warning', report: blocked }
+  if (checks.length) return { label: '聚水潭待复检', tone: 'warning' }
+  return { label: '聚水潭未预检', tone: 'idle' }
 }
 
 export function currentListingIssues(reports: ListingReport[]) {

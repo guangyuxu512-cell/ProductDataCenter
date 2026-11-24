@@ -89,6 +89,26 @@ def test_check_cache_rejects_credentials_unknown_fields_and_publish_records():
         ListingReport(**report(stage="publish", status="success", issues=[], checkCache=cache))
 
 
+def test_query_distinguishes_group_move_from_changed_product_and_clock(tmp_path):
+    store = ListingReadinessStore(tmp_path / "listing.sqlite3")
+    store.save([ListingReport(**report(status="ready", issues=[]))])
+    app = create_application()
+    app.dependency_overrides[require_api_access] = lambda: Principal("reader", frozenset({"product.read"}))
+    current = {PRODUCT: {"version": VERSION, "groupId": GROUP}}
+    with patch("app.modules.prechecks.listing_readiness_api._store", return_value=store), \
+         patch("app.modules.prechecks.listing_readiness_api._versions", return_value=current), TestClient(app) as client:
+        def read():
+            return client.post("/api/v1/listing-readiness/query", json={"productIds": [PRODUCT]}).json()["reports"][0]
+        same = read()
+        assert same["stale"] is False and same["productVersionCurrent"] is True
+        current[PRODUCT] = {"version": VERSION, "groupId": OTHER}
+        moved = read()
+        assert moved["stale"] is True and moved["productVersionCurrent"] is True
+        current[PRODUCT] = {"version": "b" * 64, "groupId": OTHER}
+        changed = read()
+        assert changed["stale"] is True and changed["productVersionCurrent"] is False
+
+
 def test_api_fences_changed_product_and_scopes_reads(tmp_path):
     store = ListingReadinessStore(tmp_path / "listing.sqlite3")
     principal = Principal("one", frozenset({"product.read", "product.update"}), frozenset({GROUP}))
@@ -134,3 +154,4 @@ def test_future_device_clock_is_recorded_as_uncertain_instead_of_blocking_the_qu
         assert response.status_code == 200 and response.json()["clockAdjusted"] == [PRODUCT]
         result = client.post("/api/v1/listing-readiness/query", json={"productIds": [PRODUCT]}).json()["reports"][0]
         assert result["clockAdjusted"] is True and result["stale"] is True
+        assert result["productVersionCurrent"] is False

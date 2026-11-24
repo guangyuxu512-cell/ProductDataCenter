@@ -90,6 +90,45 @@ test('上架反馈在商品库定位真实缺项，并支持从上架工具直�
   await expect(page.getByRole('dialog')).toContainText(firstId)
 })
 
+test('商品列表和详情显示独立的聚水潭预检结果，移组不误判过期', async ({ page }) => {
+  await fixtures(page)
+  const ids = Array.from({ length: 4 }, (_, i) => String(BigInt(firstId) + BigInt(i)))
+  await page.route('**/api/v1/capabilities', (route) => route.fulfill({ json: {
+    groupWrites: true, autoPrecheck: true, export: true, productEdit: false, importProducts: false,
+  } }))
+  await page.route('**/api/v1/prechecks/query', (route) => route.fulfill({ json: { items: [{
+    productId: ids[0], revision: 1, state: 'done', error: null, updatedAt: '2026-11-23T01:00:00Z',
+    result: { productId: ids[0], title: '测试', status: 'ready', issues: [] },
+  }] } }))
+  const common = { version: 'a'.repeat(64), groupId: '00000000-0000-4000-8000-000000000001',
+    shopId: '101', shopName: '测试店', stage: 'check', observedAt: '2026-11-22T00:00:00Z' }
+  await page.route('**/api/v1/listing-readiness/query', (route) => route.fulfill({ json: { reports: [
+    { ...common, productId: ids[0], status: 'ready', stale: true, productVersionCurrent: true, issues: [] },
+    { ...common, productId: ids[1], status: 'blocked', stale: false, productVersionCurrent: true,
+      issues: [{ kind: 'product', code: 'missing_attribute', message: '缺少材质', tab: 'attributes' }] },
+    { ...common, productId: ids[2], status: 'ready', stale: true, productVersionCurrent: false, issues: [] },
+  ] } }))
+  await page.goto('/#/products')
+  const row = (id: string) => page.locator('.n-data-table-tbody tr').filter({ hasText: id })
+  await expect(row(ids[0]).getByRole('button', { name: `${ids[0]} 预检通过`, exact: true })).toBeVisible()
+  await expect(row(ids[0]).getByRole('button', { name: `${ids[0]} 聚水潭预检通过` })).toBeVisible()
+  await expect(row(ids[1]).getByRole('button', { name: `${ids[1]} 聚水潭预检未通过` })).toBeVisible()
+  await expect(row(ids[1]).getByRole('button', { name: `${ids[1]} 上架反馈 1 项` })).toBeVisible()
+  await expect(row(ids[2]).getByRole('button', { name: `${ids[2]} 聚水潭待复检` })).toBeVisible()
+  await expect(row(ids[3]).getByRole('button', { name: `${ids[3]} 聚水潭未预检` })).toBeVisible()
+  await row(ids[0]).getByRole('button', { name: `${ids[0]} 聚水潭预检通过` }).click()
+  await expect(page.getByRole('dialog').getByText('聚水潭预检通过')).toBeVisible()
+  await expect(page.getByRole('dialog')).not.toContainText('上架检查记录已过期')
+})
+
+test('聚水潭预检记录读取失败时不显示为未预检', async ({ page }) => {
+  await fixtures(page)
+  await page.route('**/api/v1/listing-readiness/query', (route) => route.fulfill({ status: 503, json: { detail: '暂不可用' } }))
+  await page.goto('/#/products')
+  const row = page.locator('.n-data-table-tbody tr').filter({ hasText: firstId })
+  await expect(row.getByRole('button', { name: `${firstId} 聚水潭状态读取失败` })).toBeVisible()
+})
+
 test('采集商品优先显示来源 ID，聚水潭来源可筛选和打开', async ({ page }) => {
   await fixtures(page)
   const internalId = 'manual:12345678901234567890', sourceId = '3811680774151864442'
