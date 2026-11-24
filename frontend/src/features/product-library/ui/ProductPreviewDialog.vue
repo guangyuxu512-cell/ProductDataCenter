@@ -1102,7 +1102,7 @@ const skuColumns = computed<DataTableColumns<ProductSku>>(() => {
           <AppButton v-if="displayedPrecheckIssues.length" tone="link" size="small"
             @click="focusPrecheckIssue(displayedPrecheckIssues[0])">定位问题</AppButton>
         </div>
-        <div v-if="!creating && listingCheckState" class="product-preview__missing" role="status">
+        <div v-if="!creating && listingCheckState" class="product-preview__listing-check">
           <NText :type="listingCheckState.tone === 'ready' ? 'success' : listingCheckState.tone === 'failed' ? 'error' : listingCheckState.tone === 'warning' ? 'warning' : undefined">{{ listingCheckState.label }}</NText>
         </div>
         <details v-if="listingIssues.length" class="product-preview__missing" data-testid="listing-issues">
@@ -1316,7 +1316,7 @@ const skuColumns = computed<DataTableColumns<ProductSku>>(() => {
 .product-preview__header { display:flex; align-items:flex-start; justify-content:space-between; gap:var(--space-3); padding-bottom:var(--space-3); }
 .product-preview__meta,.product-preview__actions { display:flex; align-items:center; gap:var(--space-2); flex-wrap:wrap; }
 .product-preview__predictions { display:flex; gap:var(--space-2); flex-wrap:wrap; }
-.product-preview__missing { display:flex; align-items:center; gap:var(--space-2); padding:var(--space-2) 0; }
+.product-preview__missing, .product-preview__listing-check { display:flex; align-items:center; gap:var(--space-2); padding:var(--space-2) 0; }
 .product-preview__meta { color:var(--text-secondary); font-size:var(--font-size-secondary); }
 .product-preview__tabs { flex:0 0 auto; }
 .product-preview__content { min-width:0; min-height:0; flex:1; overflow:auto; padding:var(--space-3) var(--space-1) var(--space-3) 0; scrollbar-gutter:stable; }
