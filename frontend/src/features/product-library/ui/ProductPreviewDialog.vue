@@ -898,6 +898,8 @@ const serverIssues = computed<PrecheckIssue[]>(() => {
 const localPrecheckMode = computed(() => dirty.value || props.creating || (!props.autoResult && !!editVersion.value))
 const displayedPrecheckIssues = computed(() => localPrecheckMode.value ? draftIssues.value : serverIssues.value)
 const listingIssues = computed(() => currentListingIssues(props.listingReports))
+const hasStaleListingReports = computed(() => props.listingReports.some((report) => report.stale &&
+  !(report.stage === 'check' && report.status === 'ready' && report.productVersionCurrent)))
 const listingKind = { product: '商品资料', shop: '店铺设置', compatibility: '适配待确认', platform: '平台或连接' } as const
 const precheckSummary = computed(() => {
   if (props.precheckPending) return { text: '自动预检：排队中', tone: 'default' as const }
@@ -1113,7 +1115,7 @@ const skuColumns = computed<DataTableColumns<ProductSku>>(() => {
               @click="focusPrecheckIssue(listingFocus(issue))">定位问题</AppButton>
           </div>
         </details>
-        <div v-else-if="listingReports.some((report) => report.stale)" class="product-preview__missing">
+        <div v-else-if="hasStaleListingReports" class="product-preview__missing">
           上架检查记录已过期，请重新检查
         </div>
         <div class="product-preview__content" :inert="loading || undefined">

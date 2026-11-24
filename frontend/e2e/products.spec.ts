@@ -118,6 +118,7 @@ test('商品列表和详情显示独立的聚水潭预检结果，移组不误�
   await expect(row(ids[3]).getByRole('button', { name: `${ids[3]} 聚水潭未预检` })).toBeVisible()
   await row(ids[0]).getByRole('button', { name: `${ids[0]} 聚水潭预检通过` }).click()
   await expect(page.getByRole('dialog').getByText('聚水潭预检通过')).toBeVisible()
+  await expect(page.getByRole('dialog')).not.toContainText('上架检查记录已过期')
 })
 
 test('聚水潭预检记录读取失败时不显示为未预检', async ({ page }) => {
