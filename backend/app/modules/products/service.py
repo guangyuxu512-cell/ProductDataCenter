@@ -60,13 +60,15 @@ class ProductService:
         return type(edit).model_validate(normalized) if normalized != payload else edit
 
     def create_manual(self, title: str, draft_seed=None, edit=None, group_id=None,
-                      source_platform="douyin", source_product_id=None, source_shop_name=None):
+                      source_platform="douyin", source_product_id=None, source_shop_name=None, sourcing=None):
         edit = self._normalize_edit_images(edit)
         if group_id is None and source_platform == "douyin" and source_product_id is None:
             return {"productId": self.repository.create_manual(title, draft_seed, edit)}
         if group_id is not None and not self.repository.group_exists(group_id):
             raise GroupNotFound()
         source_kwargs = {"source_shop_name": source_shop_name} if source_shop_name is not None else {}
+        if sourcing is not None:
+            source_kwargs['sourcing'] = sourcing
         if source_platform == "jushuitan" and edit is not None and edit.category:
             from app.modules.category_lookup.resolver import CategoryResolver
             levels = [{"id": part.id, "name": part.name.strip()} for part in edit.category]

@@ -36,3 +36,26 @@ def test_manual_creation_requires_matching_seed_and_title():
     package, sku_id = manual_package(body.title, body.draftSeed)
     assert package["spec_detail_value"]["value"][0]["spec_values"][0]["id"] == "local-" + "a" * 32 + "-spec"
     assert sku_id == "local-" + "a" * 32 + "-sku"
+
+
+def test_sourced_product_keeps_matching_skus_and_supplier_link():
+    body = ManualProductCreate.model_validate({
+        'title':'测试商品','draftSeed':'a'*32,'sourcePlatform':'douyin','sourceProductId':'123456789',
+        'edit':{'expectedVersion':'0'*64,'title':'测试商品','mainImages':['https://img.example.test/main.jpg'],
+            'specStructure':{'groups':[{'name':'颜色','values':[{'id':'local-white','name':'白色',
+                'url':'https://img.example.test/white.jpg'}]}],
+                'skus':[{'specIds':['local-white'],'price':'20.00','stock':'999','enabled':True}]}},
+        'sourcing':{'candidateId':'11111111-1111-1111-1111-111111111111','captureVersion':'a'*64,'draftHash':'b'*64,
+            'offerUrl':'https://detail.1688.com/offer/123456789.html',
+            'skus':[{'sourceSkuId':'original','supplierSkuId':'supplier','supplierSpec':'白色',
+                     'specIds':['local-white'],'unitPrice':'8.50'}]}})
+    package, _ = manual_package(body.title, body.draftSeed, body.sourceProductId)
+    package['_productDataCenterSourcing'] = body.sourcing.model_dump(mode='json')
+    edited = apply_edit(package, 'douyin', body.edit)
+    assert edited['_productDataCenterSourcing']['offerUrl'] == 'https://detail.1688.com/offer/123456789.html'
+    assert edited['goodsSkuInfo']['spec_detail']['value'][0]['price'] == '20.00'
+    assert edited['goodsSkuInfo']['spec_detail']['value'][0]['spec_detail_ids'] == ['local-white']
+    invalid = body.model_dump(mode='json')
+    invalid['sourcing']['skus'][0]['specIds'] = ['local-other']
+    with pytest.raises(ValidationError):
+        ManualProductCreate.model_validate(invalid)

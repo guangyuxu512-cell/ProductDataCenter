@@ -193,9 +193,12 @@ class ProductRepository:
 
     def create_manual(self, title: str, draft_seed: str | None = None, edit=None, group_id=None,
                       source_platform: str = "douyin", source_product_id: str | None = None,
-                      verified_douyin_target: list[dict] | None = None, source_shop_name: str | None = None) -> str:
+                      verified_douyin_target: list[dict] | None = None, source_shop_name: str | None = None,
+                      sourcing=None) -> str:
         product_id = "manual:" + str(uuid4().int)
         package, sku_id = manual_package(title, draft_seed, source_product_id if source_platform == "douyin" else None)
+        if sourcing is not None:
+            package['_productDataCenterSourcing'] = sourcing.model_dump(mode='json')
         if source_platform == "jushuitan" and edit is not None and edit.category:
             package["_productDataCenterJushuitanSource"] = {
                 "category": [item.model_dump() for item in edit.category],
@@ -327,6 +330,7 @@ class ProductRepository:
             product = self._display_source_category(product)
             source_category_id = None
             picture_block = None
+            sourcing = None
             attributes = []
             target_category, target_attributes = [], []
             if product["source_platform"] in {"douyin", "jushuitan"}:
@@ -336,11 +340,13 @@ class ProductRepository:
                     uu_json #>> '{goodsInfo,catId3}', uu_json #>> '{goodsInfo,catId2}',
                     uu_json #>> '{goodsInfo,catId1}', uu_json #> '{category_properties_value,value}',
                     uu_json #> '{goodsDetailInfo,product_format}', uu_json #> '{douyinTarget}',
-                    uu_json #> '{_productDataCenterJushuitanSource}', uu_json #> '{_productDataCenterPropertyPictures}'
+                    uu_json #> '{_productDataCenterJushuitanSource}', uu_json #> '{_productDataCenterPropertyPictures}',
+                    uu_json #> '{_productDataCenterSourcing}'
                     FROM products WHERE product_id=:id"""),
                     {"id": product_id}).one()
                 source_category_id = _original_category_id(levels[:4])
                 picture_block = levels[8]
+                sourcing = levels[9]
                 attributes = source_attributes(levels[4], levels[5])
                 if product["source_platform"] == "jushuitan":
                     target_category, target_attributes = _target_fields(levels[6])
@@ -367,7 +373,7 @@ class ProductRepository:
             return {"product": product, "skus": skus, "images": images,
                     "sourceCategoryId": source_category_id, "sourceAttributes": attributes,
                     "targetCategory": target_category, "targetAttributes": target_attributes,
-                    "attributePictures": _property_pictures(picture_block, selected_category)}
+                    "attributePictures": _property_pictures(picture_block, selected_category), "sourcing": sourcing}
 
     def groups(self, allowed_groups=None) -> list[dict]:
         with self.engine.connect() as conn:

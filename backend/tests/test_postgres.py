@@ -236,6 +236,34 @@ def engine():
     engine.dispose()
 
 
+def test_operations_sourcing_import_keeps_price_and_supplier_link(engine):
+    from app.modules.products.schemas import ManualProductCreate
+    from app.modules.products.repository import ProductRepository
+    body = ManualProductCreate.model_validate({
+        'title':'测试商品','draftSeed':'a'*32,'sourcePlatform':'douyin','sourceProductId':'1234567899999999999',
+        'edit':{'expectedVersion':'0'*64,'title':'测试商品',
+            'mainImages':['https://fixture.invalid/main.jpg'],
+            'specStructure':{'groups':[{'name':'颜色','values':[{'id':'local-white','name':'白色',
+                'url':'https://fixture.invalid/white.jpg'}]}],
+                'skus':[{'specIds':['local-white'],'price':'20.00','stock':'999','enabled':True}]}},
+        'sourcing':{'candidateId':'11111111-1111-1111-1111-111111111111','captureVersion':'a'*64,'draftHash':'b'*64,
+            'offerUrl':'https://detail.1688.com/offer/123456789.html',
+            'skus':[{'sourceSkuId':'source-sku','supplierSkuId':'supplier-sku','supplierSpec':'白色',
+                     'specIds':['local-white'],'unitPrice':'8.50'}]}})
+    repo = ProductRepository(engine)
+    product_id = repo.create_manual(body.title, body.draftSeed, body.edit, source_platform='douyin',
+                                    source_product_id=body.sourceProductId, sourcing=body.sourcing)
+    try:
+        detail = repo.detail(product_id)
+        assert detail['sourcing']['offerUrl'] == 'https://detail.1688.com/offer/123456789.html'
+        assert detail['sourcing']['skus'][0]['supplierSkuId'] == 'supplier-sku'
+        assert len(detail['skus']) == 1 and str(detail['skus'][0]['current_price']) == '20.00'
+        assert detail['images'] and any(image['source_url'].endswith('white.jpg') for image in detail['images'])
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text('DELETE FROM products WHERE product_id=:id'), {'id':product_id})
+
+
 def test_ai_workflow_three_failures_resume_and_precheck_protection(engine, tmp_path):
     from uuid import uuid4
     from app.core.security.scoped_tokens import MASTER
