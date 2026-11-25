@@ -38,7 +38,7 @@ export interface NasDetail {
   sourceAttributes?: Array<{ id: string | null; name: string; values: string[]; valueItems?: Array<{ valueId: string; name: string }> }>
   targetCategory?: Array<{ id: string; name: string }>
   targetAttributes?: Array<{ id: string | null; name: string; values: string[]; valueItems?: Array<{ valueId: string; name: string }> }>
-  skus: Array<{ sku_id: string; sku_name: string; current_price: string | null; image_rel_path: string; sort_order: number }>
+  skus: Array<{ sku_id: string; sku_name: string; current_price: string | null; image_rel_path: string; source_image_url?: string | null; sort_order: number }>
   images: Array<{ image_type: 'main' | 'detail' | 'sku'; sort_order: number; rel_path: string; source_url: string }>
 }
 

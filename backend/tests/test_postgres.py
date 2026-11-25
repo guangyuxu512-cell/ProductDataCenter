@@ -23,7 +23,8 @@ def engine():
         pytest.skip("需要显式的隔离 PostgreSQL 连接")
     url = make_url(value)
     assert url.database in {"product_workbench_test", "product_workbench_test_direct_v1",
-                            "product_workbench_test_worker_failover"}, "拒绝对非隔离库执行测试"
+                            "product_workbench_test_worker_failover", "product_workbench_test_browser_capture",
+                            "product_workbench_test_browser_export"}, "拒绝对非隔离库执行测试"
     assert url.host in {"127.0.0.1", "localhost", "postgres"}, "拒绝访问外部数据库"
     engine = create_engine(value)
     with engine.begin() as conn:
@@ -50,6 +51,110 @@ def engine():
             VALUES ('3760269504500859111','sku-1','白色',19.99,0)"""))
     yield engine
     engine.dispose()
+
+
+def test_browser_capture_transaction_is_idempotent_and_preserves_existing_products(engine):
+    from concurrent.futures import ThreadPoolExecutor
+    from app.modules.products.browser_capture import BrowserCapture, build_browser_uu
+    from app.modules.products.errors import ProductEditConflict
+
+    repo = ProductRepository(engine)
+    service = ProductService(repo, Settings(_env_file=None))
+    group = service.save_group("浏览器采集隔离测试")["group"]["groupId"]
+    raw = {"productId": "9876543210987654321", "groupId": str(group), "title": "隔离商品",
+           "mainImages": ["https://fixture.invalid/main.jpg"], "detailImages": ["https://fixture.invalid/detail.jpg"],
+           "skus": [
+               {"skuId": "9876543210987654322", "image": "https://fixture.invalid/red.jpg",
+                "specs": [{"valueId": "11", "name": "颜色", "value": "红色", "image": "https://fixture.invalid/red.jpg"}]},
+               {"skuId": "9876543210987654323", "image": None,
+                "specs": [{"valueId": "12", "name": "颜色", "value": "蓝色", "image": None}]},
+           ]}
+    capture = BrowserCapture.model_validate(raw)
+    package, skus, images, warnings = build_browser_uu(capture)
+    allowed = frozenset({str(group)})
+    try:
+        def insert():
+            return repo.create_browser_capture(capture, package, skus, images, warnings, allowed_groups=allowed)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: insert(), range(2)))
+        assert sorted(result["status"] for result in results) == ["created", "exists"]
+        detail = repo.detail(raw["productId"])
+        assert detail["product"]["source_product_id"] == raw["productId"]
+        assert str(detail["product"]["group_id"]) == str(group)
+        assert [row["sku_id"] for row in detail["skus"]] == ["9876543210987654322", "9876543210987654323"]
+        assert [row["source_image_url"] for row in detail["skus"]] == ["https://fixture.invalid/red.jpg", None]
+        assert all(row["current_price"] is None for row in detail["skus"])
+        assert [(row["image_type"], row["source_url"]) for row in detail["images"]] == [
+            ("detail", "https://fixture.invalid/detail.jpg"), ("main", "https://fixture.invalid/main.jpg"),
+            ("sku", "https://fixture.invalid/red.jpg")]
+        snapshot = repo.edit_snapshot(raw["productId"])
+        assert all(row["price"] == "" and row["stock"] is None for row in snapshot["skus"])
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE products SET title='人工修改后' WHERE product_id=:id"), {"id": raw["productId"]})
+        assert insert()["status"] == "exists"
+        assert repo.detail(raw["productId"])["product"]["title"] == "人工修改后"
+        with pytest.raises(ProductEditConflict):
+            repo.create_browser_capture(capture, package, skus, images, warnings, allowed_groups=frozenset())
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM products WHERE product_id=:id"), {"id": raw["productId"]})
+            conn.execute(text("DELETE FROM product_groups WHERE group_id=:id"), {"id": group})
+
+
+def test_browser_capture_http_and_scoped_token_round_trip(engine, tmp_path):
+    import io
+    import zipfile
+    from unittest.mock import patch
+    from fastapi.testclient import TestClient
+    from app.main import create_application
+    from app.modules.products.api import get_service
+
+    repo = ProductRepository(engine)
+    settings = Settings(_env_file=None, api_token="isolated-admin", rpa_api_token="isolated-rpa", scoped_token_store_file=tmp_path / "tokens.sqlite3",
+                        data_root=tmp_path, enable_product_writes=True, enable_group_writes=True)
+    service = ProductService(repo, settings)
+    group = service.save_group("采集 HTTP 隔离测试")["group"]["groupId"]
+    product_id = "9876543210987654311"
+    app = create_application()
+    app.dependency_overrides[get_service] = lambda: service
+    admin = {"Authorization": "Bearer isolated-admin"}
+    capture = {"productId": product_id, "groupId": str(group), "title": "商品",
+               "mainImages": ["https://fixture.invalid/main.jpg"],
+               "detailImages": ["https://fixture.invalid/detail.jpg"],
+               "skus": [{"skuId": "9876543210987654312", "image": None,
+                         "specs": [{"valueId": "11", "name": "规格", "value": "大号", "image": None}]}]}
+    try:
+        with patch("app.core.security.access.get_settings", return_value=settings), \
+             patch("app.modules.access_tokens.api.get_settings", return_value=settings), \
+             patch("app.modules.products.api.get_settings", return_value=settings), TestClient(app) as client:
+            token = client.post("/api/v1/tokens", headers=admin, json={"name": "隔离采集",
+                "permissions": ["product.read", "product.create", "group.read", "group.assign"],
+                "groupIds": [str(group)]})
+            assert token.status_code == 201
+            auth = {"Authorization": "Bearer " + token.json()["token"]}
+            assert client.get("/api/v1/capabilities", headers=auth).json()["browserCapture"] is True
+            created = client.post("/api/v1/products/browser-captures", headers=auth, json=capture)
+            assert created.status_code == 200 and created.json()["status"] == "created"
+            assert created.json()["productId"] == product_id and created.json()["groupId"] == str(group)
+            assert client.post("/api/v1/products/browser-captures", headers=auth, json=capture).json()["status"] == "exists"
+            detail = client.get(f"/api/v1/products/{product_id}", headers=auth)
+            assert detail.status_code == 200 and detail.json()["skus"][0]["sku_id"] == "9876543210987654312"
+            assert detail.json()["skus"][0]["current_price"] is None
+            assert detail.json()["product"]["source_product_id"] == product_id
+            rpa = client.get(f"/rpa/v1/products/{product_id}/uu", headers={"Authorization": "Bearer isolated-rpa"})
+            assert rpa.status_code == 200 and rpa.json()["goodsId"] == product_id
+            assert rpa.json()["goodsInfo"]["skuInfoMap"]["11"]["sku_id"] == "9876543210987654312"
+            assert rpa.json()["goodsSkuInfo"]["spec_detail"]["value"][0]["stock_info"]["stock_num"] is None
+            exported = client.post("/api/v1/products/export-uu", headers=admin, json={"productIds": [product_id]})
+            assert exported.status_code == 200
+            with zipfile.ZipFile(io.BytesIO(exported.content)) as archive:
+                manifest = json.loads(archive.read("manifest.json"))
+                exported_package = json.loads(archive.read(manifest["products"][0]["filename"]))
+            assert exported_package == rpa.json()
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM products WHERE product_id=:id"), {"id": product_id})
+            conn.execute(text("DELETE FROM product_groups WHERE group_id=:id"), {"id": group})
 
 
 def test_scoped_tokens_enforce_group_boundaries_across_real_database_operations(engine, tmp_path):

@@ -16,6 +16,8 @@ from .source_attributes import source_attributes
 from .manual import manual_package
 from .editing import _sku_key, _validate_pdd_spec_images, apply_edit, move_spec_image_group
 from .errors import ProductEditConflict, ProductNotFound, ProductRequestError
+from .errors import GroupNotFound
+from .browser_capture import browser_source_images
 
 
 def _original_category_id(levels) -> str | None:
@@ -58,6 +60,51 @@ def _spec_image_values(value_groups, sku_groups, index):
 class ProductRepository:
     def __init__(self, engine: Engine):
         self.engine = engine
+
+    def create_browser_capture(self, capture, package, skus, images, warnings, allowed_groups=None):
+        """Insert one partial capture atomically; never replace an existing product."""
+        product_id = capture.productId
+        payload = json.dumps(package, ensure_ascii=False, separators=(",", ":"))
+        counts = {kind: sum(item["type"] == kind for item in images) for kind in ("main", "detail", "sku")}
+        with self.engine.begin() as conn:
+            group = conn.execute(text("SELECT group_id FROM product_groups WHERE group_id=:id FOR KEY SHARE"),
+                                 {"id": capture.groupId}).scalar_one_or_none()
+            if group is None:
+                raise GroupNotFound()
+            inserted = conn.execute(text("""INSERT INTO products
+                (product_id, source_platform, source_product_id, title, title_status, sku_count,
+                 main_image_count, detail_image_count, sku_image_count, captured_at, uu_json, group_id)
+                VALUES (:id, 'douyin', :id, :title, '浏览器采集（待完善）', :sku_count,
+                        :main_count, :detail_count, :sku_image_count, now(), CAST(:package AS jsonb), :group_id)
+                ON CONFLICT DO NOTHING RETURNING uu_json::text"""),
+                {"id": product_id, "title": capture.title or "", "sku_count": len(skus),
+                 "main_count": counts["main"], "detail_count": counts["detail"], "sku_image_count": counts["sku"],
+                 "package": payload, "group_id": capture.groupId}).scalar_one_or_none()
+            if inserted is None:
+                existing = conn.execute(text("""SELECT product_id, group_id FROM products
+                    WHERE source_platform='douyin' AND source_product_id=:id"""),
+                    {"id": product_id}).mappings().first()
+                if existing is None or (allowed_groups is not None and
+                    (str(existing["group_id"]) if existing["group_id"] is not None else "ungrouped") not in allowed_groups):
+                    raise ProductEditConflict("商品已存在或不可写")
+                return {"status": "exists", "productId": existing["product_id"],
+                        "groupId": str(existing["group_id"]) if existing["group_id"] else None,
+                        "warnings": ["商品已存在，未覆盖或移动原商品"]}
+            for position, item in enumerate(skus):
+                conn.execute(text("""INSERT INTO product_skus(product_id,sku_id,sku_name,current_price,sort_order)
+                    VALUES (:id,:sku_id,:name,NULL,:position)"""),
+                    {"id": product_id, "sku_id": item["skuId"], "name": item["name"], "position": position})
+            image_positions = {"main": 0, "detail": 0, "sku": 0}
+            for item in images:
+                kind = item["type"]
+                conn.execute(text("""INSERT INTO product_images(product_id,image_type,sort_order,rel_path,source_url)
+                    VALUES (:id,:kind,:position,'',:url)"""),
+                    {"id": product_id, "kind": kind, "position": image_positions[kind], "url": item["url"]})
+                image_positions[kind] += 1
+            conn.execute(text("UPDATE products SET uu_sha256=:hash WHERE product_id=:id"),
+                         {"id": product_id, "hash": hashlib.sha256(inserted.encode("utf-8")).hexdigest()})
+        return {"status": "created", "productId": product_id, "groupId": str(capture.groupId),
+                "warnings": warnings}
 
     def create_manual(self, title: str, draft_seed: str | None = None, edit=None, group_id=None) -> str:
         product_id = "manual:" + str(uuid4().int)
@@ -108,16 +155,19 @@ class ProductRepository:
             source_category_id = None
             attributes = []
             target_category, target_attributes = [], []
+            browser_images = {}
             if product["source_platform"] == "douyin":
                 # Read only the original category and attribute fields for this exact product;
                 # the paginated product list must not load package JSON.
                 levels = conn.execute(text("""SELECT uu_json #>> '{goodsInfo,catId4}',
                     uu_json #>> '{goodsInfo,catId3}', uu_json #>> '{goodsInfo,catId2}',
                     uu_json #>> '{goodsInfo,catId1}', uu_json #> '{category_properties_value,value}',
-                    uu_json #> '{goodsDetailInfo,product_format}' FROM products WHERE product_id=:id"""),
+                    uu_json #> '{goodsDetailInfo,product_format}', uu_json #> '{goodsInfo,skuInfoMap}'
+                    FROM products WHERE product_id=:id"""),
                     {"id": product_id}).one()
                 source_category_id = _original_category_id(levels[:4])
                 attributes = source_attributes(levels[4], levels[5])
+                browser_images = browser_source_images(levels[6])
             elif product["source_platform"] == "pinduoduo":
                 target, pdd_values, pdd_formats, pdd_properties = conn.execute(text("""SELECT
                     uu_json #> '{douyinTarget}', uu_json #> '{category_properties_value,value}',
@@ -149,6 +199,7 @@ class ProductRepository:
                                                           "values": names, "valueItems": value_items})
             skus = conn.execute(text("""SELECT sku_id, sku_name, current_price, image_rel_path, sort_order
                 FROM product_skus WHERE product_id=:id ORDER BY sort_order, sku_id"""), {"id": product_id}).mappings().all()
+            skus = [{**dict(item), "source_image_url": browser_images.get(item["sku_id"])} for item in skus]
             images = conn.execute(text("""SELECT image_type, sort_order, rel_path, source_url
                 FROM product_images WHERE product_id=:id ORDER BY image_type, sort_order"""), {"id": product_id}).mappings().all()
             return {"product": product, "skus": skus, "images": images,

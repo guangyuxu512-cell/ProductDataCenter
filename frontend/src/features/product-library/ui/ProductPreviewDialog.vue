@@ -363,7 +363,7 @@ const visibleSkus = computed<ProductSku[]>(() => {
     const original = props.product?.skus.find((item) => item.draftKey === row.skuId)
     return { draftKey: row.skuId, sourceSkuId: row.skuId.startsWith('local-') ? null : (original?.sourceSkuId ?? row.skuId),
       name: original?.name ?? '', currentPrice: row.price || null, stockLabel: row.stock || null,
-      imageUrl: original?.imageUrl ?? null, specValues: {} }
+      imageUrl: original?.imageUrl ?? null, sourceImageUrl: original?.sourceImageUrl ?? null, specValues: {} }
   })
 })
 const deletedSkus = computed(() => skuDrafts.value.filter((row, index) => row.deleted && !initialSkuDrafts.value[index]?.deleted).length)
@@ -953,6 +953,7 @@ const displayAxes = computed(() => {
 })
 const skuColumns = computed<DataTableColumns<ProductSku>>(() => {
   const layout = specLayout.value
+  const hasSourceImages = (props.product?.skus ?? []).some((sku) => !!sku.sourceImageUrl)
   const axes = displayAxes.value
   const spans = canStructure.value && axes.length ? skuGroupRowSpans(activeSkuDrafts.value, axes[0].index) : []
   const specColumns: DataTableColumns<ProductSku> = layout
@@ -980,7 +981,13 @@ const skuColumns = computed<DataTableColumns<ProductSku>>(() => {
       return h(AppInput, { modelValue: draft?.stock ?? row.stockLabel ?? '', disabled: !canEdit.value || !draft,
         ariaLabel: 'SKU 库存', 'onUpdate:modelValue': (value: string) => { if (draft) draft.stock = value } })
     } },
-    { title: 'SKU ID', key: 'skuId', minWidth: 170, render: (row) => row.sourceSkuId ?? '—' },
+    { title: 'SKU ID', key: 'skuId', minWidth: 170, render: (row) => hasSourceImages
+      ? h('div', { class: 'product-preview__sku' }, [
+        row.sourceImageUrl
+          ? h(DeferredPreviewThumbnail, { src: row.sourceImageUrl, title: '来源 SKU 图' })
+          : h('span', { title: '来源 SKU 图未取得' }, '未取得'),
+        h('span', row.sourceSkuId ?? '—'),
+      ]) : row.sourceSkuId ?? '—' },
     { title: '商家编码', key: 'merchantCode', width: 150, render: (row) => {
       const draft = skuDraft(row)
       return h(AppInput, { modelValue: draft?.merchantCode ?? '', disabled: !canEdit.value || !draft,

@@ -15,6 +15,8 @@ export interface ProductSku {
   currentPrice: string | null
   stockLabel: string | null
   imageUrl: string | null
+  /** Explicit source SKU image, if provided by the browser collector. */
+  sourceImageUrl?: string | null
   /** Frontend/Mock editing draft only; keys bind explicitly to specDimensions. */
   specValues: Record<string, string>
 }

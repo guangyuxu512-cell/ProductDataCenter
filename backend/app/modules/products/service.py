@@ -8,6 +8,7 @@ from .errors import GroupNameConflict, GroupNotFound, ProductNotFound
 from .export import export_archive, resolve_data_file
 from .queries import parse_product_list_options
 from .repository import ProductRepository
+from .browser_capture import build_browser_uu
 
 
 class ProductService:
@@ -30,6 +31,8 @@ class ProductService:
         if detail is None:
             raise ProductNotFound()
         detail["product"]["main_image_url"] = self._image_url(detail["product"].get("main_image_url"))
+        detail["skus"] = [{**dict(item), "source_image_url": self._image_url(item.get("source_image_url"))}
+                          for item in detail["skus"]]
         detail["images"] = [{**dict(item), "source_url": self._image_url(item.get("source_url")) or ""}
                             for item in detail["images"]]
         return detail
@@ -59,6 +62,11 @@ class ProductService:
         if not self.repository.group_exists(group_id):
             raise GroupNotFound()
         return {"productId": self.repository.create_manual(title, draft_seed, edit, group_id=group_id)}
+
+    def create_browser_capture(self, capture, allowed_groups=None):
+        package, skus, images, warnings = build_browser_uu(capture)
+        return self.repository.create_browser_capture(capture, package, skus, images, warnings,
+                                                      allowed_groups=allowed_groups)
 
     def save_edit(self, product_id: str, edit, allowed_groups=None):
         edit = self._normalize_edit_images(edit)

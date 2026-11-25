@@ -428,6 +428,34 @@ test('按来源规格显示布局，不补造缺失 SKU 或错误关联图片', 
   await page.screenshot({ path: testInfo.outputPath('approved-layout-sku.png'), animations: 'disabled' })
 })
 
+test('明确的来源 SKU 图片逐行对应，缺失的图片显示未取得', async ({ page }) => {
+  await fixtures(page)
+  await page.route('**/api/v1/capabilities', (route) => route.fulfill({ json: {
+    groupWrites: true, export: true, productEdit: true, importProducts: false, categoryLookup: false,
+  } }))
+  await page.route(`**/api/v1/products/${firstId}/edit`, (route) => route.fulfill({ json: {
+    version: 'a'.repeat(64), specImageGroup: '颜色', specImagesEditable: true,
+    specImages: [{ id: '11', name: '黑色', url: image }, { id: '12', name: '白色', url: '' }],
+    specGroups: [{ index: 0, name: '颜色', movable: false, values: [
+      { id: '11', name: '黑色', url: image }, { id: '12', name: '白色', url: '' }] }],
+    skus: [{ skuId: 's1', specIds: ['11'], price: '', stock: null, enabled: null, merchantCode: '' },
+      { skuId: 's2', specIds: ['12'], price: '', stock: null, enabled: null, merchantCode: '' }],
+  } }))
+  await page.route(`**/api/v1/products/${firstId}`, (route) => route.fulfill({ json: { product: product(firstId),
+    skus: [
+      { sku_id: 's1', sku_name: '颜色: 黑色', current_price: null, image_rel_path: '', source_image_url: image, sort_order: 0 },
+      { sku_id: 's2', sku_name: '颜色: 白色', current_price: null, image_rel_path: '', source_image_url: null, sort_order: 1 },
+    ], images: [{ image_type: 'sku', sort_order: 0, rel_path: '', source_url: image }] } }))
+  await page.goto('/#/products')
+  await page.getByRole('button', { name: '编辑', exact: true }).first().click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByRole('tab', { name: '规格与 SKU' }).click()
+  const rows = dialog.locator('.n-data-table-tbody .n-data-table-tr')
+  await expect(rows).toHaveCount(2)
+  await expect(rows.nth(0).getByAltText('来源 SKU 图')).toBeVisible()
+  await expect(rows.nth(1).getByTitle('来源 SKU 图未取得')).toHaveText('未取得')
+})
+
 test('窄窗口内商品范围、四个页签和底部关闭按钮可用', async ({ page }) => {
   await fixtures(page)
   await page.setViewportSize({ width: 900, height: 560 })

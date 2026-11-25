@@ -40,6 +40,21 @@ describe('采集字段适配', () => {
     expect(view.skus[0].imageUrl).toBeNull()
     expect(view.skus[1].imageUrl).toBe('https://example.test/white.jpg')
   })
+  it('只显示 SKU 自身明确记录的来源图片，缺图不从其他图补充', () => {
+    const detail = {
+      product: { product_id: '1', source_platform: 'douyin', source_product_id: '1', title: '商品',
+        group_id: null, group_name: null, category_path: '', current_price_min: null, current_price_max: null,
+        main_image_url: 'https://example.test/main.jpg', captured_at: null },
+      skus: [
+        { sku_id: 'a', sku_name: '颜色: 红色', image_rel_path: '', source_image_url: 'https://example.test/red.jpg', sort_order: 0, current_price: null },
+        { sku_id: 'b', sku_name: '颜色: 蓝色', image_rel_path: '', source_image_url: null, sort_order: 1, current_price: null },
+      ],
+      images: [{ image_type: 'sku', sort_order: 0, rel_path: '', source_url: 'https://example.test/red.jpg' }],
+    } as NasDetail
+    const view = detailView(detail)
+    expect(view.skus[0].sourceImageUrl).toBe('https://example.test/red.jpg')
+    expect(view.skus[1].sourceImageUrl).toBeNull()
+  })
   it('只有抖音来源可把原类目用于抖店属性', () => {
     const detail = {
       product: { product_id: '1', source_platform: 'douyin', source_product_id: '1', title: '商品',

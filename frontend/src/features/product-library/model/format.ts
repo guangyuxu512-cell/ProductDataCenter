@@ -56,7 +56,7 @@ export function detailView(detail: NasDetail): LibraryProduct {
       return {
         draftKey: sku.sku_id, sourceSkuId: sku.sku_id.startsWith('local-') ? null : sku.sku_id, name: sku.sku_name,
         currentPrice: sku.current_price, stockLabel: null, specValues: {},
-        imageUrl: linkedImage ? imageUrl(linkedImage) : null,
+        imageUrl: linkedImage ? imageUrl(linkedImage) : null, sourceImageUrl: sku.source_image_url || null,
       }
     }),
     packageFiles: [], history: [],

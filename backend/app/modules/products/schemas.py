@@ -46,6 +46,7 @@ class SkuRead(BaseModel):
     sku_name: str
     current_price: Decimal | None = None
     image_rel_path: str = ""
+    source_image_url: str | None = None
     sort_order: int
 
 
@@ -148,6 +149,7 @@ class Capabilities(BaseModel):
     export: bool = True
     productEdit: bool = False
     importProducts: bool = False
+    browserCapture: bool = False
     categoryLookup: bool = False
     autoPrecheck: bool = False
     permissions: list[str] = Field(default_factory=list)

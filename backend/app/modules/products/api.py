@@ -12,6 +12,7 @@ from app.core.security.scoped_tokens import Principal
 from .repository import ProductRepository
 from .service import ProductService
 from .errors import ProductNotFound
+from .browser_capture import BrowserCapture
 from .queries import parse_product_list_options
 from .schemas import (AssignGroup, AssignGroupResponse, Capabilities, DeleteGroupResponse,
                       GroupName, GroupResponse, GroupsRead, ManualProductCreate, ProductDetail, ProductEdit, ProductIds, ProductPage)
@@ -42,6 +43,7 @@ def capabilities(principal: Annotated[Principal, Depends(require_api_access)]):
                         and settings.configured_precheck_group_rules() is not None
                         and all(can(p) for p in ("group.read", "group.assign", "precheck.run", "precheck.group_rules")),
                         productEdit=settings.enable_product_writes and all(can(p) for p in ("product.read", "product.create", "product.update", "product.delete", "image.upload")),
+                        browserCapture=settings.enable_product_writes and all(can(p) for p in ("product.read", "product.create", "group.read", "group.assign")),
                         export=can("product.export"), categoryLookup=settings.douyin_category_lookup_enabled and can("category.read"),
                         autoPrecheck=settings.auto_precheck_enabled and can("precheck.read") and can("precheck.run"),
                         permissions=sorted(principal.permissions), groupIds=sorted(principal.groups) if principal.groups is not None else None)
@@ -61,6 +63,13 @@ def create_manual_product(body: ManualProductCreate, service: Service, principal
     if body.groupId is None:
         return service.create_manual(body.title, body.draftSeed, body.edit)
     return service.create_manual(body.title, body.draftSeed, body.edit, group_id=body.groupId)
+
+
+@router.post("/products/browser-captures", dependencies=[Depends(require_permission("product.read")), Depends(require_permission("product.create")),
+             Depends(require_permission("group.assign")), Depends(require_product_writes)])
+def create_browser_capture(body: BrowserCapture, service: Service, principal: Actor):
+    require_group(principal, body.groupId)
+    return service.create_browser_capture(body, allowed_groups=principal.groups)
 
 
 @router.get("/product-groups", response_model=GroupsRead, dependencies=[Depends(require_permission("group.read"))])
