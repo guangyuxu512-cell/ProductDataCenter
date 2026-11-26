@@ -4,6 +4,11 @@ on:
     branches: [main, 'feat/**', 'codex/**']
   pull_request:
   workflow_dispatch:
+    inputs:
+      publish_artifacts:
+        description: 'Upload optional release images'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -64,7 +69,7 @@ jobs:
       - run: pnpm --dir frontend exec playwright install --with-deps chromium
       - run: pnpm --dir frontend test:e2e
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: failure()
         with:
           name: frontend-evidence
           path: |
@@ -81,7 +86,7 @@ jobs:
       - run: docker build -f deploy/web.Dockerfile -t product-web:test .
       - run: python scripts/container-smoke.py
       - name: Package verified images for NAS rehearsal
-        if: github.event_name != 'pull_request'
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_artifacts }}
         run: |
           mkdir -p release-images
           docker tag product-api:test product-data-center-api:${{ github.sha }}
@@ -90,7 +95,7 @@ jobs:
           cd release-images
           sha256sum product-workbench-images.tar.gz > SHA256SUMS
       - uses: actions/upload-artifact@v4
-        if: github.event_name != 'pull_request'
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_artifacts }}
         with:
           name: product-workbench-images-${{ github.sha }}
           path: release-images/
