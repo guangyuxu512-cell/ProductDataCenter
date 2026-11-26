@@ -59,3 +59,19 @@ def test_sourced_product_keeps_matching_skus_and_supplier_link():
     invalid['sourcing']['skus'][0]['specIds'] = ['local-other']
     with pytest.raises(ValidationError):
         ManualProductCreate.model_validate(invalid)
+
+
+def test_operations_transfer_reference_has_no_supplier_data_and_keeps_sku_code():
+    data = {
+        'title':'测试商品', 'draftSeed':'a'*32, 'sourcePlatform':'douyin', 'sourceProductId':'123456789',
+        'edit':{'expectedVersion':'0'*64, 'title':'测试商品',
+            'specStructure':{'groups':[{'name':'颜色','values':[{'id':'local-white','name':'白色'}]}],
+                'skus':[{'specIds':['local-white'],'price':'20.00','stock':'10','enabled':True,'merchantCode':'SY123'}]}},
+        'transferRef':{'candidateId':'11111111-1111-1111-1111-111111111111', 'captureVersion':'a'*64, 'draftHash':'b'*64},
+    }
+    body = ManualProductCreate.model_validate(data)
+    assert body.sourcing is None and body.transferRef.draftHash == 'b'*64
+    assert body.edit.specStructure.skus[0].merchantCode == 'SY123'
+    invalid = {**data, 'transferRef':{**data['transferRef'], 'offerUrl':'https://detail.1688.com/offer/12345.html'}}
+    with pytest.raises(ValidationError):
+        ManualProductCreate.model_validate(invalid)

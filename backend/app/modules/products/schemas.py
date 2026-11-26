@@ -3,7 +3,7 @@ from decimal import Decimal
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .title import title_units
 
@@ -90,6 +90,7 @@ class ProductDetail(BaseModel):
     targetAttributes: list[SourceAttribute] = Field(default_factory=list)
     attributePictures: list[AttributePictureRead] = Field(default_factory=list)
     sourcing: dict | None = None
+    transferRef: dict | None = None
 
 
 class GroupRead(BaseModel):
@@ -408,6 +409,14 @@ class SourcingInfo(BaseModel):
         return value
 
 
+class OperationsTransferRef(BaseModel):
+    """Idempotency reference only; supplier data stays in operations."""
+    model_config = ConfigDict(extra='forbid')
+    candidateId: UUID
+    captureVersion: str = Field(pattern=r'^[a-f0-9]{64}$')
+    draftHash: str = Field(pattern=r'^[a-f0-9]{64}$')
+
+
 class ManualProductCreate(BaseModel):
     title: str = Field(min_length=1, max_length=10000)
     draftSeed: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
@@ -417,6 +426,7 @@ class ManualProductCreate(BaseModel):
     sourceProductId: str | None = None
     sourceShopName: str | None = None
     sourcing: SourcingInfo | None = None
+    transferRef: OperationsTransferRef | None = None
 
     @field_validator("sourceProductId", mode="before")
     @classmethod
@@ -444,6 +454,9 @@ class ManualProductCreate(BaseModel):
 
     @model_validator(mode="after")
     def valid_draft(self):
+        if self.transferRef is not None:
+            if self.sourcing is not None or self.sourcePlatform != 'douyin' or not self.sourceProductId or not self.edit or not self.edit.specStructure:
+                raise ValueError('转入标识需要对应已采集的商品规格')
         if self.sourceShopName is not None and self.sourcePlatform != "jushuitan":
             raise ValueError("来源店铺名称目前只支持聚水潭采集")
         if self.edit is not None and self.draftSeed is None:
