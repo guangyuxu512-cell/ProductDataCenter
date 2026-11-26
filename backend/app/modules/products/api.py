@@ -64,6 +64,10 @@ def products(request: Request, service: Service, principal: Actor):
 @router.post("/products", dependencies=[Depends(require_permission("product.create")), Depends(require_product_writes)])
 def create_manual_product(body: ManualProductCreate, service: Service, principal: Actor):
     require_group(principal, body.groupId)
+    if body.transferRef is not None:
+        return service.create_manual(body.title, body.draftSeed, body.edit, group_id=body.groupId,
+                                     source_platform=body.sourcePlatform, source_product_id=body.sourceProductId,
+                                     transfer_ref=body.transferRef)
     if body.sourcing is not None:
         return service.create_manual(body.title, body.draftSeed, body.edit, group_id=body.groupId,
                                      source_platform=body.sourcePlatform, source_product_id=body.sourceProductId,

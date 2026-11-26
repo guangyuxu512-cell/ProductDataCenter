@@ -264,6 +264,29 @@ def test_operations_sourcing_import_keeps_price_and_supplier_link(engine):
             conn.execute(text('DELETE FROM products WHERE product_id=:id'), {'id':product_id})
 
 
+def test_operations_import_keeps_sku_code_without_supplier_data(engine):
+    from app.modules.products.schemas import ManualProductCreate
+    from app.modules.products.repository import ProductRepository
+    body = ManualProductCreate.model_validate({
+        'title':'测试商品', 'draftSeed':'a'*32, 'sourcePlatform':'douyin', 'sourceProductId':'1234567899999999998',
+        'edit':{'expectedVersion':'0'*64, 'title':'测试商品', 'mainImages':['https://fixture.invalid/main.jpg'],
+            'specStructure':{'groups':[{'name':'颜色','values':[{'id':'local-white','name':'白色'}]}],
+                'skus':[{'specIds':['local-white'],'price':'20.00','stock':'999','enabled':True,'merchantCode':'SY123'}]}},
+        'transferRef':{'candidateId':'11111111-1111-1111-1111-111111111111', 'captureVersion':'a'*64, 'draftHash':'b'*64}})
+    repo = ProductRepository(engine)
+    product_id = repo.create_manual(body.title, body.draftSeed, body.edit, source_platform='douyin',
+                                    source_product_id=body.sourceProductId, transfer_ref=body.transferRef)
+    try:
+        detail = repo.detail(product_id)
+        assert detail['sourcing'] is None and detail['transferRef']['draftHash'] == 'b'*64
+        snapshot = repo.edit_snapshot(product_id)
+        assert snapshot['skus'][0]['merchantCode'] == 'SY123'
+        assert str(detail['skus'][0]['current_price']) == '20.00'
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text('DELETE FROM products WHERE product_id=:id'), {'id':product_id})
+
+
 def test_ai_workflow_three_failures_resume_and_precheck_protection(engine, tmp_path):
     from uuid import uuid4
     from app.core.security.scoped_tokens import MASTER

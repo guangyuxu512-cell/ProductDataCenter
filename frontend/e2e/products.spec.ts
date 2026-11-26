@@ -2327,14 +2327,46 @@ test('编辑商品保存原包字段，规格图在两个页签共用', async ({
   await expect(skuImage).toHaveAttribute('src', 'https://example.test/final-white.jpg')
   await dialog.getByRole('textbox', { name: 'SKU 价格' }).fill('25.50')
   await dialog.getByRole('textbox', { name: 'SKU 库存' }).fill('8')
-  await dialog.getByRole('textbox', { name: 'SKU 商家编码' }).fill('sku-001')
+  const merchantCode = dialog.getByRole('textbox', { name: 'SKU 商家编码' })
+  await merchantCode.fill('sku-001')
+  await expect(merchantCode).toHaveValue('sku-001')
   await dialog.getByRole('switch', { name: 'SKU 上架状态' }).click()
+  await expect(merchantCode).toHaveValue('sku-001')
   await dialog.getByRole('button', { name: '保存', exact: true }).click()
   await expect.poll(() => payload).not.toBeNull()
   expect(payload).toMatchObject({ expectedVersion: 'a'.repeat(64), title: '修改后的商品',
     specImages: [{ specId: '9007199254740993123', url: 'https://example.test/final-white.jpg' }],
     skus: [{ specIds: ['11', '22'], price: '25.50', stock: 8, merchantCode: 'sku-001', enabled: false }] })
   await expect(dialog.getByText('已修改', { exact: true })).toBeVisible()
+})
+
+test('只修改 SKU 商家编码后立即保存，仍按原 SKU 写入', async ({ page }) => {
+  await fixtures(page)
+  let payload: Record<string, unknown> | null = null
+  await page.route('**/api/v1/capabilities', (route) => route.fulfill({ json: {
+    groupWrites: true, export: true, productEdit: true, importProducts: false, categoryLookup: false,
+  } }))
+  await page.route(`**/api/v1/products/${firstId}/edit`, (route) => route.fulfill({ json: {
+    version: 'a'.repeat(64), specImageGroup: '', specImages: [],
+    skus: [{ skuId: 'sku-1', specIds: ['11', '22'], price: '19.99', stock: 999, enabled: true, merchantCode: '' }],
+  } }))
+  await page.route(`**/api/v1/products/${firstId}`, (route) => {
+    if (route.request().method() === 'PATCH') {
+      payload = route.request().postDataJSON() as Record<string, unknown>
+      return route.fulfill({ json: { version: 'b'.repeat(64) } })
+    }
+    return route.fulfill({ json: { product: product(firstId), sourceCategoryId: '100', sourceAttributes: [],
+      skus: [{ sku_id: 'sku-1', sku_name: '白色', current_price: '19.99', image_rel_path: '', sort_order: 0 }], images: [] } })
+  })
+  await page.goto('/#/products')
+  await page.getByRole('button', { name: '编辑', exact: true }).first().click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByRole('tab', { name: '规格与 SKU' }).click()
+  const code = dialog.getByRole('textbox', { name: 'SKU 商家编码' })
+  await expect(code).toBeEditable()
+  await code.fill('SY-CODE-001')
+  await dialog.getByRole('button', { name: '保存', exact: true }).click()
+  await expect.poll(() => payload).toMatchObject({ skus: [{ specIds: ['11', '22'], merchantCode: 'SY-CODE-001' }] })
 })
 
 test('切换规格图的组会置顶，图片与对应规格一起保存', async ({ page }) => {
