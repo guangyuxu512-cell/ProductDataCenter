@@ -89,6 +89,7 @@ class ProductDetail(BaseModel):
     targetCategory: list[TargetCategoryPart] = Field(default_factory=list)
     targetAttributes: list[SourceAttribute] = Field(default_factory=list)
     attributePictures: list[AttributePictureRead] = Field(default_factory=list)
+    sourcing: dict | None = None
 
 
 class GroupRead(BaseModel):
@@ -375,6 +376,38 @@ def _source_product_id(value):
     return value
 
 
+class SourcingSkuLink(BaseModel):
+    sourceSkuId: str = Field(min_length=1, max_length=200)
+    supplierSkuId: str = Field(min_length=1, max_length=200)
+    supplierSpec: str = Field(min_length=1, max_length=300)
+    specIds: list[str] = Field(min_length=1, max_length=3)
+    unitPrice: Decimal = Field(ge=0, le=9999999999, decimal_places=2)
+    shipping: Decimal | None = Field(default=None, ge=0, le=9999999999, decimal_places=2)
+
+
+class SourcingInfo(BaseModel):
+    candidateId: UUID
+    captureVersion: str = Field(pattern=r'^[a-f0-9]{64}$')
+    draftHash: str = Field(pattern=r'^[a-f0-9]{64}$')
+    offerUrl: str = Field(min_length=1, max_length=512)
+    skus: list[SourcingSkuLink] = Field(min_length=1, max_length=2000)
+
+    @field_validator('offerUrl')
+    @classmethod
+    def valid_offer_url(cls, value):
+        import re
+        from urllib.parse import urlsplit
+        try:
+            parsed = urlsplit(value)
+            if (parsed.scheme != 'https' or parsed.hostname != 'detail.1688.com' or parsed.port not in (None, 443)
+                    or parsed.username or parsed.password or parsed.query or parsed.fragment
+                    or re.fullmatch(r'/offer/\d{5,30}\.html', parsed.path) is None):
+                raise ValueError('货源链接无效')
+        except ValueError:
+            raise ValueError('货源链接无效') from None
+        return value
+
+
 class ManualProductCreate(BaseModel):
     title: str = Field(min_length=1, max_length=10000)
     draftSeed: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
@@ -383,6 +416,7 @@ class ManualProductCreate(BaseModel):
     sourcePlatform: Literal["douyin", "jushuitan"] = "douyin"
     sourceProductId: str | None = None
     sourceShopName: str | None = None
+    sourcing: SourcingInfo | None = None
 
     @field_validator("sourceProductId", mode="before")
     @classmethod
@@ -416,6 +450,16 @@ class ManualProductCreate(BaseModel):
             raise ValueError("新建商品缺少草稿标识")
         if self.edit is not None and self.edit.title != self.title:
             raise ValueError("商品标题不一致")
+        if self.sourcing is not None:
+            if self.sourcePlatform != 'douyin' or not self.sourceProductId or not self.edit or not self.edit.specStructure:
+                raise ValueError('货源信息需要对应已采集的商品规格')
+            entries = self.sourcing.skus
+            if len({item.sourceSkuId for item in entries}) != len(entries):
+                raise ValueError('采集规格不能重复')
+            expected = {tuple(item.specIds) for item in self.edit.specStructure.skus}
+            supplied = {tuple(item.specIds) for item in entries}
+            if len(supplied) != len(entries) or supplied != expected:
+                raise ValueError('货源规格与商品规格不一致')
         return self
 
 

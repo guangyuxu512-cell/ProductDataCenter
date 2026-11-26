@@ -4,6 +4,11 @@ on:
     branches: [main, 'feat/**', 'codex/**']
   pull_request:
   workflow_dispatch:
+    inputs:
+      publish_artifacts:
+        description: 'Upload optional Windows installer'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -36,6 +41,7 @@ jobs:
               Out-File -Encoding ascii release/SHA256SUMS
           }
       - uses: actions/upload-artifact@v4
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_artifacts }}
         with:
           name: product-workbench-windows-${{ github.sha }}
           path: |
