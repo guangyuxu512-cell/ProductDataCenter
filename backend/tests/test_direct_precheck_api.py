@@ -1,12 +1,17 @@
 import json
-from uuid import uuid4
+from types import SimpleNamespace
+from unittest.mock import Mock
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.core.config import Settings
 from app.main import create_application
+from app.modules.category_lookup.cache import CategoryCache
 from app.modules.central.client import CentralConnectionError, CentralDeviceShop
 from app.modules.prechecks.direct_store import DirectTaskStore
+from app.modules.prechecks.runner import PrecheckRunner
 from app.modules.prechecks import direct_api
 
 
@@ -194,3 +199,73 @@ def test_product_result_uses_product_queue_without_center_task_lookup(tmp_path, 
     assert response.status_code == 200 and response.json()["accepted"] is True
     assert accepted[0][:3] == ("product-1", 7, "success")
     assert calls == []
+
+
+@pytest.mark.parametrize("include_sku", [True, False])
+def test_direct_product_delivery_runs_sku_check_without_cross_shop_fallback(tmp_path, monkeypatch, include_sku):
+    client, _, headers, _, _, device = setup(tmp_path, monkeypatch)
+    settings = direct_api.get_settings().model_copy(update={"sku_rule_precheck_enabled": True})
+    monkeypatch.setattr(direct_api, "get_settings", lambda: settings)
+    product_id, category_id, revision = "12345678", "1000001535", 7
+    task_id = DirectTaskStore(settings.category_cache_file).enqueue(
+        product_id=product_id, revision=revision, operation="schema",
+        params={"category_id": category_id, "title": "fixture"})
+    cache = CategoryCache(settings.category_cache_file)
+    rule = {"items": [{"required": True, "additions": {"cp_id": 4704, "name": "Size",
+        "ui_type": "cascader_multi_select", "property_values": [
+            {"cp_id": 4704, "cpv_id": 38314, "value": "M", "is_leaf": True}]}}], "additions": {}}
+    cache.reserve_douyin_sku(category_id, "other-product", 1)
+    assert cache.put_douyin_sku("other-shop", category_id, "other-product", 1, rule)
+    cache.reserve_douyin_sku(category_id, product_id, revision)
+
+    class Queue:
+        def __init__(self, _): pass
+        def results(self, _): return [{"productId": product_id, "revision": revision, "state": "running"}]
+
+    detail = {"product": {"source_platform": "douyin", "title": "fixture", "title_status": "商品库已修改",
+                          "main_image_url": "https://example.invalid/main.jpg"}, "images": [],
+              "skus": [{"current_price": "9.90"}], "sourceCategoryId": category_id,
+              "sourceAttributes": [], "targetCategory": [], "targetAttributes": []}
+    snapshot = {"category": [{"id": category_id}],
+                "specGroups": [{"name": "Size", "values": [{"id": "own", "name": "M"}]}]}
+    repository = Mock(detail=Mock(return_value=detail), edit_snapshot=Mock(return_value=snapshot))
+    runner = object.__new__(PrecheckRunner)
+    runner.service = SimpleNamespace(settings=settings, repository=repository)
+    runner.central, runner.lookup, runner.queue = Mock(), None, Mock()
+    runner.queue.claim_worker_result.return_value = ("claimed", {"product_id": product_id,
+                                                                  "revision": revision, "attempts": 1})
+    runner.queue.complete.return_value = True
+    monkeypatch.setattr(direct_api, "PrecheckQueue", Queue)
+    monkeypatch.setattr(direct_api, "get_database_engine", lambda: object())
+    monkeypatch.setattr(direct_api, "PrecheckRunner", lambda *_: runner)
+
+    # Drain the initial synthetic interactive task before claiming the product.
+    for _ in range(2):
+        task = client.post("/api/v1/direct-precheck-worker/claim", headers=headers).json()
+        headers["X-Precheck-Attempt"] = str(task["direct_attempt"])
+        if task["task_id"] == task_id:
+            break
+        initial = {"status": "success", "result": {"kind": "douyin.category_schema", "category_id": "123",
+            "device_id": str(device), "local_shop_id": "local", "platform_shop_id": "123", "items": [],
+            "http_status": 200, "platform_code": 0}, "error_code": None, "error_message": None}
+        assert client.post(f"/api/v1/direct-precheck-worker/{task['task_id']}/result",
+                           headers=headers, json=initial).status_code == 200
+    else:
+        pytest.fail("synthetic product task was not claimed")
+
+    result = {"kind": "douyin.category_schema", "category_id": category_id, "device_id": str(device),
+              "local_shop_id": "local", "platform_shop_id": "123", "items": [],
+              "http_status": 200, "platform_code": 0}
+    if include_sku:
+        result["sku_rules"] = rule
+    terminal = {"status": "success", "result": result, "error_code": None, "error_message": None}
+    path = f"/api/v1/direct-precheck-worker/{task_id}/result"
+    first = client.post(path, headers=headers, json=terminal)
+    replay = client.post(path, headers=headers, json=terminal)
+    assert first.status_code == replay.status_code == 200
+    assert first.json()["accepted"] and replay.json()["accepted"]
+    assert runner.queue.complete.call_count == 1
+    saved = runner.queue.complete.call_args.args[1]
+    assert saved["skuCheck"]["status"] == ("verified" if include_sku else "unknown")
+    shop_id = str(uuid5(NAMESPACE_URL, "ecommerce-worker:douyin:123"))
+    assert cache.fresh_douyin_sku_rule(shop_id, category_id) == (rule if include_sku else None)
