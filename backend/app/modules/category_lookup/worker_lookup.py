@@ -94,7 +94,11 @@ def lookup(settings, *, operation: str, category_id: str, title: str,
     """Wait for the direct Worker response within the existing browser timeout."""
     if not settings.worker_precheck_enabled:
         raise LookupError("not_configured")
-    central = CentralApplicationClient(settings)
+    if settings.direct_worker_precheck_enabled:
+        from app.modules.prechecks.direct_client import DirectPrecheckClient
+        central = DirectPrecheckClient(settings)
+    else:
+        central = CentralApplicationClient(settings)
     claim = {"product_id": "lookup:" + uuid4().hex, "revision": 1, "attempts": 1}
     try:
         ticket = central.submit_worker_precheck(claim, category_id, title, delivery="product",

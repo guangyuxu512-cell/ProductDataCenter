@@ -36,6 +36,22 @@ class CentralShop(BaseModel):
     session_status: str | None
 
 
+class CentralDeviceShop(BaseModel):
+    """Non-sensitive device/shop identity for product-owned scheduling."""
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    device_id: UUID
+    local_shop_id: str = Field(min_length=1, max_length=160)
+    platform_shop_id: str = Field(min_length=1, max_length=160)
+    shop_id: UUID
+    display_name: str = Field(min_length=1, max_length=200)
+    platform: Literal["douyin"]
+    session_status: Literal["valid", "captured"]
+    session_revision: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    worker_version: str = Field(min_length=1, max_length=64)
+    capability_version: str = Field(min_length=1, max_length=64)
+
+
 class CentralWorkerPrecheckTicket(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -78,6 +94,38 @@ class CentralApplicationClient:
             return TypeAdapter(list[CentralShop]).validate_python(payload)
         except ValidationError:
             raise CentralConnectionError("invalid_response") from None
+
+    def list_device_shops(self) -> list[CentralDeviceShop]:
+        payload = self._request("GET", f"{_WORKER_PRECHECKS}/device-shops", require_no_store=True)
+        try:
+            return TypeAdapter(list[CentralDeviceShop]).validate_python(payload)
+        except ValidationError:
+            raise CentralConnectionError("invalid_response") from None
+
+    def authenticate_worker(self, device_id: UUID, token: str) -> None:
+        """Confirm only the existing device identity; no task data goes to center."""
+        if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32,256}", token):
+            raise CentralConnectionError("worker_denied")
+        base_url, _, _ = self._connection()
+        try:
+            with httpx.Client(base_url=base_url, timeout=8.0, verify=True, follow_redirects=False,
+                              trust_env=False, transport=self._transport) as client:
+                response = client.get("/api/v1/worker/provisioning", headers={
+                    "Authorization": f"Bearer {token}", "Cache-Control": "no-store"})
+            if response.status_code in (401, 403, 404):
+                raise CentralConnectionError("worker_denied")
+            if response.status_code != 200:
+                raise CentralConnectionError("upstream_unavailable")
+            if "no-store" not in response.headers.get("cache-control", "").lower():
+                raise CentralConnectionError("invalid_response")
+            payload = response.json()
+            if (not isinstance(payload, dict) or str(payload.get("device_id")) != str(device_id)
+                    or payload.get("device_enabled") is not True):
+                raise CentralConnectionError("worker_denied")
+        except CentralConnectionError:
+            raise
+        except (httpx.HTTPError, OSError, ValueError):
+            raise CentralConnectionError("upstream_unavailable") from None
 
     def submit_worker_precheck(self, claim: dict, category_id: str, title: str, *,
                                delivery: Literal["central", "product"] = "central",

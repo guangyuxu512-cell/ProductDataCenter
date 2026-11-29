@@ -64,7 +64,11 @@ class PrecheckRunner:
         self.queue = PrecheckQueue(engine, GroupRuleStore(rules_path) if rules_path else None,
                                    WorkflowStore(workflow_path) if workflow_path else None)
         self.service = ProductService(ProductRepository(engine), settings)
-        self.central = CentralApplicationClient(settings)
+        if settings.direct_worker_precheck_enabled:
+            from .direct_client import DirectPrecheckClient
+            self.central = DirectPrecheckClient(settings)
+        else:
+            self.central = CentralApplicationClient(settings)
         self.lookup = DouyinCategoryClient(settings)
         self.worker_precheck_enabled = settings.worker_precheck_enabled
         self.retry_store = PrecheckRetryStore(settings.category_cache_file) if settings.category_cache_file else None
