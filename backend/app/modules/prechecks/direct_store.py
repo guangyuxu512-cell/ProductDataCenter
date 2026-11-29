@@ -29,6 +29,9 @@ RECEIPT = "direct_precheck_receipt_v1"
 QUEUE = "queue"
 MAX_DEVICE_SHOPS = 5
 MAX_SHOP_TASKS = 3
+_PENDING_QUERY = ("SELECT shop_id,cache_key,payload FROM category_cache WHERE kind=? AND shop_id=? "
+                  "AND COALESCE(json_extract(payload,'$.not_before'),0)<=? "
+                  "AND COALESCE(json_extract(payload,?),0)<=? ORDER BY cache_key LIMIT ?")
 _FORBIDDEN = frozenset({"cookie", "cookies", "authorization", "password", "token", "secret",
                         "session", "session_data", "ms_token", "mstoken", "verify_fp", "verifyfp"})
 
@@ -54,6 +57,14 @@ def _safe(value):
 
 def _json(value) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _queue_key(task: dict) -> str:
+    """An ordered key lets the existing SQLite primary index serve the queue."""
+    micros = int(task["created_at"] * 1_000_000)
+    if not 0 <= micros < 10**20:
+        raise ValueError("invalid task creation time")
+    return f"{micros:020d}:{task['task_id']}"
 
 
 def _validate_input(operation: str, params: dict) -> None:
@@ -169,8 +180,9 @@ class DirectTaskStore:
             task_id = str(uuid4())
             task = {**definition, "task_id": task_id, "attempt": 0, "created_at": self.clock()}
             queue_shop = requested_shop or "*"
-            self._put(db, PENDING, queue_shop, task_id, task)
-            self._put(db, INDEX, QUEUE, task_id, {"kind": PENDING, "shop": queue_shop})
+            key = _queue_key(task)
+            self._put(db, PENDING, queue_shop, key, task)
+            self._put(db, INDEX, QUEUE, task_id, {"kind": PENDING, "shop": queue_shop, "key": key})
             self._put(db, IDENTITY, product_id, str(revision), {"task_id": task_id, "request_hash": digest})
             return task_id
 
@@ -191,8 +203,9 @@ class DirectTaskStore:
                 task.pop(key, None)
             queue_shop = task.get("requested_shop") or "*"
             self._delete(db, RUNNING, device, task_id)
-            self._put(db, PENDING, queue_shop, task_id, task)
-            self._put(db, INDEX, QUEUE, task_id, {"kind": PENDING, "shop": queue_shop})
+            key = _queue_key(task)
+            self._put(db, PENDING, queue_shop, key, task)
+            self._put(db, INDEX, QUEUE, task_id, {"kind": PENDING, "shop": queue_shop, "key": key})
         return active
 
     def claim(self, *, device_id: str, credential_hash: str, shops: list[dict]) -> dict | None:
@@ -219,13 +232,19 @@ class DirectTaskStore:
                 return None
             requested = sorted({str(shop["shop_id"]) for _, _, shop in candidates})
             choices = ["*", *requested]
-            placeholders = ",".join("?" for _ in choices)
-            rows = db.execute("SELECT shop_id,cache_key,payload FROM category_cache WHERE kind=? "
-                              f"AND shop_id IN ({placeholders}) AND COALESCE(json_extract(payload,'$.not_before'),0)<=? "
-                              "ORDER BY updated_at,cache_key LIMIT 100", [PENDING, *choices, now]).fetchall()
+            # Read the head of each authorized shop using the existing primary
+            # key, then merge by queue time. A busy unscoped queue must not
+            # starve explicitly selected shops (or vice versa).
+            skip_path = f'$.device_skip_until."{device_id}"'
+            rows = []
+            for queue_shop in choices:
+                rows.extend(db.execute(_PENDING_QUERY, (PENDING, queue_shop, now, skip_path, now,
+                                                        100 if queue_shop == "*" else 10)).fetchall())
+            rows.sort(key=lambda row: row[1])
             eligible = []
-            for queue_shop, task_id, raw in rows:
+            for queue_shop, queue_key, raw in rows:
                 task = json.loads(raw)
+                task_id = task["task_id"]
                 avoid = set(task.get("avoid_platform_shops", []))
                 blocked = {tuple(value) for value in task.get("avoid_snapshots", [])}
                 unavailable = {(value[0], value[1], value[2]) for value in task.get("unavailable_until", [])
@@ -238,9 +257,12 @@ class DirectTaskStore:
                                  entry[2].get("session_revision")) not in blocked]
                 if eligible:
                     break
-                # An unavailable retry must not starve unrelated pending jobs.
-                task["not_before"] = now + 30
-                self._put(db, PENDING, queue_shop, task_id, task)
+                # This device may lack a usable session while another device
+                # can run the same task immediately. Defer only this device.
+                skips = {key: value for key, value in task.get("device_skip_until", {}).items() if value > now}
+                skips[device_id] = now + 30
+                task["device_skip_until"] = skips
+                self._put(db, PENDING, queue_shop, queue_key, task)
             if not eligible:
                 return None
             _, _, selected = min(eligible, key=lambda entry: (entry[0], entry[1], str(entry[2]["platform_shop_id"])))
@@ -248,7 +270,7 @@ class DirectTaskStore:
                          "local_shop_id": selected["local_shop_id"], "platform_shop_id": selected["platform_shop_id"],
                          "session_revision": selected.get("session_revision"), "credential_hash": credential_hash,
                          "lease_until": now + self.lease_seconds})
-            self._delete(db, PENDING, queue_shop, task_id)
+            self._delete(db, PENDING, queue_shop, queue_key)
             self._put(db, RUNNING, device_id, task_id, task)
             self._put(db, INDEX, QUEUE, task_id, {"kind": RUNNING, "shop": device_id})
             return {key: value for key, value in task.items() if key != "credential_hash"}
@@ -346,8 +368,9 @@ class DirectTaskStore:
                     task.pop(key, None)
                 queue_shop = task.get("requested_shop") or "*"
                 self._delete(db, RUNNING, device_id, task_id)
-                self._put(db, PENDING, queue_shop, task_id, task)
-                self._put(db, INDEX, QUEUE, task_id, {"kind": PENDING, "shop": queue_shop})
+                key = _queue_key(task)
+                self._put(db, PENDING, queue_shop, key, task)
+                self._put(db, INDEX, QUEUE, task_id, {"kind": PENDING, "shop": queue_shop, "key": key})
                 return True
             if task.get("completion_until", 0) > self.clock():
                 raise DirectTaskUnavailable("result is being saved")
@@ -373,7 +396,7 @@ class DirectTaskStore:
                 raise DirectTaskConflict("task assignment changed while saving")
             # Keep only the fields needed to authenticate a duplicate receipt.
             task["params"] = {"category_id": task["params"]["category_id"]}
-            for key in ("avoid_platform_shops", "avoid_snapshots", "unavailable_until", "not_before",
+            for key in ("avoid_platform_shops", "avoid_snapshots", "unavailable_until", "not_before", "device_skip_until",
                         "completion_digest", "completion_until", "completion_nonce"):
                 task.pop(key, None)
             task.update({"result_digest": digest, "accepted": accepted, "finished_at": self.clock()})

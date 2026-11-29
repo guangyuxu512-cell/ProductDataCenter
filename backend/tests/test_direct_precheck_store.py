@@ -1,10 +1,13 @@
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from uuid import uuid4
+import json
+import sqlite3
+from uuid import UUID, uuid4
 
 import pytest
 
-from app.modules.prechecks.direct_store import DirectTaskConflict, DirectTaskStore
+from app.modules.prechecks.direct_store import (DirectTaskConflict, DirectTaskStore, IDENTITY, INDEX, PENDING,
+                                                QUEUE, _PENDING_QUERY, _queue_key)
 from app.modules.category_lookup.cache import CategoryCache
 
 
@@ -202,6 +205,37 @@ def test_expired_session_waits_for_different_or_refreshed_snapshot(tmp_path):
     assert resumed["task_id"] == task_id and resumed["attempt"] == first["attempt"] + 1
 
 
+def test_expired_session_does_not_delay_another_device(tmp_path):
+    now = [1000.0]
+    store = DirectTaskStore(tmp_path / "cache.sqlite3", clock=lambda: now[0])
+    first, second = str(uuid4()), str(uuid4())
+    directory = [shop(first, "123"), shop(second, "456")]
+    task_id = enqueue(store, 1)
+    original = store.claim(device_id=first, credential_hash="a" * 64, shops=directory)
+    assert store.finish(task_id, device_id=first, credential_hash="a" * 64, attempt=original["attempt"],
+                        digest="b" * 64, retry_kind="session", apply_result=lambda _: False)
+    assert store.claim(device_id=first, credential_hash="a" * 64, shops=directory) is None
+    replacement = store.claim(device_id=second, credential_hash="c" * 64, shops=directory)
+    assert replacement["task_id"] == task_id and replacement["platform_shop_id"] == "456"
+
+
+def test_scoped_and_unscoped_tasks_follow_queue_order_using_primary_index(tmp_path):
+    now = [1000.0]
+    store = DirectTaskStore(tmp_path / "cache.sqlite3", clock=lambda: now[0])
+    device = str(uuid4())
+    entry = shop(device, "123")
+    scoped = enqueue(store, 1, requested_shop=entry["shop_id"])
+    now[0] += 1
+    enqueue(store, 2)
+    now[0] += 1
+    first = store.claim(device_id=device, credential_hash="a" * 64, shops=[entry])
+    assert first["task_id"] == scoped
+    with store._transaction() as db:
+        plan = db.execute("EXPLAIN QUERY PLAN " + _PENDING_QUERY,
+                          (PENDING, "*", now[0], '$.device_skip_until."fixture"', now[0], 100)).fetchall()
+    assert all("USE TEMP B-TREE" not in str(row).upper() for row in plan)
+
+
 def test_temporarily_unavailable_session_can_retry_without_new_snapshot(tmp_path):
     now = [1000.0]
     store = DirectTaskStore(tmp_path / "cache.sqlite3", clock=lambda: now[0])
@@ -232,3 +266,44 @@ def test_concurrent_claims_never_duplicate_a_task_or_exceed_capacity(tmp_path):
     assert max(Counter(item["platform_shop_id"] for item in claimed).values()) <= 3
     for device in devices:
         assert len({item["platform_shop_id"] for item in claimed if item["device_id"] == device}) <= 5
+
+
+def test_one_hundred_thousand_queued_tasks_fill_seventy_five_slots_in_order():
+    """Use memory only; exercise the actual indexed allocation over a large queue."""
+    uri = "file:precheck-load-" + uuid4().hex + "?mode=memory&cache=shared"
+    root = sqlite3.connect(uri, uri=True, timeout=30)
+    root.execute("""CREATE TABLE category_cache(kind TEXT NOT NULL, shop_id TEXT NOT NULL,
+        cache_key TEXT NOT NULL, payload TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY(kind,shop_id,cache_key))""")
+
+    class MemoryCache:
+        def _connect(self): return sqlite3.connect(uri, uri=True, timeout=30)
+
+    store = DirectTaskStore(None)
+    store.cache = MemoryCache()
+    try:
+        with root:
+            for batch in range(100):
+                rows = []
+                for offset in range(1000):
+                    number = batch * 1000 + offset
+                    task_id = str(UUID(int=number + 1))
+                    task = {"product_id": str(number), "revision": 1, "operation": "schema",
+                            "params": {"category_id": "123", "title": "fixture"}, "requested_shop": None,
+                            "task_id": task_id, "attempt": 0, "created_at": float(number)}
+                    key = _queue_key(task)
+                    rows.extend(((PENDING, "*", key, json.dumps(task)),
+                                 (INDEX, QUEUE, task_id, json.dumps({"kind": PENDING, "shop": "*", "key": key})),
+                                 (IDENTITY, str(number), "1", json.dumps({"task_id": task_id, "request_hash": "a" * 64}))))
+                root.executemany("INSERT INTO category_cache(kind,shop_id,cache_key,payload) VALUES(?,?,?,?)", rows)
+        devices = [str(uuid4()) for _ in range(5)]
+        directory = [shop(device, str(number)) for device in devices for number in range(25)]
+        claimed = [store.claim(device_id=device, credential_hash="a" * 64, shops=directory)
+                   for device in devices for _ in range(15)]
+        assert all(claimed) and [int(value["product_id"]) for value in claimed] == list(range(75))
+        assert len({value["task_id"] for value in claimed}) == 75
+        assert max(Counter(value["platform_shop_id"] for value in claimed).values()) <= 3
+        for device in devices:
+            assert len({value["platform_shop_id"] for value in claimed if value["device_id"] == device}) == 5
+    finally:
+        root.close()
