@@ -126,6 +126,12 @@ AI 处理状态不是随意 PATCH 一个 `status` 字段，而是通过领取和
 
 预检队列的 `state` 与 `result.status` 是两层：`pending`／`running` 是等待或执行中，`done` 后再看 `result.status`（如 `ready`、`needs_completion`、`needs_category`、`failed`）及具体问题。旧结果或等待设备时不要当成通过。编辑保存后的预检以实际队列结果为准。
 
+上架软件进行的店铺 SKU 检查与上述商品库预检是两套结果。对 `POST /api/v1/listing-readiness/query` 提交 `{"productIds":["内部商品ID"]}`，从对应店铺、当前商品版本的 `reports[]` 中读取 `stage: "check"`、`shopId`、`stale`、`issues` 和 `skuCheck`。检查由聚水潭上架软件根据当前店铺和类目的平台规则执行，不代表已上架，也不改变 AI 工作流状态或分组。历史结果可能没有 `skuCheck`；对这类结果应重新在目标店检查，不能推断 SKU 已通过。
+
+`skuCheck.categoryId` 是字符串类目 ID；`status` 为 `verified`、`invalid` 或 `unknown`。`dimensions[]` 包含来源规格名 `sourceName`、平台规格名和 ID、`required`、`allowCustom`，以及该商品已有的 `values[]`。每个值的 `status` 为标准选项 `standard`、自定义 `custom`、可核对的度量值 `measure`、不符合 `invalid` 或未核实 `unknown`；标准值的 `optionId` 为真实平台选项 ID 字符串。`allowCustom: null` 表示未取得规则，不代表禁止自定义。`issues[].code` 中的 `sku_platform_rule` 是明确不符合，`sku_rule_unknown` 是规则或完整选项未取得。它们均需要处理或重新检查，不要当作通过。
+
+该结果只记录商品当前使用的规格值及其匹配结果，不是全部可选规格清单；平台返回分页、缺少选项或规则时不会编造候选。始终按目标 `shopId`、商品版本和 `stale` 判断，不能将其他店铺的检查结果当成当前店铺的通过结果。
+
 确认类目需在商品编辑 PATCH 中提交完整的 `category` 路径数组，元素为平台真实返回的 `{ "id": "字符串ID", "name": "中文名" }`；不是提交 `categoryId` 或 `categoryConfirmed`。属性按真实 ID 提交 `attributes`，多选属性的 `values` 必须包含该属性要保留的全部值；规则、格式和示例见[商品编辑说明](ai-product-edit-api.md)。
 
 上传图片使用 `POST /api/v1/product-images`，请求体为**图片二进制本身**，`Content-Type` 根据文件设置为 `image/jpeg`、`image/png`、`image/gif` 或 `image/webp`，不是 JSON 或 multipart。返回的 `url` 可再写入商品；上传本身不会修改商品。主图／详情图提交 `mainImages`／`detailImages` 时传要保留的完整有序 URL 数组；规格图使用 `specImages` 及其 `specId`。只改目标商品，不要覆盖其他图片或 SKU。

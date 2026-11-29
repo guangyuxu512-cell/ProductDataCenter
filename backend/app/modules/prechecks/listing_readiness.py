@@ -10,7 +10,7 @@ import sqlite3
 import stat
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
 
 
 class ListingIssue(BaseModel):
@@ -91,6 +91,55 @@ class ListingCheckCache(BaseModel):
         return [_cache_text(value) for value in values]
 
 
+class ListingSkuValue(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: CacheText
+    status: Literal["standard", "custom", "measure", "invalid", "unknown"]
+    optionId: str | None = Field(default=None, pattern=r"^[1-9]\d{0,29}$")
+    _safe_name = field_validator("name")(_cache_text)
+
+    @model_validator(mode="after")
+    def validate_option(self):
+        if (self.status == "standard") != (self.optionId is not None):
+            raise ValueError("标准规格值需要有效的平台选项 ID")
+        return self
+
+
+class ListingSkuDimension(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    sourceName: CacheText
+    platformName: CacheText | None = None
+    platformId: str | None = Field(default=None, pattern=r"^[1-9]\d{0,29}$")
+    required: StrictBool | None = None
+    allowCustom: StrictBool | None = None
+    values: list[ListingSkuValue] = Field(max_length=500)
+    _safe_source = field_validator("sourceName")(_cache_text)
+
+    @field_validator("platformName")
+    @classmethod
+    def safe_platform_name(cls, value: str | None) -> str | None:
+        return _cache_text(value) if value is not None else None
+
+
+class ListingSkuCheck(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    schemaVersion: Literal[1]
+    categoryId: str = Field(pattern=r"^[1-9]\d{0,29}$")
+    status: Literal["verified", "invalid", "unknown"]
+    dimensions: list[ListingSkuDimension] = Field(max_length=3)
+
+    @model_validator(mode="after")
+    def validate_verified(self):
+        if self.status == "verified":
+            if not self.dimensions or any(not dimension.values for dimension in self.dimensions):
+                raise ValueError("没有规格值时不能标记为已验证")
+            if any(value.status in {"invalid", "unknown"} or
+                   (value.status == "custom" and dimension.allowCustom is not True)
+                   for dimension in self.dimensions for value in dimension.values):
+                raise ValueError("未确认的规格值不能标记为已验证")
+        return self
+
+
 class ListingReport(BaseModel):
     model_config = ConfigDict(extra="forbid")
     productId: str = Field(min_length=8, max_length=128, pattern=r"(?i)^(?:\d{8,}|[a-z][a-z0-9_-]{1,63}:\d{8,})$")
@@ -104,6 +153,7 @@ class ListingReport(BaseModel):
     clockAdjusted: bool = False
     issues: list[ListingIssue] = Field(default_factory=list, max_length=100)
     checkCache: ListingCheckCache | None = None
+    skuCheck: ListingSkuCheck | None = None
 
     @field_validator("observedAt")
     @classmethod
@@ -126,6 +176,18 @@ class ListingReport(BaseModel):
             raise ValueError("只有检查结果可以包含缓存")
         if self.checkCache is not None and self.status == "ready" and not self.checkCache.category:
             raise ValueError("通过的检查缓存必须包含类目")
+        if self.skuCheck is not None:
+            if self.stage != "check":
+                raise ValueError("只有检查结果可以包含规格规则")
+            if self.status == "ready" and self.skuCheck.status != "verified":
+                raise ValueError("SKU 规则未确认或不符合时不能标记为通过")
+            if self.skuCheck.status == "invalid" and (self.status != "blocked" or
+                    not any(issue.code == "sku_platform_rule" for issue in self.issues)):
+                raise ValueError("规格不符合时需要相应的问题记录")
+            if self.skuCheck.status == "unknown" and not any(issue.code == "sku_rule_unknown" for issue in self.issues):
+                raise ValueError("规格未确认时需要相应的问题记录")
+            if self.checkCache is not None and self.checkCache.category and self.checkCache.category[-1].id != self.skuCheck.categoryId:
+                raise ValueError("SKU 规则类目与检查类目不一致")
         return self
 
 

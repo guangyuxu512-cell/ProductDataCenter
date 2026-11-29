@@ -103,7 +103,11 @@ test('商品列表和详情显示独立的聚水潭预检结果，移组不误�
   const common = { version: 'a'.repeat(64), groupId: '00000000-0000-4000-8000-000000000001',
     shopId: '101', shopName: '测试店', stage: 'check', observedAt: '2026-11-22T00:00:00Z' }
   await page.route('**/api/v1/listing-readiness/query', (route) => route.fulfill({ json: { reports: [
-    { ...common, productId: ids[0], status: 'ready', stale: true, productVersionCurrent: true, issues: [] },
+    { ...common, productId: ids[0], status: 'ready', stale: true, productVersionCurrent: true, issues: [],
+      skuCheck: { schemaVersion: 1, categoryId: '1000008509', status: 'verified', dimensions: [
+        { sourceName: '尺码', platformName: '尺码大小', platformId: '4704', required: true, allowCustom: false,
+          values: [{ name: '均码', status: 'standard', optionId: '38314' }] },
+      ] } },
     { ...common, productId: ids[1], status: 'blocked', stale: false, productVersionCurrent: true,
       issues: [{ kind: 'product', code: 'missing_attribute', message: '缺少材质', tab: 'attributes' }] },
     { ...common, productId: ids[2], status: 'ready', stale: true, productVersionCurrent: false, issues: [] },
@@ -118,7 +122,43 @@ test('商品列表和详情显示独立的聚水潭预检结果，移组不误�
   await expect(row(ids[3]).getByRole('button', { name: `${ids[3]} 聚水潭未预检` })).toBeVisible()
   await row(ids[0]).getByRole('button', { name: `${ids[0]} 聚水潭预检通过` }).click()
   await expect(page.getByRole('dialog').getByText('聚水潭预检通过')).toBeVisible()
+  const skuRules = page.getByTestId('listing-sku-rules')
+  await skuRules.locator('summary').click()
+  await expect(skuRules).toContainText('尺码大小')
+  await expect(skuRules).toContainText('不可自定义')
+  await expect(skuRules).toContainText('均码')
   await expect(page.getByRole('dialog')).not.toContainText('上架检查记录已过期')
+})
+
+test('另一店的 SKU 不符合规则时不被通过结果掩盖，问题可定位', async ({ page }) => {
+  await fixtures(page)
+  const common = { productId: firstId, version: 'a'.repeat(64), groupId: '00000000-0000-4000-8000-000000000001',
+    stage: 'check', observedAt: '2026-11-22T00:00:00Z', stale: false, productVersionCurrent: true }
+  const skuCheck = { schemaVersion: 1, categoryId: '1000008509', status: 'invalid', dimensions: [
+    { sourceName: '尺码', platformName: '尺码大小', platformId: '4704', required: true, allowCustom: false,
+      values: [{ name: '自定义尺码', status: 'invalid', optionId: null }] },
+  ] }
+  await page.route('**/api/v1/listing-readiness/query', (route) => route.fulfill({ json: { reports: [
+    { ...common, shopId: '101', shopName: '测试店一', status: 'ready', issues: [], skuCheck: {
+      ...skuCheck, status: 'verified', dimensions: [{ ...skuCheck.dimensions[0],
+        values: [{ name: '均码', status: 'standard', optionId: '38314' }] }],
+    } },
+    { ...common, shopId: '102', shopName: '测试店二', status: 'blocked', skuCheck, issues: [
+      { kind: 'compatibility', code: 'sku_platform_rule', message: '尺码值不在平台选项中', tab: 'sku' },
+    ] },
+  ] } }))
+  await page.goto('/#/products')
+  const row = page.locator('.n-data-table-tbody tr').filter({ hasText: firstId })
+  await row.getByRole('button', { name: `${firstId} 聚水潭预检未通过` }).click()
+  const dialog = page.getByRole('dialog')
+  const skuRules = page.getByTestId('listing-sku-rules')
+  await expect(skuRules.locator('summary')).toContainText('测试店二')
+  await skuRules.locator('summary').click()
+  await expect(skuRules).toContainText('自定义尺码')
+  await expect(skuRules).toContainText('不可自定义')
+  await dialog.getByText('上架反馈 1 项').click()
+  await dialog.getByRole('button', { name: '定位问题', exact: true }).click()
+  await expect(dialog.getByRole('tab', { name: '规格与 SKU' })).toHaveAttribute('aria-selected', 'true')
 })
 
 test('聚水潭预检记录读取失败时不显示为未预检', async ({ page }) => {
