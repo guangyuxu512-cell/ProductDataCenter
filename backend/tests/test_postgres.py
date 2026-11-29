@@ -2216,6 +2216,9 @@ def test_product_owned_precheck_uses_real_queue_and_fences_revision(engine, monk
             def authenticate_worker(self, actual, credential):
                 assert (actual, credential) == (device_id, token)
                 calls.append("authenticate")
+            def legacy_prechecks_inflight(self):
+                calls.append("legacy")
+                return 0
             def list_device_shops(self):
                 calls.append("directory")
                 return [CentralDeviceShop(device_id=device_id, local_shop_id="local", platform_shop_id="shop",

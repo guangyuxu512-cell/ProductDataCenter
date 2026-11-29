@@ -149,6 +149,22 @@ def test_commit_timeout_never_reassigns_and_outbox_replay_recovers(tmp_path):
     assert store.finish(task_id, **arguments, apply_result=lambda _: pytest.fail("applied twice"))
 
 
+def test_rollback_fence_waits_for_active_but_not_expired_unfinished_work(tmp_path):
+    now = [1000.0]
+    store = DirectTaskStore(tmp_path / "cache.sqlite3", clock=lambda: now[0], lease_seconds=30)
+    device = str(uuid4())
+    task_id = enqueue(store, 1)
+    task = store.claim(device_id=device, credential_hash="a" * 64, shops=[shop(device, "123")])
+    assert store.has_active_assignments()
+    now[0] += 31
+    assert not store.has_active_assignments()
+    task = store.claim(device_id=device, credential_hash="a" * 64, shops=[shop(device, "123")])
+    assert store.has_active_assignments()
+    assert store.finish(task_id, device_id=device, credential_hash="a" * 64, attempt=task["attempt"],
+                        digest="b" * 64, apply_result=lambda _: True)
+    assert not store.has_active_assignments()
+
+
 def test_platform_rejection_retries_other_shops_and_replays_receipts(tmp_path):
     store = DirectTaskStore(tmp_path / "cache.sqlite3")
     device = str(uuid4())

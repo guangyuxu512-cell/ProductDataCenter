@@ -253,6 +253,11 @@ class DirectTaskStore:
             self._put(db, INDEX, QUEUE, task_id, {"kind": RUNNING, "shop": device_id})
             return {key: value for key, value in task.items() if key != "credential_hash"}
 
+    def has_active_assignments(self) -> bool:
+        """Fence rollback until direct requests or durable result delivery finish."""
+        with self._transaction() as db:
+            return bool(self._requeue_expired(db, self.clock()))
+
     def current(self, task_id: str, *, device_id: str, credential_hash: str, attempt: int,
                 allow_done: bool = False) -> dict:
         task_id, device_id = str(UUID(task_id)), str(UUID(device_id))

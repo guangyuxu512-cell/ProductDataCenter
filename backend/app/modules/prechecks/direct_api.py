@@ -54,9 +54,9 @@ def _identity(authorization: str | None, device: str | None) -> tuple[UUID, str,
     return device_id, token, hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-def _enabled():
+def _enabled(*, require_claim: bool = False):
     settings = get_settings()
-    if not settings.direct_worker_precheck_enabled:
+    if require_claim and not settings.direct_worker_precheck_enabled:
         raise HTTPException(404, "接口不存在")
     if not settings.worker_precheck_enabled or settings.category_cache_file is None:
         raise HTTPException(503, "预检服务暂不可用")
@@ -70,10 +70,16 @@ def _attempt(value: str | None) -> int:
 
 
 def _claim(device: UUID, token: str, digest: str):
-    settings = _enabled()
+    settings = _enabled(require_claim=True)
+    if settings.direct_worker_precheck_drain:
+        return None
     central = CentralApplicationClient(settings)
     try:
         central.authenticate_worker(device, token)
+        # Old tasks can still be in flight while a new image is rolled out.
+        # Leave new product-owned jobs queued until those tasks are settled.
+        if central.legacy_prechecks_inflight():
+            return None
         shops = [item.model_dump(mode="json") for item in central.list_device_shops()]
     except CentralConnectionError as error:
         raise HTTPException(403 if error.reason == "worker_denied" else 503,
@@ -109,7 +115,7 @@ def _claim(device: UUID, token: str, digest: str):
 @router.post("/claim")
 async def claim(response: Response, authorization: str | None = Header(default=None),
                 device: str | None = Header(default=None, alias="X-Device-ID")):
-    _enabled()
+    _enabled(require_claim=True)
     device_id, token, digest = _identity(authorization, device)
     response.headers["Cache-Control"] = "no-store"
     try:

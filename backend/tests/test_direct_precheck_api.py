@@ -22,6 +22,9 @@ def setup(tmp_path, monkeypatch):
         def authenticate_worker(self, identity, value):
             assert identity == device and value == token
             calls.append("identity")
+        def legacy_prechecks_inflight(self):
+            calls.append("legacy")
+            return 0
         def list_device_shops(self):
             calls.append("directory")
             return [CentralDeviceShop(device_id=device, local_shop_id="local", platform_shop_id="123",
@@ -84,6 +87,37 @@ def test_cookie_in_sign_request_is_rejected_without_echo(tmp_path, monkeypatch):
                            json={"user_agent": "synthetic", "cookie": "synthetic-private-cookie"})
     assert response.status_code == 422
     assert "synthetic-private-cookie" not in response.text
+
+
+def test_new_claim_waits_until_legacy_tasks_are_settled(tmp_path, monkeypatch):
+    client, task_id, headers, calls, _, _ = setup(tmp_path, monkeypatch)
+    central = direct_api.CentralApplicationClient
+    monkeypatch.setattr(central, "legacy_prechecks_inflight", lambda self: 1)
+    assert client.post("/api/v1/direct-precheck-worker/claim", headers=headers).status_code == 204
+    assert "directory" not in calls
+    monkeypatch.setattr(central, "legacy_prechecks_inflight", lambda self: 0)
+    response = client.post("/api/v1/direct-precheck-worker/claim", headers=headers)
+    assert response.status_code == 200 and response.json()["task_id"] == task_id
+
+
+def test_draining_stops_claims_and_disabling_still_accepts_leased_results(tmp_path, monkeypatch):
+    client, task_id, headers, _, received, device = setup(tmp_path, monkeypatch)
+    settings = direct_api.get_settings()
+    monkeypatch.setattr(direct_api, "get_settings", lambda: settings.model_copy(update={"direct_worker_precheck_drain": True}))
+    assert client.post("/api/v1/direct-precheck-worker/claim", headers=headers).status_code == 204
+    monkeypatch.setattr(direct_api, "get_settings", lambda: settings)
+    task = client.post("/api/v1/direct-precheck-worker/claim", headers=headers).json()
+    headers["X-Precheck-Attempt"] = str(task["direct_attempt"])
+    monkeypatch.setattr(direct_api, "get_settings", lambda: settings.model_copy(update={"direct_worker_precheck_enabled": False}))
+    assert client.post("/api/v1/direct-precheck-worker/claim", headers=headers).status_code == 404
+    assert client.post(f"/api/v1/direct-precheck-worker/{task_id}/sign", headers=headers,
+                       json={"user_agent": "synthetic"}).status_code == 200
+    terminal = {"status": "success", "result": {"kind": "douyin.category_schema", "category_id": "123",
+        "device_id": str(device), "local_shop_id": "local", "platform_shop_id": "123", "items": [],
+        "http_status": 200, "platform_code": 0}, "error_code": None, "error_message": None}
+    response = client.post(f"/api/v1/direct-precheck-worker/{task_id}/result", headers=headers, json=terminal)
+    assert response.status_code == 200 and response.json()["accepted"] is True
+    assert len(received) == 1
 
 
 def test_product_result_uses_product_queue_without_center_task_lookup(tmp_path, monkeypatch):

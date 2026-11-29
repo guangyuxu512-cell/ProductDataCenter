@@ -58,6 +58,8 @@ class Settings(BaseSettings):
     worker_precheck_enabled: bool = False
     # Opt-in only after the direct execution clients and old queue are ready.
     direct_worker_precheck_enabled: bool = False
+    # Stop new direct claims while allowing leased work to finish and report.
+    direct_worker_precheck_drain: bool = False
     # Existing private persistent cache; direct prechecks temporarily retain
     # task metadata here. It never stores cookies or full Sessions.
     category_cache_file: Path | None = None

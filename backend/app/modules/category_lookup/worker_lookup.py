@@ -94,10 +94,21 @@ def lookup(settings, *, operation: str, category_id: str, title: str,
     """Wait for the direct Worker response within the existing browser timeout."""
     if not settings.worker_precheck_enabled:
         raise LookupError("not_configured")
+    deadline = time.monotonic() + timeout
     if settings.direct_worker_precheck_enabled:
         from app.modules.prechecks.direct_client import DirectPrecheckClient
         central = DirectPrecheckClient(settings)
     else:
+        if settings.category_cache_file is not None:
+            from app.modules.prechecks.direct_store import DirectTaskStore, DirectTaskUnavailable
+            fence = DirectTaskStore(settings.category_cache_file)
+            try:
+                while fence.has_active_assignments():
+                    if time.monotonic() >= deadline:
+                        raise LookupError("worker_unavailable")
+                    time.sleep(min(0.2, max(0, deadline - time.monotonic())))
+            except DirectTaskUnavailable:
+                raise LookupError("cache_unavailable") from None
         central = CentralApplicationClient(settings)
     claim = {"product_id": "lookup:" + uuid4().hex, "revision": 1, "attempts": 1}
     try:
@@ -110,7 +121,6 @@ def lookup(settings, *, operation: str, category_id: str, title: str,
     except CentralConnectionError as error:
         raise LookupError("worker_unavailable" if error.reason == "upstream_unavailable" else error.reason) from None
     cache = CategoryCache(settings.category_cache_file)
-    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
             value = cache.take_worker_result(str(ticket.task_id))

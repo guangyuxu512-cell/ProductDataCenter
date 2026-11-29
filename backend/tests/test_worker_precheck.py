@@ -87,6 +87,16 @@ def test_submit_once_then_direct_result_uses_product_rules(settings):
     assert result["status"] == "needs_completion" and result["issues"] == ["品牌未填写"]
 
 
+def test_legacy_dispatch_waits_for_direct_assignments_during_rollback(settings):
+    runner = make_runner(settings, lambda request: pytest.fail("must not dispatch while direct task is active"))
+    runner.direct_dispatch_fence = Mock()
+    runner.direct_dispatch_fence.has_active_assignments.return_value = True
+    claim = {"product_id": "12345678", "revision": 7, "attempts": 1}
+    runner.process(claim)
+    runner.queue.defer_worker.assert_called_once_with(claim, unavailable=True)
+    runner.queue.complete.assert_not_called()
+
+
 def test_completed_worker_precheck_invalidates_changed_category_form(settings, tmp_path):
     from app.modules.category_lookup.cache import CategoryCache
     from app.modules.prechecks.worker_schema import read_worker_schema

@@ -10,6 +10,7 @@ services:
       BACKEND_WORKER_PRECHECK_ENABLED: ${BACKEND_WORKER_PRECHECK_ENABLED:-false}
       # Explicit cutover only, after legacy tasks have drained.
       BACKEND_DIRECT_WORKER_PRECHECK_ENABLED: ${BACKEND_DIRECT_WORKER_PRECHECK_ENABLED:-false}
+      BACKEND_DIRECT_WORKER_PRECHECK_DRAIN: ${BACKEND_DIRECT_WORKER_PRECHECK_DRAIN:-false}
     secrets: [central_application_token]
 
 secrets:

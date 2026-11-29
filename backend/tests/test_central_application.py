@@ -81,6 +81,18 @@ def test_direct_worker_authentication_checks_device_without_task_data(configured
         client.authenticate_worker(uuid4(), worker_token)
 
 
+def test_legacy_precheck_status_is_strict_and_noncaching(configured):
+    def handler(request):
+        assert request.url.path == "/internal/applications/v1/worker-prechecks/inflight"
+        return httpx.Response(200, headers={"Cache-Control": "no-store"}, json={"count": 3})
+    assert mock_client(configured, handler).legacy_prechecks_inflight() == 3
+    for value in ({"count": -1}, {"count": True}, {"count": 0, "unexpected": "x"}):
+        client = mock_client(configured, lambda request: httpx.Response(
+            200, headers={"Cache-Control": "no-store"}, json=value))
+        with pytest.raises(CentralConnectionError, match="invalid_response"):
+            client.legacy_prechecks_inflight()
+
+
 def test_direct_worker_authentication_rejects_redirect_and_does_not_leak(configured):
     device = uuid4()
     worker_token = "ccw_" + "x" * 64

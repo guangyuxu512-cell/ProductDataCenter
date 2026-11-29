@@ -71,6 +71,11 @@ class PrecheckRunner:
             self.central = CentralApplicationClient(settings)
         self.lookup = DouyinCategoryClient(settings)
         self.worker_precheck_enabled = settings.worker_precheck_enabled
+        self.direct_dispatch_fence = None
+        if (settings.worker_precheck_enabled and not settings.direct_worker_precheck_enabled
+                and settings.category_cache_file is not None):
+            from .direct_store import DirectTaskStore
+            self.direct_dispatch_fence = DirectTaskStore(settings.category_cache_file)
         self.retry_store = PrecheckRetryStore(settings.category_cache_file) if settings.category_cache_file else None
         self.stop_event = Event()
         self.thread = Thread(target=self.run, daemon=True, name="product-precheck")
@@ -90,6 +95,15 @@ class PrecheckRunner:
                        if getattr(self, "worker_precheck_enabled", False) and detail else None)
             if request:
                 worker_mode = True
+                fence = getattr(self, "direct_dispatch_fence", None)
+                if fence is not None:
+                    try:
+                        if fence.has_active_assignments():
+                            self.queue.defer_worker(claim, unavailable=True)
+                            return
+                    except Exception:
+                        self.queue.defer_worker(claim, unavailable=True)
+                        return
                 store = getattr(self, "retry_store", None)
                 receipt = None
                 if store is not None:

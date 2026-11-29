@@ -102,6 +102,14 @@ class CentralApplicationClient:
         except ValidationError:
             raise CentralConnectionError("invalid_response") from None
 
+    def legacy_prechecks_inflight(self) -> int:
+        """Do not overlap product-owned dispatch with the former task queue."""
+        payload = self._request("GET", f"{_WORKER_PRECHECKS}/inflight", require_no_store=True)
+        if (not isinstance(payload, dict) or set(payload) != {"count"}
+                or type(payload["count"]) is not int or payload["count"] < 0):
+            raise CentralConnectionError("invalid_response")
+        return payload["count"]
+
     def authenticate_worker(self, device_id: UUID, token: str) -> None:
         """Confirm only the existing device identity; no task data goes to center."""
         if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32,256}", token):
