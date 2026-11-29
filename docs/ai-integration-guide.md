@@ -132,6 +132,8 @@ AI 处理状态不是随意 PATCH 一个 `status` 字段，而是通过领取和
 
 该结果只记录商品当前使用的规格值及其匹配结果，不是全部可选规格清单；平台返回分页、缺少选项或规则时不会编造候选。始终按目标 `shopId`、商品版本和 `stale` 判断，不能将其他店铺的检查结果当成当前店铺的通过结果。
 
+集中 SKU 规则与转换计划接口、缓存权限和实际启用条件见 [商品库集中检查 SKU 规格](sku-rules-centralized-20261129.md)。商品库普通自动预检与指定店铺的上架检查均不能将未取得规则判为通过；检查不会改写商品类目或 SKU。
+
 确认类目需在商品编辑 PATCH 中提交完整的 `category` 路径数组，元素为平台真实返回的 `{ "id": "字符串ID", "name": "中文名" }`；不是提交 `categoryId` 或 `categoryConfirmed`。属性按真实 ID 提交 `attributes`，多选属性的 `values` 必须包含该属性要保留的全部值；规则、格式和示例见[商品编辑说明](ai-product-edit-api.md)。
 
 上传图片使用 `POST /api/v1/product-images`，请求体为**图片二进制本身**，`Content-Type` 根据文件设置为 `image/jpeg`、`image/png`、`image/gif` 或 `image/webp`，不是 JSON 或 multipart。返回的 `url` 可再写入商品；上传本身不会修改商品。主图／详情图提交 `mainImages`／`detailImages` 时传要保留的完整有序 URL 数组；规格图使用 `specImages` 及其 `specId`。只改目标商品，不要覆盖其他图片或 SKU。
