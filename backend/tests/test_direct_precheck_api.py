@@ -10,7 +10,7 @@ from app.modules.prechecks.direct_store import DirectTaskStore
 from app.modules.prechecks import direct_api
 
 
-def setup(tmp_path, monkeypatch):
+def setup(tmp_path, monkeypatch, *, requested_shop=False):
     settings = Settings(_env_file=None, worker_precheck_enabled=True, direct_worker_precheck_enabled=True,
                         auto_precheck_enabled=True, category_cache_file=tmp_path / "cache.sqlite3")
     device = uuid4()
@@ -36,7 +36,8 @@ def setup(tmp_path, monkeypatch):
     monkeypatch.setattr(direct_api, "receive_lookup_result", lambda *args: received.append(args))
     product_id = "lookup:" + uuid4().hex
     task_id = DirectTaskStore(settings.category_cache_file).enqueue(
-        product_id=product_id, revision=1, operation="schema", params={"category_id": "123", "title": "fixture"})
+        product_id=product_id, revision=1, operation="schema", params={"category_id": "123", "title": "fixture"},
+        requested_shop=str(shop_id) if requested_shop else None)
     headers = {"Authorization": "Bearer " + token, "X-Device-ID": str(device)}
     return TestClient(create_application()), task_id, headers, calls, received, device
 
@@ -77,6 +78,19 @@ def test_expired_session_replay_does_not_apply_or_redispatch_twice(tmp_path, mon
     assert client.post(path, headers=headers, content=body).json()["accepted"] is True
     assert client.post(path, headers=headers, content=body).json()["accepted"] is True
     assert received == []
+
+
+def test_explicit_shop_lookup_preserves_session_expired_result(tmp_path, monkeypatch):
+    client, task_id, headers, _, received, device = setup(tmp_path, monkeypatch, requested_shop=True)
+    task = client.post("/api/v1/direct-precheck-worker/claim", headers=headers).json()
+    headers["X-Precheck-Attempt"] = str(task["direct_attempt"])
+    terminal = {"status": "failed", "result": {"kind": "douyin.category_schema", "category_id": "123",
+        "device_id": str(device), "local_shop_id": "local", "platform_shop_id": "123",
+        "error_stage": "session", "safe_error_code": "SHOP_SESSION_EXPIRED", "http_status": 401,
+        "platform_code": None}, "error_code": "SHOP_SESSION_EXPIRED", "error_message": "expired"}
+    response = client.post(f"/api/v1/direct-precheck-worker/{task_id}/result", headers=headers, json=terminal)
+    assert response.status_code == 200 and response.json()["accepted"] is True
+    assert len(received) == 1 and received[0][2].error_code == "SHOP_SESSION_EXPIRED"
 
 
 def test_cookie_in_sign_request_is_rejected_without_echo(tmp_path, monkeypatch):

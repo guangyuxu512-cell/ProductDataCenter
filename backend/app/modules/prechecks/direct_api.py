@@ -216,6 +216,10 @@ def _receive(task_id: UUID, device: UUID, credential_hash: str, attempt: int, bo
                 and result.get("safe_error_code") == "PLATFORM_BUSINESS_REJECTED"
                 and result.get("platform_code") in (10004, "10004")):
             retry = "platform"
+        if _LOOKUP.fullmatch(task["product_id"]) and task.get("requested_shop"):
+            # An interactive lookup tied to a specific shop must retain its
+            # original error contract instead of waiting for another shop.
+            retry = None
 
         def apply(item):
             context = SimpleNamespace(task_id=task_id, product_id=item["product_id"], revision=item["revision"],
