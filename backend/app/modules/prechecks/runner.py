@@ -352,10 +352,8 @@ class PrecheckRunner:
                         # A concurrent claimant may still be processing this revision.
                         # Re-deliver so it is never acknowledged before persistence.
                         raise RuntimeError("precheck changed while saving")
-        sku_arguments = ({"sku_rule_override": terminal.result["sku_rules"]}
-                         if "sku_rules" in terminal.result else {})
         result = check_product(claim["product_id"], self.service, self.central, self.lookup,
-                               schema_override=schema, **sku_arguments)
+                               schema_override=schema, sku_rule_override=terminal.result.get("sku_rules"))
         finish(result)
         if getattr(getattr(self.service, "settings", None), "sku_rule_precheck_enabled", False) and "sku_rules" in terminal.result:
             try:
