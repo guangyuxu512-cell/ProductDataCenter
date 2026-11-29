@@ -2259,7 +2259,7 @@ test('商品库展示当前类目 SKU 规则，未获取时不冒充通过', asy
   await fixtures(page)
   let ready = false
   await page.route('**/api/v1/capabilities', (route) => route.fulfill({ json: {
-    groupWrites: true, export: true, productEdit: true, importProducts: false, categoryLookup: true, autoPrecheck: true,
+    groupWrites: true, export: true, productEdit: true, importProducts: false, categoryLookup: true, autoPrecheck: true, skuRulePrecheck: true,
   } }))
   await page.route('**/api/v1/prechecks/query', (route) => route.fulfill({ json: { items: [{
     productId: firstId, revision: ready ? 2 : 1, state: 'done', error: null,
@@ -2288,6 +2288,44 @@ test('商品库展示当前类目 SKU 规则，未获取时不冒充通过', asy
   await expect(rules).toContainText('尺码大小')
   await expect(rules).toContainText('不可自定义')
   await expect(rules).toContainText('均码')
+})
+
+test('启用 SKU 检查后旧通过结果只提示待预检，点击时才入队', async ({ page }) => {
+  await fixtures(page)
+  let queued = false
+  await page.route('**/api/v1/capabilities', (route) => route.fulfill({ json: {
+    groupWrites: true, export: true, productEdit: false, importProducts: false,
+    autoPrecheck: true, skuRulePrecheck: true,
+  } }))
+  await page.route('**/api/v1/prechecks/query', (route) => route.fulfill({ json: { items: [{
+    productId: firstId, revision: queued ? 2 : 1, state: queued ? 'pending' : 'done', error: null,
+    updatedAt: '2026-11-30T00:00:01Z', result: queued ? null : {
+      productId: firstId, title: '厨房收纳盒', status: 'ready', issues: [], issueDetails: [],
+    },
+  }] } }))
+  await page.route('**/api/v1/listing-readiness/query', (route) => route.fulfill({ json: { reports: [{
+    productId: firstId, version: 'a'.repeat(64), groupId: null, shopId: '101', shopName: '旧上架检查',
+    stage: 'check', status: 'ready', observedAt: '2026-11-29T00:00:00Z', stale: false, issues: [],
+    skuCheck: { schemaVersion: 1, categoryId: '1000008509', status: 'verified', dimensions: [{
+      sourceName: '尺码', platformName: '尺码大小', platformId: '4704', required: true, allowCustom: false,
+      values: [{ name: '均码', status: 'standard', optionId: '38314' }],
+    }] },
+  }] } }))
+  await page.route('**/api/v1/prechecks/run', (route) => {
+    queued = true
+    return route.fulfill({ json: { items: [{ productId: firstId, revision: 2, state: 'pending',
+      result: null, error: null, updatedAt: '2026-11-30T00:00:01Z' }], missing: [] } })
+  })
+  await page.goto('/#/products')
+  const row = page.locator('.n-data-table-tbody tr').first()
+  await expect(row.getByRole('button', { name: `${firstId} SKU待预检` })).toBeVisible()
+  expect(queued).toBe(false)
+  await row.getByRole('button', { name: '编辑' }).click()
+  await expect(page.getByRole('dialog')).toContainText('原预检已通过；SKU 尚未检查')
+  await expect(page.getByTestId('listing-sku-rules')).toHaveCount(0)
+  await page.getByRole('dialog').getByRole('button', { name: '关闭', exact: true }).click()
+  await row.getByRole('button', { name: `${firstId} SKU待预检` }).click()
+  await expect.poll(() => queued).toBe(true)
 })
 
 test('设备结果暂未确认时保留等待状态，补传后显示实际预检结果', async ({ page }) => {

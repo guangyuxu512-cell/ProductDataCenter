@@ -45,6 +45,8 @@ def capabilities(principal: Annotated[Principal, Depends(require_api_access)]):
                         productEdit=settings.enable_product_writes and all(can(p) for p in ("product.read", "product.create", "product.update", "product.delete", "image.upload")),
                         export=can("product.export"), categoryLookup=settings.douyin_category_lookup_enabled and settings.worker_precheck_enabled and can("category.read"),
                         autoPrecheck=settings.auto_precheck_enabled and can("precheck.read") and can("precheck.run"),
+                        skuRulePrecheck=settings.auto_precheck_enabled and settings.sku_rule_precheck_enabled
+                        and can("precheck.read") and can("precheck.run"),
                         sourceProductIdentity=True,
                         jushuitanSupplierName=True,
                         aiWorkflow=settings.configured_ai_workflow() is not None and can("product.read"),

@@ -39,6 +39,7 @@ const props = withDefaults(defineProps<{
   exportable?: boolean
   groupable?: boolean
   categoryLookupEnabled?: boolean
+  skuRulePrecheckEnabled?: boolean
   editable?: boolean
   creating?: boolean
   manualSeed?: string
@@ -52,7 +53,7 @@ const props = withDefaults(defineProps<{
   navigationItems?: ReadonlyArray<{ id: string; title: string; subtitle: string; imageUrl: string | null }>
 }>(), {
   loading: false, error: null, canPrevious: false, canNext: false,
-  positionLabel: '', exportable: true, groupable: true, categoryLookupEnabled: false, editable: false,
+  positionLabel: '', exportable: true, groupable: true, categoryLookupEnabled: false, skuRulePrecheckEnabled: false, editable: false,
   creating: false, manualSeed: '', precheckPending: false, precheckRequestError: '', focusIssue: null,
   navigationItems: () => [], listingReports: () => [],
 })
@@ -903,6 +904,7 @@ const skuRuleView = computed(() => {
   if (dirty.value || props.creating || props.precheckPending) return null
   const result = props.autoResult?.state === 'done' ? props.autoResult.result : null
   if (result?.skuCheck?.dimensions.length) return { check: result.skuCheck, shopName: result.skuRuleShopName ?? '当前店铺' }
+  if (props.skuRulePrecheckEnabled) return null
   const report = props.listingCheckState?.report
   return report?.skuCheck?.dimensions.length ? { check: report.skuCheck, shopName: report.shopName } : null
 })
@@ -924,6 +926,8 @@ const precheckSummary = computed(() => {
   if (record.result?.status === 'failed' || !record.result) return {
     text: `自动预检失败${record.result?.issues.length ? `：${record.result.issues.join('；')}` : ''}`, tone: 'error' as const,
   }
+  if (record.result.status === 'ready' && props.skuRulePrecheckEnabled && record.result.skuCheck?.status !== 'verified')
+    return { text: '原预检已通过；SKU 尚未检查', tone: 'warning' as const }
   return displayedPrecheckIssues.value.length
     ? { text: `自动预检待处理：${displayedPrecheckIssues.value.map((item) => item.message).join('；')}`, tone: 'warning' as const }
     : { text: '自动预检：已通过', tone: 'success' as const }

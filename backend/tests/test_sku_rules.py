@@ -250,9 +250,18 @@ def test_auto_precheck_does_not_change_category_and_stops_routing_if_rules_missi
         scope = "b" * 64 + ":101"
         rule = {"formatVersion": 1, "shopName": "测试店", "fetchedAt": int(time.time()), "rule": apron()}
         assert cache.put_sku_rule(scope, "1000008509", rule, 0)
+        # An unrelated listing-tool cache cannot establish Douyin precheck rules.
+        assert check_product("manual:12345678", service, None, None)["status"] == "failed"
+        direct = {"items": [
+            {"required": True, "additions": {"cp_id": 2752, "name": "颜色分类", "support_diy": True,
+                "ui_type": "cascader_multi_select", "property_values": []}},
+            {"required": True, "additions": {"cp_id": 4704, "name": "尺码大小",
+                "ui_type": "cascader_multi_select", "property_values": [
+                    {"cp_id": 4704, "cpv_id": 38314, "value": "均码", "is_leaf": True}]}}], "additions": {}}
+        cache.reserve_douyin_sku("1000008509", "manual:12345678", 1)
+        assert cache.put_douyin_sku("shop1", "1000008509", "manual:12345678", 1, direct)
         verified = check_product("manual:12345678", service, None, None)
         assert verified["status"] == "ready" and verified["skuCheck"]["status"] == "verified"
-        assert verified["skuRuleShopName"] == "测试店"
         snapshot["specGroups"][1]["values"][0]["name"] = "不支持的尺码"
         blocked = check_product("manual:12345678", service, None, None)
         assert blocked["status"] == "needs_completion"

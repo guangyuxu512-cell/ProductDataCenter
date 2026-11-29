@@ -327,6 +327,8 @@ function precheckView(id: string) {
   if (result.status === 'ready' && result.groupRoutingError) return {
     label: '预检通过，分组失败', tone: 'warning', issues: [result.groupRoutingError], retry: false,
   }
+  if (result.status === 'ready' && capabilities.data.value?.skuRulePrecheck && result.skuCheck?.status !== 'verified')
+    return { label: 'SKU待预检', tone: 'warning', issues: ['原预检未检查 SKU，点击重新预检'], retry: false }
   if (result.status === 'ready') return { label: '预检通过', tone: 'ready',
     issues: result.skuRuleShopName ? [`SKU 规格规则来自 ${result.skuRuleShopName}`] : [], retry: false }
   const issues = result.groupRoutingError ? [...result.issues, result.groupRoutingError] : result.issues
@@ -341,7 +343,7 @@ function precheckView(id: string) {
 
 function activatePrecheck(id: string) {
   const view = precheckView(id)
-  if (view.retry || view.label === '未预检') { void requestPrechecks([id], false); return }
+  if (view.retry || view.label === '未预检' || view.label === 'SKU待预检') { void requestPrechecks([id], false); return }
   const result = precheckRecords.value[id]?.result
   if (!result || (!['needs_completion', 'needs_category'].includes(result.status) &&
       !result.issueDetails?.some((issue) => issue.code === 'sku_rule_unknown'))) return
@@ -503,6 +505,7 @@ const columns = computed<DataTableColumns<ProductRow>>(() => [
     <ProductPreviewDialog :show="!!detailId" :product="preview" :exportable="!busy"
       :editable="capabilities.data.value?.productEdit === true" @saved="productSaved"
       :category-lookup-enabled="capabilities.data.value?.categoryLookup === true"
+      :sku-rule-precheck-enabled="capabilities.data.value?.skuRulePrecheck === true"
       :auto-result="detailId && preview?.id === detailId ? autoResults[detailId] : undefined"
       :batch-prediction="detailId && preview?.id === detailId ? autoResults[detailId]?.result?.prediction : undefined"
       :precheck-pending="!!detailId && precheckPending.has(detailId)"

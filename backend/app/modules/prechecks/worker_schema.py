@@ -30,7 +30,9 @@ def read_worker_schema(payload: Any, *, expected_category_id: str) -> SchemaResp
     """Convert a successful result into the same schema used by prechecks."""
     if not isinstance(payload, dict):
         raise WorkerSchemaResultError("invalid_result")
-    if set(payload) != _RESULT_FIELDS:
+    # New direct deliveries may include category-level SKU rules. Old devices
+    # continue to use the original envelope until their capability is updated.
+    if set(payload) not in (_RESULT_FIELDS, _RESULT_FIELDS | {"sku_rules"}):
         raise WorkerSchemaResultError("invalid_result")
     items = payload.get("items")
     if not isinstance(items, list):

@@ -7,6 +7,7 @@ the idempotency receipt is retained temporarily for safe delivery retries.
 from __future__ import annotations
 
 import json
+import hashlib
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
@@ -20,6 +21,7 @@ SCHEMA_FORMAT_VERSION = 5
 # Keep old partial trees untouched so rollback can still read its own format.
 TREE_CACHE_KIND = "tree_complete_v2"
 SKU_RULE_CACHE_KIND = "sku_rule_v1"
+DOUYIN_SKU_CACHE_KIND = "douyin_sku_rule_v1"
 
 
 def _schema_signature(attributes: list[dict]) -> list[str]:
@@ -164,6 +166,70 @@ class CategoryCache:
                 if isinstance(value, dict):
                     values.append(value)
             return values
+        except (sqlite3.Error, OSError, ValueError, TypeError):
+            raise CacheUnavailable() from None
+
+    @staticmethod
+    def _douyin_request_key(category_id: str, product_id: str, revision: int) -> str:
+        value = json.dumps([category_id, product_id, revision], ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+    def reserve_douyin_sku(self, category_id: str, product_id: str, revision: int) -> int:
+        """Fence late results across products while keeping retry IDs stable."""
+        key = self._douyin_request_key(category_id, product_id, revision)
+        name = "douyin-sku:" + category_id
+        try:
+            with self._transaction() as db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("DELETE FROM category_cache WHERE kind='douyin_sku_request' "
+                           "AND updated_at < datetime('now', '-7 days')")
+                row = db.execute("SELECT payload FROM category_cache WHERE kind='douyin_sku_request' "
+                                 "AND shop_id='request' AND cache_key=?", (key,)).fetchone()
+                if row is not None:
+                    return int(row[0])
+                db.execute("INSERT OR IGNORE INTO category_cache_meta(name,version) VALUES (?,0)", (name,))
+                db.execute("UPDATE category_cache_meta SET version=version+1 WHERE name=?", (name,))
+                generation = int(db.execute("SELECT version FROM category_cache_meta WHERE name=?", (name,)).fetchone()[0])
+                db.execute("INSERT INTO category_cache(kind,shop_id,cache_key,payload) "
+                           "VALUES ('douyin_sku_request','request',?,?)", (key, str(generation)))
+                return generation
+        except (sqlite3.Error, OSError, ValueError, TypeError):
+            raise CacheUnavailable() from None
+
+    def put_douyin_sku(self, shop_id: str, category_id: str, product_id: str, revision: int, rule: dict) -> bool:
+        """Cache a completed current result only if no later result already won."""
+        key = self._douyin_request_key(category_id, product_id, revision)
+        try:
+            with self._transaction() as db:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute("SELECT payload FROM category_cache WHERE kind='douyin_sku_request' "
+                                 "AND shop_id='request' AND cache_key=?", (key,)).fetchone()
+                if row is None:
+                    return False
+                generation = int(row[0])
+                current = db.execute("SELECT payload FROM category_cache WHERE kind=? AND shop_id=? AND cache_key=?",
+                                     (DOUYIN_SKU_CACHE_KIND, shop_id, category_id)).fetchone()
+                previous = json.loads(current[0]) if current else None
+                if isinstance(previous, dict) and int(previous.get("generation", 0)) >= generation:
+                    return False
+                payload = json.dumps({"generation": generation, "rule": rule}, ensure_ascii=False,
+                                     separators=(",", ":"), allow_nan=False)
+                db.execute("INSERT INTO category_cache(kind,shop_id,cache_key,payload) VALUES (?,?,?,?) "
+                           "ON CONFLICT(kind,shop_id,cache_key) DO UPDATE SET "
+                           "payload=excluded.payload,updated_at=CURRENT_TIMESTAMP",
+                           (DOUYIN_SKU_CACHE_KIND, shop_id, category_id, payload))
+                return True
+        except (sqlite3.Error, OSError, ValueError, TypeError):
+            raise CacheUnavailable() from None
+
+    def fresh_douyin_sku_rules(self, category_id: str) -> list[dict]:
+        try:
+            with self._transaction() as db:
+                rows = db.execute("SELECT payload FROM category_cache WHERE kind=? AND cache_key=? "
+                                  "AND updated_at >= datetime('now', '-1 day') LIMIT 500",
+                                  (DOUYIN_SKU_CACHE_KIND, category_id)).fetchall()
+            values = [json.loads(row[0]) for row in rows]
+            return [row["rule"] for row in values if isinstance(row, dict) and isinstance(row.get("rule"), dict)]
         except (sqlite3.Error, OSError, ValueError, TypeError):
             raise CacheUnavailable() from None
 
