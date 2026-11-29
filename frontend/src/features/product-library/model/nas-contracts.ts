@@ -62,6 +62,7 @@ export interface ProductFilters {
 export interface Capabilities {
   categoryLookup?: boolean
   autoPrecheck?: boolean
+  skuRulePrecheck?: boolean
   autoGroupRules?: boolean
   aiWorkflow?: boolean
   aiWorkflowManage?: boolean

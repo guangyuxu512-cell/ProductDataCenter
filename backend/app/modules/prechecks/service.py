@@ -1,6 +1,7 @@
 """Durable, read-only checks for newly saved product packages."""
 from collections import Counter
 from decimal import Decimal, InvalidOperation
+import json
 from threading import Lock
 
 from fastapi import Response
@@ -14,10 +15,10 @@ from app.modules.central.client import CentralApplicationClient
 from app.modules.products.service import ProductService
 from app.modules.products.title import title_units
 from app.modules.category_lookup.cache import CacheUnavailable, CategoryCache
-from .sku_rules import plan_sku_rules, sku_check_result
-from .sku_rules_cache import cached_category_rule
+from .douyin_sku_rules import check_douyin_sku
 
 _schema_locks = [Lock() for _ in range(64)]
+_SKU_RULE_NOT_RETURNED = object()
 
 
 def _field_values(field, fields: list, source: list, target: list, platform: str):
@@ -127,20 +128,20 @@ def _main_image(detail: dict) -> str:
                  if item.get("image_type") == "main" and item.get("source_url")), "")
 
 
-def _check_cached_sku(result: dict, product_id: str, category_id: str, service: ProductService) -> bool:
+def _check_direct_sku(result: dict, product_id: str, category_id: str, service: ProductService,
+                      rule=_SKU_RULE_NOT_RETURNED) -> bool:
     """Add SKU issues without editing the saved category, product, or groups.
 
     A missing, expired, inconsistent, or unavailable rule is indeterminate:
     it must not cause a passing result or automatic routing to another group.
     """
-    try:
-        cached = cached_category_rule(CategoryCache(service.settings.category_cache_file), category_id)
-    except CacheUnavailable:
-        cached = None
-    if cached is None:
-        result["skuCheck"] = {"schemaVersion": 1, "categoryId": category_id, "status": "unknown", "dimensions": []}
-        _add_issue(result, "sku_rule_unknown", "SKU 规格规则尚未获取或不同店铺规则不一致", "sku", fieldId="specGroups")
-        return True
+    if rule is _SKU_RULE_NOT_RETURNED:
+        try:
+            rows = CategoryCache(service.settings.category_cache_file).fresh_douyin_sku_rules(category_id)
+            signatures = {json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":")) for row in rows}
+            rule = rows[0] if rows and len(signatures) == 1 else None
+        except CacheUnavailable:
+            rule = None
     snapshot = service.repository.edit_snapshot(product_id)
     selected = snapshot.get("category") or []
     snapshot_category = (str(selected[-1].get("id") or "") if selected and isinstance(selected[-1], dict)
@@ -148,20 +149,19 @@ def _check_cached_sku(result: dict, product_id: str, category_id: str, service: 
     if snapshot_category != category_id:
         _add_issue(result, "sku_rule_unknown", "商品类目已变化，请重新预检", "sku", fieldId="specGroups")
         return True
-    plan = plan_sku_rules(snapshot, cached["rule"])
-    result["skuCheck"] = sku_check_result(plan, category_id)
-    result["skuRuleShopName"] = cached["shopName"]
-    for message in plan["issues"]:
+    evidence, problems, unverified = check_douyin_sku(snapshot, category_id, rule)
+    result["skuCheck"] = evidence
+    for message in problems:
         _add_issue(result, "sku_platform_rule", message, "sku", fieldId="specGroups")
-    if plan["unverified"]:
-        _add_issue(result, "sku_rule_unknown", "SKU 规格规则未确认：" + "；".join(plan["unverified"]),
+    if unverified:
+        _add_issue(result, "sku_rule_unknown", "SKU 规格规则未确认：" + "；".join(unverified),
                    "sku", fieldId="specGroups")
-    return bool(plan["unverified"])
+    return bool(unverified)
 
 
 def check_product(product_id: str, service: ProductService, central: CentralApplicationClient,
                   lookup: DouyinCategoryClient, *, schema_override: SchemaResponse | None = None,
-                  prediction_override: PredictResponse | None = None) -> dict:
+                  prediction_override: PredictResponse | None = None, sku_rule_override=_SKU_RULE_NOT_RETURNED) -> dict:
     detail = service.repository.detail(product_id)
     if not detail:
         raise ValueError("商品不存在")
@@ -237,7 +237,7 @@ def check_product(product_id: str, service: ProductService, central: CentralAppl
                        fieldId=f"picture-{field.id}")
     sku_unverified = False
     if getattr(getattr(service, "settings", None), "sku_rule_precheck_enabled", False):
-        sku_unverified = _check_cached_sku(result, product_id, str(category_id), service)
+        sku_unverified = _check_direct_sku(result, product_id, str(category_id), service, sku_rule_override)
     if unverified:
         # This is our incomplete check, not a rejection reported by the platform.
         # Keep the saved values untouched and do not claim a successful check.

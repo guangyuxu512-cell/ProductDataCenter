@@ -107,6 +107,46 @@ def test_completed_worker_precheck_invalidates_changed_category_form(settings, t
     assert cache.get("schema", shop, "1000001535") is None
 
 
+def test_original_precheck_consumes_direct_douyin_sku_without_changing_product(settings, tmp_path):
+    from app.modules.category_lookup.cache import CategoryCache
+    settings = settings.model_copy(update={"category_cache_file": tmp_path / "cache.sqlite3",
+                                          "sku_rule_precheck_enabled": True})
+    runner = make_runner(settings, lambda request: httpx.Response(202, json={"task_id": str(TASK_ID), "status": "pending"}))
+    runner.service.settings = settings
+    source = {"sourceCategoryId": "1000001535", "category": [], "specGroups": [
+        {"name": "尺码大小", "values": [{"id": "own-id", "name": "均码"}]}], "skus": [{"specIds": ["own-id"]}]}
+    before = deepcopy(source)
+    runner.service.repository.edit_snapshot.return_value = source
+    claim = {"product_id": "12345678", "revision": 7, "attempts": 1}
+    runner.queue.claim_worker_result.return_value = ("claimed", claim)
+    rule = {"items": [{"required": True, "additions": {"cp_id": 4704, "name": "尺码大小",
+        "ui_type": "cascader_multi_select", "property_values": [
+            {"cp_id": 4704, "cpv_id": 38314, "value": "均码", "is_leaf": True}]}}], "additions": {}}
+    runner._process_worker(claim, "schema", "1000001535", "测试商品", None)
+    terminal = SimpleNamespace(status="success", result={**success_result(), "sku_rules": rule})
+    assert runner.accept_worker_delivery(delivery_context(), terminal, "a" * 64)
+    result = runner.queue.complete.call_args.args[1]
+    assert result["status"] == "ready" and result["skuCheck"]["status"] == "verified"
+    assert result["skuCheck"]["dimensions"][0]["values"][0]["optionId"] == "38314"
+    assert source == before
+    shop = str(uuid5(NAMESPACE_URL, "ecommerce-worker:douyin:shop-1"))
+    assert CategoryCache(settings.category_cache_file).get("douyin_sku_rule_v1", shop, "1000001535")["rule"] == rule
+
+
+def test_stale_precheck_cannot_write_douyin_rule_cache(settings, tmp_path):
+    from app.modules.category_lookup.cache import CategoryCache
+    settings = settings.model_copy(update={"category_cache_file": tmp_path / "cache.sqlite3",
+                                          "sku_rule_precheck_enabled": True})
+    runner = make_runner(settings, lambda request: pytest.fail("unexpected request"))
+    runner.service.settings = settings
+    runner.queue.claim_worker_result.return_value = ("stale", None)
+    cache = CategoryCache(settings.category_cache_file)
+    cache.reserve_douyin_sku("1000001535", "12345678", 7)
+    terminal = SimpleNamespace(status="success", result={**success_result(), "sku_rules": {"items": [], "additions": {}}})
+    assert runner.accept_worker_delivery(delivery_context(), terminal, "a" * 64) is False
+    assert cache.fresh_douyin_sku_rules("1000001535") == []
+
+
 @pytest.mark.parametrize(("status", "result", "expected"), [
     ("failed", {"error_stage": "platform", "platform_code": "10008"}, "平台预检失败（代码 10008）"),
     ("failed", {"error_stage": "session", "safe_error_code": "RPA_BRIDGE_UNAVAILABLE", "platform_code": None},
