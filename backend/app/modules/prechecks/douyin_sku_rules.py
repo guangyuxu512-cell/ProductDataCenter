@@ -94,6 +94,15 @@ def _text(value: Any) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
+def _spec_name(value: Any, *, strip_count: bool = False) -> str:
+    name = _text(value)
+    if strip_count:
+        # The existing product editor treats a trailing numeric parenthesis as
+        # a collector's displayed value count, not part of the dimension name.
+        name = re.sub(r"\s*[（(]\d+[）)]\s*$", "", name).strip()
+    return _ALIASES.get(name, name)
+
+
 def _options(values: Any, expected_id: str | None) -> tuple[dict[str, set[str]], bool, set[str]]:
     result: dict[str, set[str]] = {}
     unavailable: set[str] = set()
@@ -140,6 +149,7 @@ def check_douyin_sku(snapshot: dict, category_id: str, rules: Any) -> tuple[dict
                if row.get("hidden") is not True and row.get("available") is not False]
     groups = snapshot["specGroups"]
     dimensions, invalid, unknown, matched = [], [], [], set()
+    unmatched_group = False
     if not groups:
         return empty, [], ["商品没有可核对的规格"]
     for group in groups:
@@ -147,11 +157,19 @@ def check_douyin_sku(snapshot: dict, category_id: str, rules: Any) -> tuple[dict
         values = group.get("values") if isinstance(group, dict) else None
         if not name or not _scalar(name) or not isinstance(values, list) or len(values) > 500:
             unknown.append("商品规格结构无法识别")
+            unmatched_group = True
             continue
-        canonical = _ALIASES.get(name, name)
-        candidates = [field for field in fields if _ALIASES.get(_text(field["additions"].get("name")),
-                      _text(field["additions"].get("name"))) == canonical]
+        canonical = _spec_name(name)
+        candidates = [field for field in fields if _spec_name(field["additions"].get("name")) == canonical]
+        # Preserve exact matches when a platform really uses the suffix; only
+        # try the established collector count format if no exact field exists.
+        if not candidates and (without_count := _spec_name(name, strip_count=True)) != canonical:
+            candidates = [field for field in fields if _spec_name(field["additions"].get("name")) == without_count]
         field = candidates[0] if len(candidates) == 1 else None
+        if field is not None and id(field) in matched:
+            field = None
+        if field is None:
+            unmatched_group = True
         addition = field["additions"] if field else {}
         platform_name = _text(addition.get("name")) or None
         platform_id = _id(addition.get("cp_id"))
@@ -204,6 +222,8 @@ def check_douyin_sku(snapshot: dict, category_id: str, rules: Any) -> tuple[dict
             name = _text(field["additions"].get("name"))
             if field.get("disabled") is True:
                 unknown.append(f"抖店规格“{name or '未知'}”当前不可编辑")
+            elif name and unmatched_group:
+                unknown.append(f"无法确认商品规格是否对应抖店必填规格“{name}”")
             elif name:
                 invalid.append(f"缺少抖店必填规格“{name}”")
             else:
