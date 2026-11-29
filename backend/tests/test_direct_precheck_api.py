@@ -5,7 +5,7 @@ from fastapi.testclient import TestClient
 
 from app.core.config import Settings
 from app.main import create_application
-from app.modules.central.client import CentralDeviceShop
+from app.modules.central.client import CentralConnectionError, CentralDeviceShop
 from app.modules.prechecks.direct_store import DirectTaskStore
 from app.modules.prechecks import direct_api
 
@@ -63,6 +63,34 @@ def test_claim_sign_renew_and_result_are_direct(tmp_path, monkeypatch):
     assert client.post(f"/api/v1/direct-precheck-worker/{task_id}/result", headers=headers, content=body).status_code == 200
     assert len(received) == 1
     assert calls == []  # signing, renewal and result do not call the center
+
+
+def test_direct_claim_rejects_missing_or_unapproved_device_credential(tmp_path, monkeypatch):
+    client, _, headers, calls, _, _ = setup(tmp_path, monkeypatch)
+    assert client.post("/api/v1/direct-precheck-worker/claim").status_code == 401
+    central = direct_api.CentralApplicationClient
+
+    def reject(_self, _identity, _token):
+        raise CentralConnectionError("worker_denied")
+
+    monkeypatch.setattr(central, "authenticate_worker", reject)
+    response = client.post("/api/v1/direct-precheck-worker/claim", headers=headers)
+    assert response.status_code == 403
+    assert headers["Authorization"] not in response.text
+    assert calls == []
+
+
+def test_existing_assignment_rejects_a_different_device_credential(tmp_path, monkeypatch):
+    client, task_id, headers, _, _, _ = setup(tmp_path, monkeypatch)
+    task = client.post("/api/v1/direct-precheck-worker/claim", headers=headers).json()
+    headers["X-Precheck-Attempt"] = str(task["direct_attempt"])
+    headers["Authorization"] = "Bearer ccw_" + "y" * 64
+    assert client.post(f"/api/v1/direct-precheck-worker/{task_id}/renew", headers=headers).status_code == 409
+    assert client.post(f"/api/v1/direct-precheck-worker/{task_id}/sign", headers=headers,
+                       json={"user_agent": "synthetic"}).status_code == 409
+    terminal = {"status": "failed", "result": None, "error_code": "FIXTURE", "error_message": "fixture"}
+    assert client.post(f"/api/v1/direct-precheck-worker/{task_id}/result", headers=headers,
+                       json=terminal).status_code == 409
 
 
 def test_expired_session_replay_does_not_apply_or_redispatch_twice(tmp_path, monkeypatch):

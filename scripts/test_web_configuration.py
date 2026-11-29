@@ -38,13 +38,17 @@ class WebConfigurationTests(unittest.TestCase):
         config = self.output.read_text(encoding='utf8')
         self.assertIn('auth_basic "ProductDataCenter"', config)
         self.assertIn('proxy_set_header Authorization $http_authorization', config)
+        direct = config.split('location ^~ /api/v1/direct-precheck-worker/ {', 1)[1].split('}', 1)[0]
+        self.assertIn('auth_basic off;', direct)
+        self.assertIn('proxy_set_header Authorization $http_authorization', direct)
+        self.assertNotIn('$product_web_authorization', direct)
 
     def test_lan_restricts_only_web_and_preserves_rpa(self):
         result = self.run_config(WEB_ACCESS_MODE='lan', WEB_TRUSTED_CIDR='192.168.0.0/24')
         self.assertEqual(result.returncode, 0, result.stderr)
         config = self.output.read_text(encoding='utf8')
         self.assertIn('auth_basic off;', config)
-        self.assertEqual(config.count('allow 192.168.0.0/24; deny all;'), 7)
+        self.assertEqual(config.count('allow 192.168.0.0/24; deny all;'), 6)
         token_admin = config.split('location ^~ /api/v1/tokens {', 1)[1].split('}', 1)[0]
         self.assertIn('proxy_set_header Authorization $http_authorization', token_admin)
         self.assertNotIn('$product_web_authorization', token_admin)
@@ -58,7 +62,8 @@ class WebConfigurationTests(unittest.TestCase):
         self.assertNotIn('$product_web_authorization', delivery)
         self.assertIn('client_max_body_size 5m;', delivery)
         direct = config.split('location ^~ /api/v1/direct-precheck-worker/ {', 1)[1].split('}', 1)[0]
-        self.assertIn('allow 192.168.0.0/24; deny all;', direct)
+        self.assertIn('auth_basic off;', direct)
+        self.assertNotIn('deny all', direct)
         self.assertIn('proxy_set_header Authorization $http_authorization', direct)
         self.assertNotIn('$product_web_authorization', direct)
         self.assertIn('client_max_body_size 5m;', direct)
