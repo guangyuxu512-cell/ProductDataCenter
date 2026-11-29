@@ -1,0 +1,859 @@
+{
+  "description": "Synthetic and anonymized rule examples; expected plans captured from the prior listing-tool matcher.",
+  "fixtures": [
+    {
+      "name": "apron",
+      "input": {
+        "version": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "category": [
+          {
+            "id": "1000008509",
+            "name": "围裙"
+          }
+        ],
+        "specGroups": [
+          {
+            "name": "颜色分类",
+            "values": [
+              {
+                "id": "c",
+                "name": "花纹款",
+                "url": ""
+              }
+            ]
+          },
+          {
+            "name": "尺码大小",
+            "values": [
+              {
+                "id": "s",
+                "name": "均码",
+                "url": ""
+              }
+            ]
+          }
+        ],
+        "skus": [
+          {
+            "specIds": [
+              "c",
+              "s"
+            ],
+            "price": "12",
+            "stock": 1
+          }
+        ]
+      },
+      "rule": {
+        "fixtureNote": "2026-11-29 聚水潭 queryProductUpdateRule 真实返回的脱敏摘录；颜色 55 项和尺码 783 项仅保留抽查选项，不能用本文件判断未列出的值是否无效。",
+        "categoryId": "1000008509",
+        "productSpecRule": {
+          "skuStandardization": true,
+          "supportPropertyDiy": false,
+          "maxSpecNumLimit": 3,
+          "specCombinationLimit": 450,
+          "requiredSpecDetails": [
+            {
+              "sellPropertyId": "2752",
+              "sellPropertyName": "颜色分类",
+              "required": true,
+              "supportDiy": true,
+              "needPagingQueryValue": false,
+              "propertyValues": [
+                {
+                  "sellPropertyValueName": "白色",
+                  "sellPropertyValueId": "35497"
+                },
+                {
+                  "sellPropertyValueName": "乳白色",
+                  "sellPropertyValueId": "23838"
+                }
+              ]
+            },
+            {
+              "sellPropertyId": "4704",
+              "sellPropertyName": "尺码大小",
+              "required": true,
+              "supportDiy": false,
+              "needPagingQueryValue": false,
+              "propertyValues": [
+                {
+                  "sellPropertyValueName": "XXXS",
+                  "sellPropertyValueId": "238951"
+                },
+                {
+                  "sellPropertyValueName": "均码",
+                  "sellPropertyValueId": "38314"
+                },
+                {
+                  "sellPropertyValueName": "大码",
+                  "sellPropertyValueId": "20270"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "plan": {
+        "snapshot": {
+          "version": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "category": [
+            {
+              "id": "1000008509",
+              "name": "围裙"
+            }
+          ],
+          "specGroups": [
+            {
+              "name": "颜色分类",
+              "values": [
+                {
+                  "id": "c",
+                  "name": "花纹款",
+                  "url": ""
+                }
+              ]
+            },
+            {
+              "name": "尺码大小",
+              "values": [
+                {
+                  "id": "s",
+                  "name": "均码",
+                  "url": ""
+                }
+              ]
+            }
+          ],
+          "skus": [
+            {
+              "specIds": [
+                "c",
+                "s"
+              ],
+              "price": "12",
+              "stock": 1
+            }
+          ]
+        },
+        "issues": [],
+        "unverified": [],
+        "measures": [],
+        "notes": [],
+        "standards": [
+          {
+            "index": 1,
+            "valueIndex": 0,
+            "id": "38314"
+          }
+        ],
+        "dimensions": [
+          {
+            "sourceName": "颜色分类",
+            "platformName": "颜色分类",
+            "platformId": "2752",
+            "required": true,
+            "allowCustom": true,
+            "values": [
+              {
+                "name": "花纹款",
+                "status": "custom",
+                "optionId": null
+              }
+            ]
+          },
+          {
+            "sourceName": "尺码大小",
+            "platformName": "尺码大小",
+            "platformId": "4704",
+            "required": true,
+            "allowCustom": false,
+            "values": [
+              {
+                "name": "均码",
+                "status": "standard",
+                "optionId": "38314"
+              }
+            ]
+          }
+        ]
+      },
+      "check": {
+        "schemaVersion": 1,
+        "categoryId": "1000008509",
+        "status": "verified",
+        "dimensions": [
+          {
+            "sourceName": "颜色分类",
+            "platformName": "颜色分类",
+            "platformId": "2752",
+            "required": true,
+            "allowCustom": true,
+            "values": [
+              {
+                "name": "花纹款",
+                "status": "custom",
+                "optionId": null
+              }
+            ]
+          },
+          {
+            "sourceName": "尺码大小",
+            "platformName": "尺码大小",
+            "platformId": "4704",
+            "required": true,
+            "allowCustom": false,
+            "values": [
+              {
+                "name": "均码",
+                "status": "standard",
+                "optionId": "38314"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "partial",
+      "input": {
+        "version": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "category": [
+          {
+            "id": "1000008509",
+            "name": "围裙"
+          }
+        ],
+        "specGroups": [
+          {
+            "name": "颜色分类",
+            "values": [
+              {
+                "id": "c",
+                "name": "花纹款",
+                "url": ""
+              }
+            ]
+          },
+          {
+            "name": "尺码大小",
+            "values": [
+              {
+                "id": "s",
+                "name": "未列出的尺码",
+                "url": ""
+              }
+            ]
+          }
+        ],
+        "skus": [
+          {
+            "specIds": [
+              "c",
+              "s"
+            ],
+            "price": "12",
+            "stock": 1
+          }
+        ]
+      },
+      "rule": {
+        "fixtureNote": "2026-11-29 聚水潭 queryProductUpdateRule 真实返回的脱敏摘录；颜色 55 项和尺码 783 项仅保留抽查选项，不能用本文件判断未列出的值是否无效。",
+        "categoryId": "1000008509",
+        "productSpecRule": {
+          "skuStandardization": true,
+          "supportPropertyDiy": false,
+          "maxSpecNumLimit": 3,
+          "specCombinationLimit": 450,
+          "requiredSpecDetails": [
+            {
+              "sellPropertyId": "2752",
+              "sellPropertyName": "颜色分类",
+              "required": true,
+              "supportDiy": true,
+              "needPagingQueryValue": false,
+              "propertyValues": [
+                {
+                  "sellPropertyValueName": "白色",
+                  "sellPropertyValueId": "35497"
+                },
+                {
+                  "sellPropertyValueName": "乳白色",
+                  "sellPropertyValueId": "23838"
+                }
+              ]
+            },
+            {
+              "sellPropertyId": "4704",
+              "sellPropertyName": "尺码大小",
+              "required": true,
+              "supportDiy": false,
+              "needPagingQueryValue": true,
+              "propertyValues": [
+                {
+                  "sellPropertyValueName": "XXXS",
+                  "sellPropertyValueId": "238951"
+                },
+                {
+                  "sellPropertyValueName": "均码",
+                  "sellPropertyValueId": "38314"
+                },
+                {
+                  "sellPropertyValueName": "大码",
+                  "sellPropertyValueId": "20270"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "plan": {
+        "snapshot": {
+          "version": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "category": [
+            {
+              "id": "1000008509",
+              "name": "围裙"
+            }
+          ],
+          "specGroups": [
+            {
+              "name": "颜色分类",
+              "values": [
+                {
+                  "id": "c",
+                  "name": "花纹款",
+                  "url": ""
+                }
+              ]
+            },
+            {
+              "name": "尺码大小",
+              "values": [
+                {
+                  "id": "s",
+                  "name": "未列出的尺码",
+                  "url": ""
+                }
+              ]
+            }
+          ],
+          "skus": [
+            {
+              "specIds": [
+                "c",
+                "s"
+              ],
+              "price": "12",
+              "stock": 1
+            }
+          ]
+        },
+        "issues": [],
+        "unverified": [
+          "“尺码大小”的值“未列出的尺码”尚无法确认平台规则或完整选项"
+        ],
+        "measures": [],
+        "notes": [],
+        "standards": [],
+        "dimensions": [
+          {
+            "sourceName": "颜色分类",
+            "platformName": "颜色分类",
+            "platformId": "2752",
+            "required": true,
+            "allowCustom": true,
+            "values": [
+              {
+                "name": "花纹款",
+                "status": "custom",
+                "optionId": null
+              }
+            ]
+          },
+          {
+            "sourceName": "尺码大小",
+            "platformName": "尺码大小",
+            "platformId": "4704",
+            "required": true,
+            "allowCustom": false,
+            "values": [
+              {
+                "name": "未列出的尺码",
+                "status": "unknown",
+                "optionId": null
+              }
+            ]
+          }
+        ]
+      },
+      "check": {
+        "schemaVersion": 1,
+        "categoryId": "1000008509",
+        "status": "unknown",
+        "dimensions": [
+          {
+            "sourceName": "颜色分类",
+            "platformName": "颜色分类",
+            "platformId": "2752",
+            "required": true,
+            "allowCustom": true,
+            "values": [
+              {
+                "name": "花纹款",
+                "status": "custom",
+                "optionId": null
+              }
+            ]
+          },
+          {
+            "sourceName": "尺码大小",
+            "platformName": "尺码大小",
+            "platformId": "4704",
+            "required": true,
+            "allowCustom": false,
+            "values": [
+              {
+                "name": "未列出的尺码",
+                "status": "unknown",
+                "optionId": null
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "missing",
+      "input": {
+        "version": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "category": [
+          {
+            "id": "1000008509",
+            "name": "围裙"
+          }
+        ],
+        "specGroups": [
+          {
+            "name": "颜色分类",
+            "values": [
+              {
+                "id": "c",
+                "name": "花纹款",
+                "url": ""
+              }
+            ]
+          },
+          {
+            "name": "尺码大小",
+            "values": [
+              {
+                "id": "s",
+                "name": "均码",
+                "url": ""
+              }
+            ]
+          }
+        ],
+        "skus": [
+          {
+            "specIds": [
+              "c",
+              "s"
+            ],
+            "price": "12",
+            "stock": 1
+          }
+        ]
+      },
+      "rule": null,
+      "plan": {
+        "snapshot": {
+          "version": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "category": [
+            {
+              "id": "1000008509",
+              "name": "围裙"
+            }
+          ],
+          "specGroups": [
+            {
+              "name": "颜色分类",
+              "values": [
+                {
+                  "id": "c",
+                  "name": "花纹款",
+                  "url": ""
+                }
+              ]
+            },
+            {
+              "name": "尺码大小",
+              "values": [
+                {
+                  "id": "s",
+                  "name": "均码",
+                  "url": ""
+                }
+              ]
+            }
+          ],
+          "skus": [
+            {
+              "specIds": [
+                "c",
+                "s"
+              ],
+              "price": "12",
+              "stock": 1
+            }
+          ]
+        },
+        "issues": [],
+        "unverified": [
+          "平台未返回销售规格规则"
+        ],
+        "measures": [],
+        "notes": [],
+        "standards": [],
+        "dimensions": []
+      },
+      "check": {
+        "schemaVersion": 1,
+        "categoryId": "1000008509",
+        "status": "unknown",
+        "dimensions": []
+      }
+    },
+    {
+      "name": "shelf",
+      "input": {
+        "version": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "specGroups": [
+          {
+            "name": "规格",
+            "values": [
+              {
+                "id": "r",
+                "name": "红色款",
+                "url": "https://example.test/r"
+              },
+              {
+                "id": "w",
+                "name": "白色款",
+                "url": ""
+              }
+            ]
+          },
+          {
+            "name": "属性",
+            "values": [
+              {
+                "id": "a",
+                "name": "壁挂收纳",
+                "url": ""
+              }
+            ]
+          }
+        ],
+        "skus": [
+          {
+            "specIds": [
+              "r",
+              "a"
+            ],
+            "price": "1"
+          },
+          {
+            "specIds": [
+              "w",
+              "a"
+            ],
+            "price": "2"
+          }
+        ]
+      },
+      "rule": {
+        "productSpecRule": {
+          "supportPropertyDiy": false,
+          "requiredSpecDetails": [
+            {
+              "sellPropertyName": "颜色分类",
+              "required": false,
+              "supportDiy": true,
+              "supportRemark": true,
+              "propertyValues": [
+                {
+                  "sellPropertyValueName": "红色"
+                },
+                {
+                  "sellPropertyValueName": "白色"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "plan": {
+        "snapshot": {
+          "version": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "specGroups": [
+            {
+              "name": "颜色分类",
+              "values": [
+                {
+                  "id": "r",
+                  "name": "红色款",
+                  "url": "https://example.test/r"
+                },
+                {
+                  "id": "w",
+                  "name": "白色款",
+                  "url": ""
+                }
+              ]
+            }
+          ],
+          "skus": [
+            {
+              "specIds": [
+                "r"
+              ],
+              "price": "1"
+            },
+            {
+              "specIds": [
+                "w"
+              ],
+              "price": "2"
+            }
+          ]
+        },
+        "issues": [],
+        "unverified": [],
+        "measures": [],
+        "notes": [
+          {
+            "index": 0,
+            "valueIndex": 0,
+            "note": "壁挂收纳"
+          },
+          {
+            "index": 0,
+            "valueIndex": 1,
+            "note": "壁挂收纳"
+          }
+        ],
+        "standards": [],
+        "dimensions": [
+          {
+            "sourceName": "颜色分类",
+            "platformName": "颜色分类",
+            "platformId": null,
+            "required": false,
+            "allowCustom": true,
+            "values": [
+              {
+                "name": "红色款",
+                "status": "custom",
+                "optionId": null
+              },
+              {
+                "name": "白色款",
+                "status": "custom",
+                "optionId": null
+              }
+            ]
+          }
+        ]
+      },
+      "check": {
+        "schemaVersion": 1,
+        "categoryId": "1000008509",
+        "status": "verified",
+        "dimensions": [
+          {
+            "sourceName": "颜色分类",
+            "platformName": "颜色分类",
+            "platformId": null,
+            "required": false,
+            "allowCustom": true,
+            "values": [
+              {
+                "name": "红色款",
+                "status": "custom",
+                "optionId": null
+              },
+              {
+                "name": "白色款",
+                "status": "custom",
+                "optionId": null
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "measurement",
+      "input": {
+        "version": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "specGroups": [
+          {
+            "name": "尺寸大小",
+            "values": [
+              {
+                "id": "s",
+                "name": "10 * 20 * 30 cm"
+              }
+            ]
+          }
+        ],
+        "skus": [
+          {
+            "specIds": [
+              "s"
+            ]
+          }
+        ]
+      },
+      "rule": {
+        "productSpecRule": {
+          "supportPropertyDiy": false,
+          "requiredSpecDetails": [
+            {
+              "sellPropertyName": "尺寸大小",
+              "required": false,
+              "supportDiy": true,
+              "measureTemplates": [
+                {
+                  "templateId": "53",
+                  "valueModules": [
+                    {
+                      "moduleId": "48",
+                      "suffix": "*"
+                    },
+                    {
+                      "moduleId": "49",
+                      "suffix": "*"
+                    },
+                    {
+                      "moduleId": "50",
+                      "units": [
+                        {
+                          "unitId": "39",
+                          "unitName": "cm"
+                        }
+                      ],
+                      "validateRule": {
+                        "dataType": "float",
+                        "min": 1,
+                        "max": 100,
+                        "precision": 1
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "plan": {
+        "snapshot": {
+          "version": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "specGroups": [
+            {
+              "name": "尺寸大小",
+              "values": [
+                {
+                  "id": "s",
+                  "name": "10*20*30cm"
+                }
+              ]
+            }
+          ],
+          "skus": [
+            {
+              "specIds": [
+                "s"
+              ]
+            }
+          ]
+        },
+        "issues": [],
+        "unverified": [],
+        "measures": [
+          {
+            "index": 0,
+            "valueIndex": 0,
+            "info": {
+              "templateId": "53",
+              "moduleList": [
+                {
+                  "moduleId": "48",
+                  "unit": null,
+                  "unitValue": "10",
+                  "suffix": "*"
+                },
+                {
+                  "moduleId": "49",
+                  "unit": null,
+                  "unitValue": "20",
+                  "suffix": "*"
+                },
+                {
+                  "moduleId": "50",
+                  "unit": {
+                    "label": "cm",
+                    "value": "39"
+                  },
+                  "unitValue": "30"
+                }
+              ]
+            }
+          }
+        ],
+        "notes": [],
+        "standards": [],
+        "dimensions": [
+          {
+            "sourceName": "尺寸大小",
+            "platformName": "尺寸大小",
+            "platformId": null,
+            "required": false,
+            "allowCustom": true,
+            "values": [
+              {
+                "name": "10 * 20 * 30 cm",
+                "status": "measure",
+                "optionId": null
+              }
+            ]
+          }
+        ]
+      },
+      "check": {
+        "schemaVersion": 1,
+        "categoryId": "1000008509",
+        "status": "verified",
+        "dimensions": [
+          {
+            "sourceName": "尺寸大小",
+            "platformName": "尺寸大小",
+            "platformId": null,
+            "required": false,
+            "allowCustom": true,
+            "values": [
+              {
+                "name": "10 * 20 * 30 cm",
+                "status": "measure",
+                "optionId": null
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

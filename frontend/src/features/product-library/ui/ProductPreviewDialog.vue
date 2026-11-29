@@ -899,6 +899,13 @@ const localPrecheckMode = computed(() => dirty.value || props.creating || (!prop
 const displayedPrecheckIssues = computed(() => localPrecheckMode.value ? draftIssues.value : serverIssues.value)
 const listingIssues = computed(() => currentListingIssues(props.listingReports))
 const skuValueStatus = { standard: '标准选项', custom: '自定义', measure: '度量值', invalid: '不符合', unknown: '待确认' } as const
+const skuRuleView = computed(() => {
+  if (dirty.value || props.creating || props.precheckPending) return null
+  const result = props.autoResult?.state === 'done' ? props.autoResult.result : null
+  if (result?.skuCheck?.dimensions.length) return { check: result.skuCheck, shopName: result.skuRuleShopName ?? '当前店铺' }
+  const report = props.listingCheckState?.report
+  return report?.skuCheck?.dimensions.length ? { check: report.skuCheck, shopName: report.shopName } : null
+})
 const hasStaleListingReports = computed(() => props.listingReports.some((report) => report.stale &&
   !(report.stage === 'check' && report.status === 'ready' && report.productVersionCurrent)))
 const listingKind = { product: '商品资料', shop: '店铺设置', compatibility: '适配待确认', platform: '平台或连接' } as const
@@ -1108,9 +1115,9 @@ const skuColumns = computed<DataTableColumns<ProductSku>>(() => {
         <div v-if="!creating && listingCheckState" class="product-preview__listing-check">
           <NText :type="listingCheckState.tone === 'ready' ? 'success' : listingCheckState.tone === 'failed' ? 'error' : listingCheckState.tone === 'warning' ? 'warning' : undefined">{{ listingCheckState.label }}</NText>
         </div>
-        <details v-if="listingCheckState?.report?.skuCheck?.dimensions.length" class="product-preview__missing" data-testid="listing-sku-rules">
-          <summary>SKU 规格规则 · {{ listingCheckState.report.shopName }}</summary>
-          <div v-for="dimension in listingCheckState.report.skuCheck.dimensions" :key="`${dimension.sourceName}-${dimension.platformId}`">
+        <details v-if="skuRuleView" class="product-preview__missing" data-testid="listing-sku-rules">
+          <summary>SKU 规格规则 · {{ skuRuleView.shopName }}</summary>
+          <div v-for="dimension in skuRuleView.check.dimensions" :key="`${dimension.sourceName}-${dimension.platformId}`">
             <NText>{{ dimension.platformName || dimension.sourceName }} · {{ dimension.allowCustom === true ? '允许自定义' : dimension.allowCustom === false ? '不可自定义' : '未获取自定义规则' }}</NText>
             <div v-for="(value, index) in dimension.values" :key="`${index}-${value.name}`">
               <NText>{{ value.name }} · {{ skuValueStatus[value.status] }}</NText>
@@ -1236,7 +1243,7 @@ const skuColumns = computed<DataTableColumns<ProductSku>>(() => {
               </NFormItem>
             </div>
           </section>
-          <section v-if="tab === 'sku'" class="product-preview__section">
+          <section v-if="tab === 'sku'" class="product-preview__section" data-precheck-field="specGroups">
             <div class="product-preview__section-heading"><strong>销售规格</strong>
               <AppButton size="small" :disabled="!canStructure || specGroups.length >= 3" @click="addSpecGroup">添加规格类型</AppButton>
             </div>

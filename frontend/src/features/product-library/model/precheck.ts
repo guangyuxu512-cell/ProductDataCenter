@@ -1,4 +1,5 @@
 import type { PredictedCategory } from '../api/category-lookup'
+import type { ListingSkuCheck } from './listing-readiness'
 
 export interface CategoryPrediction {
   status: 'missing_data' | 'no_recommendation' | 'needs_category_confirmation' | 'recommended'
@@ -24,6 +25,8 @@ export interface PrecheckResult {
   status: PrecheckStatus
   issues: string[]
   issueDetails?: PrecheckIssue[]
+  skuRuleShopName?: string
+  skuCheck?: ListingSkuCheck | null
   prediction?: CategoryPrediction
   groupRoutingMoved?: boolean
   groupRoutingError?: string

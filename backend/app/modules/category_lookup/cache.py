@@ -18,6 +18,7 @@ class CacheUnavailable(Exception):
 SCHEMA_FORMAT_VERSION = 5
 # Keep old partial trees untouched so rollback can still read its own format.
 TREE_CACHE_KIND = "tree_complete_v2"
+SKU_RULE_CACHE_KIND = "sku_rule_v1"
 
 
 def _schema_signature(attributes: list[dict]) -> list[str]:
@@ -144,6 +145,54 @@ class CategoryCache:
                 if isinstance(value, list):
                     shops.setdefault(shop, {})[parent] = value
             return shops
+        except (sqlite3.Error, OSError, ValueError, TypeError):
+            raise CacheUnavailable() from None
+
+    def sku_rules(self, category_id: str) -> list[dict]:
+        """Read bounded, shop-specific rule definitions for one category."""
+        try:
+            with self._transaction() as db:
+                rows = db.execute("SELECT payload FROM category_cache WHERE kind=? AND cache_key=? "
+                                  "ORDER BY updated_at DESC LIMIT 500", (SKU_RULE_CACHE_KIND, category_id)).fetchall()
+            values = []
+            for (raw,) in rows:
+                try:
+                    value = json.loads(raw)
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(value, dict):
+                    values.append(value)
+            return values
+        except (sqlite3.Error, OSError, ValueError, TypeError):
+            raise CacheUnavailable() from None
+
+    def sku_rule_generation(self, scope: str, category_id: str) -> int:
+        name = f"sku:{scope}:{category_id}"
+        try:
+            with self._transaction() as db:
+                row = db.execute("SELECT version FROM category_cache_meta WHERE name=?", (name,)).fetchone()
+            return int(row[0]) if row else 0
+        except (sqlite3.Error, OSError, ValueError, TypeError):
+            raise CacheUnavailable() from None
+
+    def put_sku_rule(self, scope: str, category_id: str, value: dict, expected_generation: int) -> bool:
+        """An older in-flight fetch must not replace a newer category rule."""
+        name = f"sku:{scope}:{category_id}"
+        try:
+            payload = json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+            with self._transaction() as db:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute("SELECT version FROM category_cache_meta WHERE name=?", (name,)).fetchone()
+                current = int(row[0]) if row else 0
+                if current != expected_generation:
+                    return False
+                db.execute("INSERT INTO category_cache_meta(name,version) VALUES (?,?) "
+                           "ON CONFLICT(name) DO UPDATE SET version=excluded.version", (name, current + 1))
+                db.execute("INSERT INTO category_cache(kind,shop_id,cache_key,payload) VALUES (?,?,?,?) "
+                           "ON CONFLICT(kind,shop_id,cache_key) DO UPDATE SET "
+                           "payload=excluded.payload, updated_at=CURRENT_TIMESTAMP",
+                           (SKU_RULE_CACHE_KIND, scope, category_id, payload))
+                return True
         except (sqlite3.Error, OSError, ValueError, TypeError):
             raise CacheUnavailable() from None
 

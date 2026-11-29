@@ -13,6 +13,9 @@ from app.modules.category_lookup.attribute_values import UNVERIFIED, measure_val
 from app.modules.central.client import CentralApplicationClient
 from app.modules.products.service import ProductService
 from app.modules.products.title import title_units
+from app.modules.category_lookup.cache import CacheUnavailable, CategoryCache
+from .sku_rules import plan_sku_rules, sku_check_result
+from .sku_rules_cache import cached_category_rule
 
 _schema_locks = [Lock() for _ in range(64)]
 
@@ -124,6 +127,38 @@ def _main_image(detail: dict) -> str:
                  if item.get("image_type") == "main" and item.get("source_url")), "")
 
 
+def _check_cached_sku(result: dict, product_id: str, category_id: str, service: ProductService) -> bool:
+    """Add SKU issues without editing the saved category, product, or groups.
+
+    A missing, expired, inconsistent, or unavailable rule is indeterminate:
+    it must not cause a passing result or automatic routing to another group.
+    """
+    try:
+        cached = cached_category_rule(CategoryCache(service.settings.category_cache_file), category_id)
+    except CacheUnavailable:
+        cached = None
+    if cached is None:
+        result["skuCheck"] = {"schemaVersion": 1, "categoryId": category_id, "status": "unknown", "dimensions": []}
+        _add_issue(result, "sku_rule_unknown", "SKU 规格规则尚未获取或不同店铺规则不一致", "sku", fieldId="specGroups")
+        return True
+    snapshot = service.repository.edit_snapshot(product_id)
+    selected = snapshot.get("category") or []
+    snapshot_category = (str(selected[-1].get("id") or "") if selected and isinstance(selected[-1], dict)
+                         else str(snapshot.get("sourceCategoryId") or ""))
+    if snapshot_category != category_id:
+        _add_issue(result, "sku_rule_unknown", "商品类目已变化，请重新预检", "sku", fieldId="specGroups")
+        return True
+    plan = plan_sku_rules(snapshot, cached["rule"])
+    result["skuCheck"] = sku_check_result(plan, category_id)
+    result["skuRuleShopName"] = cached["shopName"]
+    for message in plan["issues"]:
+        _add_issue(result, "sku_platform_rule", message, "sku", fieldId="specGroups")
+    if plan["unverified"]:
+        _add_issue(result, "sku_rule_unknown", "SKU 规格规则未确认：" + "；".join(plan["unverified"]),
+                   "sku", fieldId="specGroups")
+    return bool(plan["unverified"])
+
+
 def check_product(product_id: str, service: ProductService, central: CentralApplicationClient,
                   lookup: DouyinCategoryClient, *, schema_override: SchemaResponse | None = None,
                   prediction_override: PredictResponse | None = None) -> dict:
@@ -200,9 +235,12 @@ def check_product(product_id: str, service: ProductService, central: CentralAppl
         if picture is not None and picture.required and picture.id not in pictures:
             _add_issue(result, "attribute_picture_missing", f"{picture.label}未填写", "attributes",
                        fieldId=f"picture-{field.id}")
+    sku_unverified = False
+    if getattr(getattr(service, "settings", None), "sku_rule_precheck_enabled", False):
+        sku_unverified = _check_cached_sku(result, product_id, str(category_id), service)
     if unverified:
         # This is our incomplete check, not a rejection reported by the platform.
         # Keep the saved values untouched and do not claim a successful check.
         result["issues"].append("属性预检未完成")
-    result["status"] = "failed" if unverified else "needs_completion" if result["issues"] else "ready"
+    result["status"] = "failed" if (unverified or sku_unverified) else "needs_completion" if result["issues"] else "ready"
     return result

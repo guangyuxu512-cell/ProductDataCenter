@@ -1,0 +1,154 @@
+"""Shop-scoped SKU rule cache and read-only product conversion plans."""
+from __future__ import annotations
+
+import re
+import time
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Depends, HTTPException, Response
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from app.core.config import get_settings
+from app.core.security.access import require_api_access, require_permission
+from app.core.security.scoped_tokens import Principal
+from app.modules.category_lookup.cache import CacheUnavailable, CategoryCache, SKU_RULE_CACHE_KIND
+from app.modules.products.api import get_service
+from app.modules.products.service import ProductService
+from .sku_rules import plan_sku_rules, sanitize_product_rule, sku_check_result
+from .sku_rules_cache import MAX_AGE_SECONDS, choose_cached_rule, fresh_rule
+
+
+router = APIRouter(prefix="/api/v1/sku-rules", tags=["sku-rules"], dependencies=[Depends(require_api_access)])
+Actor = Annotated[Principal, Depends(require_api_access)]
+Service = Annotated[ProductService, Depends(get_service)]
+
+
+class RuleScope(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    accountKey: str = Field(pattern=r"^[a-f0-9]{64}$")
+    shopId: str = Field(pattern=r"^[1-9]\d{0,29}$")
+    categoryId: str = Field(pattern=r"^[1-9]\d{0,29}$")
+
+
+class CategoryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    categoryId: str = Field(pattern=r"^[1-9]\d{0,29}$")
+
+
+class PlanRequest(RuleScope):
+    productId: str = Field(min_length=8, max_length=128,
+                           pattern=r"(?i)^(?:\d{8,}|[a-z][a-z0-9_-]{1,63}:\d{8,})$")
+    expectedVersion: str = Field(pattern=r"^[a-f0-9]{64}$")
+    shopName: str = Field(min_length=1, max_length=100)
+    refresh: bool = False
+    generation: int | None = Field(default=None, ge=0)
+    rule: dict[str, Any] | None = None
+
+    @field_validator("shopName")
+    @classmethod
+    def safe_shop_name(cls, value):
+        value = value.strip()
+        if (not value or re.search(r"https?://|pdc_[A-Za-z0-9_-]+|Bearer\s+|\b(?:cookie|token|authorization)\s*[:=]", value, re.I)
+                or any(ord(char) < 32 for char in value)):
+            raise ValueError("店铺名称无效")
+        return value
+
+
+def _cache() -> CategoryCache:
+    return CategoryCache(get_settings().category_cache_file)
+
+
+def _scope(body: RuleScope) -> str:
+    return body.accountKey + ":" + body.shopId
+
+
+@router.post("/category", dependencies=[Depends(require_permission("category.read"))])
+def category_rules(body: CategoryRequest, response: Response, principal: Actor):
+    """Expose the shared form only when cached shop definitions agree."""
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        cache = _cache()
+        fresh = [row for row in cache.sku_rules(body.categoryId) if fresh_rule(row)]
+        agreed = choose_cached_rule(fresh)
+    except CacheUnavailable:
+        raise HTTPException(503, "规格规则缓存暂不可用") from None
+    if not fresh:
+        return {"status": "rule_missing", "categoryId": body.categoryId, "shops": []}
+    shops = list({(row.get("shopId"), row["shopName"]) for row in fresh if isinstance(row.get("shopId"), str)})
+    names = [{"id": shop_id, "name": name} for shop_id, name in sorted(shops)]
+    if agreed is None:
+        return {"status": "inconsistent", "categoryId": body.categoryId, "shops": names}
+    return {"status": "available", "categoryId": body.categoryId, "shops": names,
+            "expiresAt": min(row["fetchedAt"] for row in fresh) + MAX_AGE_SECONDS, "rule": agreed["rule"]}
+
+
+@router.post("/read", dependencies=[Depends(require_permission("category.read"))])
+def read_rule(body: RuleScope, response: Response, principal: Actor):
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        cache = _cache()
+        value = cache.get(SKU_RULE_CACHE_KIND, _scope(body), body.categoryId)
+        generation = cache.sku_rule_generation(_scope(body), body.categoryId)
+    except CacheUnavailable:
+        raise HTTPException(503, "规格规则缓存暂不可用") from None
+    if not fresh_rule(value):
+        return {"status": "rule_missing", "generation": generation}
+    return {"status": "available", "generation": generation, "shopId": body.shopId,
+            "shopName": value["shopName"], "categoryId": body.categoryId,
+            "fetchedAt": value["fetchedAt"], "expiresAt": value["fetchedAt"] + MAX_AGE_SECONDS,
+            "rule": value["rule"]}
+
+
+@router.post("/plan", dependencies=[Depends(require_permission("product.update"))])
+def plan(body: PlanRequest, response: Response, principal: Actor, service: Service):
+    response.headers["Cache-Control"] = "no-store"
+    details = service.detail(body.productId, allowed_groups=principal.groups)
+    snapshot = service.edit_snapshot(body.productId, allowed_groups=principal.groups)
+    if snapshot.get("version") != body.expectedVersion:
+        raise HTTPException(409, "商品已变化，请重新读取后检查")
+    category = snapshot.get("category") or []
+    category_id = str(category[-1].get("id") or "") if category and isinstance(category[-1], dict) else ""
+    if not category_id and details["product"].get("source_platform") == "douyin":
+        category_id = str(snapshot.get("sourceCategoryId") or "")
+    if category_id != body.categoryId:
+        raise HTTPException(409, "当前商品类目与所查规则不一致")
+    try:
+        cache = _cache()
+        scope = _scope(body)
+        generation = cache.sku_rule_generation(scope, body.categoryId)
+        value = cache.get(SKU_RULE_CACHE_KIND, scope, body.categoryId)
+        if body.rule is None and (body.refresh or not fresh_rule(value)):
+            return {"status": "rule_missing", "generation": generation}
+        cached = fresh_rule(value)
+        if body.rule is not None:
+            try:
+                rule = sanitize_product_rule(body.rule)
+            except ValueError as error:
+                raise HTTPException(422, str(error)) from None
+            # The explicit permission authorizes shared rule metadata; product
+            # access itself remains restricted to the Token's allowed groups.
+            can_write = principal.has("category.rules_write")
+            if can_write:
+                if body.generation is None:
+                    raise HTTPException(409, "规则版本缺失，请重新读取")
+                candidate = {"formatVersion": 1, "source": "jushuitan-douyin", "shopId": body.shopId,
+                             "shopName": body.shopName, "fetchedAt": int(time.time()), "rule": rule}
+                if cache.put_sku_rule(scope, body.categoryId, candidate, body.generation):
+                    value, cached, generation = candidate, True, body.generation + 1
+                else:
+                    value = cache.get(SKU_RULE_CACHE_KIND, scope, body.categoryId)
+                    generation = cache.sku_rule_generation(scope, body.categoryId)
+                    if not fresh_rule(value):
+                        raise HTTPException(409, "规格规则已变化，请重新读取")
+                    rule, cached = value["rule"], True
+            else:
+                cached = False
+        else:
+            rule = value["rule"]
+    except CacheUnavailable:
+        raise HTTPException(503, "规格规则缓存暂不可用") from None
+    calculated = plan_sku_rules(snapshot, rule)
+    result = sku_check_result(calculated, body.categoryId)
+    return {"status": "checked", "shopId": body.shopId, "categoryId": body.categoryId,
+            "productId": body.productId, "version": snapshot["version"], "cached": cached,
+            "generation": generation, "skuCheck": result, "plan": calculated}

@@ -52,6 +52,8 @@ class Settings(BaseSettings):
     douyin_category_lookup_enabled: bool = False
     # Enable only after collector migration 0009 and the queue grants are installed.
     auto_precheck_enabled: bool = False
+    # Enable only after a trusted listing client can supply shop SKU rules.
+    sku_rule_precheck_enabled: bool = False
     # Category lookup and automatic prechecks use authorized Workers.
     worker_precheck_enabled: bool = False
     # Opt-in only after the direct execution clients and old queue are ready.

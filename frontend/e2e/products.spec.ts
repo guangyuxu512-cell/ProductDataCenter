@@ -2255,6 +2255,41 @@ test('自动预检的结果在列表和商品中显示具体待完善项', async
   await expect(page.getByRole('dialog').getByText('自动预检待处理：品牌未填写')).toBeVisible()
 })
 
+test('商品库展示当前类目 SKU 规则，未获取时不冒充通过', async ({ page }) => {
+  await fixtures(page)
+  let ready = false
+  await page.route('**/api/v1/capabilities', (route) => route.fulfill({ json: {
+    groupWrites: true, export: true, productEdit: true, importProducts: false, categoryLookup: true, autoPrecheck: true,
+  } }))
+  await page.route('**/api/v1/prechecks/query', (route) => route.fulfill({ json: { items: [{
+    productId: firstId, revision: ready ? 2 : 1, state: 'done', error: null,
+    updatedAt: ready ? '2026-11-29T00:00:02Z' : '2026-11-29T00:00:01Z',
+    result: ready ? { productId: firstId, title: '厨房收纳盒', status: 'ready', issues: [], issueDetails: [],
+      skuRuleShopName: '测试店', skuCheck: { schemaVersion: 1, categoryId: '1000008509', status: 'verified', dimensions: [
+        { sourceName: '尺码', platformName: '尺码大小', platformId: '4704', required: true, allowCustom: false,
+          values: [{ name: '均码', status: 'standard', optionId: '38314' }] },
+      ] } } : { productId: firstId, title: '厨房收纳盒', status: 'failed', issues: ['SKU 规格规则尚未获取'],
+      issueDetails: [{ code: 'sku_rule_unknown', message: 'SKU 规格规则尚未获取', tab: 'sku', fieldId: 'specGroups' }] },
+  }] } }))
+  await page.goto('/#/products')
+  const row = page.locator('.n-data-table-tbody tr').first()
+  await expect(row.getByRole('button', { name: `${firstId} SKU规则待获取` })).toBeVisible()
+  await row.getByRole('button', { name: `${firstId} SKU规则待获取` }).click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog).toContainText('SKU 规格规则尚未获取')
+  await dialog.getByRole('button', { name: '关闭', exact: true }).click()
+  ready = true
+  await page.reload()
+  await expect(row.getByRole('button', { name: `${firstId} 预检通过` })).toBeVisible()
+  await row.getByRole('button', { name: '编辑' }).click()
+  const rules = page.getByTestId('listing-sku-rules')
+  await rules.locator('summary').click()
+  await expect(rules).toContainText('测试店')
+  await expect(rules).toContainText('尺码大小')
+  await expect(rules).toContainText('不可自定义')
+  await expect(rules).toContainText('均码')
+})
+
 test('设备结果暂未确认时保留等待状态，补传后显示实际预检结果', async ({ page }) => {
   await fixtures(page)
   let received = false

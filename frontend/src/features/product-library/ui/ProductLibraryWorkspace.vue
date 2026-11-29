@@ -327,12 +327,15 @@ function precheckView(id: string) {
   if (result.status === 'ready' && result.groupRoutingError) return {
     label: '预检通过，分组失败', tone: 'warning', issues: [result.groupRoutingError], retry: false,
   }
-  if (result.status === 'ready') return { label: '预检通过', tone: 'ready', issues: [], retry: false }
+  if (result.status === 'ready') return { label: '预检通过', tone: 'ready',
+    issues: result.skuRuleShopName ? [`SKU 规格规则来自 ${result.skuRuleShopName}`] : [], retry: false }
   const issues = result.groupRoutingError ? [...result.issues, result.groupRoutingError] : result.issues
   if (result.status === 'needs_category') return { label: '待选择类目', tone: 'warning', issues, retry: false }
   if (result.status === 'needs_completion') return {
     label: `待完善 ${precheckIssueCount(result)} 项`, tone: 'warning', issues, retry: false,
   }
+  if (result.status === 'failed' && result.issueDetails?.some((issue) => issue.code === 'sku_rule_unknown'))
+    return { label: 'SKU规则待获取', tone: 'warning', issues, retry: false }
   return { label: '预检失败', tone: 'failed', issues: result.issues, retry: true }
 }
 
@@ -340,8 +343,9 @@ function activatePrecheck(id: string) {
   const view = precheckView(id)
   if (view.retry || view.label === '未预检') { void requestPrechecks([id], false); return }
   const result = precheckRecords.value[id]?.result
-  if (!result || !['needs_completion', 'needs_category'].includes(result.status)) return
-  requestedIssue.value = result.issueDetails?.[0] ?? null
+  if (!result || (!['needs_completion', 'needs_category'].includes(result.status) &&
+      !result.issueDetails?.some((issue) => issue.code === 'sku_rule_unknown'))) return
+  requestedIssue.value = result.issueDetails?.find((issue) => issue.code === 'sku_rule_unknown') ?? result.issueDetails?.[0] ?? null
   detailId.value = id
 }
 
