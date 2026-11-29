@@ -8,6 +8,20 @@ export interface ListingIssue {
   fieldId?: string | null
 }
 
+export interface ListingSkuCheck {
+  schemaVersion: 1
+  categoryId: string
+  status: 'verified' | 'invalid' | 'unknown'
+  dimensions: Array<{
+    sourceName: string
+    platformName: string | null
+    platformId: string | null
+    required: boolean | null
+    allowCustom: boolean | null
+    values: Array<{ name: string; status: 'standard' | 'custom' | 'measure' | 'invalid' | 'unknown'; optionId: string | null }>
+  }>
+}
+
 export interface ListingReport {
   productId: string
   version: string
@@ -20,6 +34,7 @@ export interface ListingReport {
   issues: ListingIssue[]
   stale: boolean
   productVersionCurrent?: boolean
+  skuCheck?: ListingSkuCheck | null
 }
 
 export interface ListingCheckView {
@@ -34,7 +49,14 @@ export function listingCheckView(reports: ListingReport[]): ListingCheckView {
   const checks = reports.filter((report) => report.stage === 'check')
   const current = checks.filter((report) => report.productVersionCurrent ?? !report.stale)
     .sort((a, b) => Date.parse(b.observedAt) - Date.parse(a.observedAt))
-  const passed = current.find((report) => report.status === 'ready' && !report.issues.length)
+  // An actual shop's current SKU rejection must not be hidden by a reusable
+  // product pass from another shop: SKU rules are shop/category scoped.
+  const skuBlocked = current.find((report) => report.status === 'blocked' && !report.stale &&
+    report.issues.some((issue) => issue.code === 'sku_platform_rule' && issue.tab === 'sku'))
+  if (skuBlocked) return { label: '聚水潭预检未通过', tone: 'warning', report: skuBlocked }
+  const skuUnknown = current.find((report) => !report.stale && report.skuCheck?.status === 'unknown')
+  if (skuUnknown) return { label: '聚水潭待复检', tone: 'warning', report: skuUnknown }
+  const passed = current.find((report) => report.status === 'ready' && !report.issues.length && report.skuCheck?.status === 'verified')
   if (passed) return { label: '聚水潭预检通过', tone: 'ready', report: passed }
   // A blocked result is specific to the checked shop and group; unlike a
   // pass, the listing tool does not reuse it after a group move.
@@ -53,6 +75,7 @@ export function currentListingIssues(reports: ListingReport[]) {
 }
 
 export function listingFocus(issue: ListingIssue): PrecheckIssue | null {
-  if (issue.kind !== 'product' || !issue.tab) return null
+  const skuRuleIssue = issue.kind === 'compatibility' && issue.code === 'sku_platform_rule' && issue.tab === 'sku'
+  if ((!skuRuleIssue && issue.kind !== 'product') || !issue.tab) return null
   return { code: issue.code, message: issue.message, tab: issue.tab, ...(issue.fieldId ? { fieldId: issue.fieldId } : {}) }
 }

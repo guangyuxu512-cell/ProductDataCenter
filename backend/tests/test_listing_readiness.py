@@ -89,6 +89,53 @@ def test_check_cache_rejects_credentials_unknown_fields_and_publish_records():
         ListingReport(**report(stage="publish", status="success", issues=[], checkCache=cache))
 
 
+def test_sku_check_reports_preserve_real_rule_values_and_shop_boundaries(tmp_path):
+    # Abridged from HuanYu's live 2026-11-29 Jushuitan rule for apron category 1000008509.
+    sku = {"schemaVersion": 1, "categoryId": "1000008509", "status": "verified", "dimensions": [
+        {"sourceName": "颜色分类", "platformName": "颜色分类", "platformId": "2752", "required": True,
+         "allowCustom": True, "values": [{"name": "自定义颜色", "status": "custom", "optionId": None}]},
+        {"sourceName": "尺码大小", "platformName": "尺码大小", "platformId": "4704", "required": True,
+         "allowCustom": False, "values": [{"name": "均码", "status": "standard", "optionId": "38314"}]},
+    ]}
+    store = ListingReadinessStore(tmp_path / "listing.sqlite3")
+    principal = Principal("writer", frozenset({"product.read", "product.update"}), frozenset({GROUP}))
+    app = create_application()
+    app.dependency_overrides[require_api_access] = lambda: principal
+    current = {PRODUCT: {"version": VERSION, "groupId": GROUP}}
+    blocked = report(shopId="102", shopName="另一店", issues=[{"kind": "compatibility", "code": "sku_platform_rule",
+                     "message": "尺码不在平台选项中", "tab": "sku"}], skuCheck={**sku, "status": "invalid"})
+    with patch("app.modules.prechecks.listing_readiness_api._store", return_value=store), \
+         patch("app.modules.prechecks.listing_readiness_api._versions", return_value=current), TestClient(app) as client:
+        result = client.post("/api/v1/listing-readiness/reports", json={"reports": [
+            report(status="ready", issues=[], skuCheck=sku), blocked]})
+        assert result.status_code == 200 and result.json()["saved"] == 2
+        rows = client.post("/api/v1/listing-readiness/query", json={"productIds": [PRODUCT]}).json()["reports"]
+        by_shop = {row["shopId"]: row for row in rows}
+        assert by_shop["101"]["skuCheck"] == sku
+        assert by_shop["102"]["skuCheck"]["status"] == "invalid"
+        assert by_shop["102"]["issues"][0]["code"] == "sku_platform_rule"
+        current[PRODUCT] = {"version": "c" * 64, "groupId": GROUP}
+        assert all(row["stale"] for row in client.post("/api/v1/listing-readiness/query",
+                   json={"productIds": [PRODUCT]}).json()["reports"])
+
+
+def test_sku_rule_evidence_cannot_claim_unknown_as_verified_or_include_credentials():
+    sku = {"schemaVersion": 1, "categoryId": "1000008509", "status": "verified", "dimensions": [
+        {"sourceName": "尺码", "platformName": "尺码大小", "platformId": "4704", "required": True,
+         "allowCustom": False, "values": [{"name": "未知", "status": "unknown", "optionId": None}]},
+    ]}
+    with pytest.raises(ValidationError):
+        ListingReport(**report(status="ready", issues=[], skuCheck=sku))
+    sku["status"] = "unknown"
+    with pytest.raises(ValidationError):
+        ListingReport(**report(status="ready", issues=[], skuCheck=sku))
+    with pytest.raises(ValidationError):
+        ListingReport(**report(status="unknown", issues=[], skuCheck={**sku, "cookie": "secret"}))
+    sku["dimensions"][0]["values"][0]["name"] = "Bearer secret"
+    with pytest.raises(ValidationError):
+        ListingReport(**report(status="unknown", issues=[], skuCheck=sku))
+
+
 def test_query_distinguishes_group_move_from_changed_product_and_clock(tmp_path):
     store = ListingReadinessStore(tmp_path / "listing.sqlite3")
     store.save([ListingReport(**report(status="ready", issues=[]))])
