@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import re
+import json
 import time
+from threading import Lock
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Response
@@ -12,6 +14,9 @@ from app.core.config import get_settings
 from app.core.security.access import require_api_access, require_permission
 from app.core.security.scoped_tokens import Principal
 from app.modules.category_lookup.cache import CacheUnavailable, CategoryCache, SKU_RULE_CACHE_KIND
+from app.modules.category_lookup.api import AutoSchemaBody, get_central, get_lookup, schema_auto
+from app.modules.category_lookup.client import DouyinCategoryClient
+from app.modules.central.client import CentralApplicationClient
 from app.modules.products.api import get_service
 from app.modules.products.service import ProductService
 from .sku_rules import plan_sku_rules, sanitize_product_rule, sku_check_result
@@ -21,6 +26,7 @@ from .sku_rules_cache import MAX_AGE_SECONDS, choose_cached_rule, fresh_rule
 router = APIRouter(prefix="/api/v1/sku-rules", tags=["sku-rules"], dependencies=[Depends(require_api_access)])
 Actor = Annotated[Principal, Depends(require_api_access)]
 Service = Annotated[ProductService, Depends(get_service)]
+_douyin_locks = [Lock() for _ in range(64)]
 
 
 class RuleScope(BaseModel):
@@ -33,6 +39,11 @@ class RuleScope(BaseModel):
 class CategoryRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     categoryId: str = Field(pattern=r"^[1-9]\d{0,29}$")
+
+
+class DouyinCategoryRequest(CategoryRequest):
+    title: str = Field(default="商品", max_length=10000)
+    refresh: bool = False
 
 
 class PlanRequest(RuleScope):
@@ -60,6 +71,36 @@ def _cache() -> CategoryCache:
 
 def _scope(body: RuleScope) -> str:
     return body.accountKey + ":" + body.shopId
+
+
+@router.post("/douyin/category", dependencies=[Depends(require_permission("category.read"))])
+def douyin_category_rules(body: DouyinCategoryRequest, response: Response, principal: Actor,
+                          central: Annotated[CentralApplicationClient, Depends(get_central)],
+                          lookup: Annotated[DouyinCategoryClient, Depends(get_lookup)]):
+    """Read the existing Douyin precheck cache, fetching the schema on a miss."""
+    response.headers["Cache-Control"] = "no-store"
+    if not getattr(lookup.settings, "sku_rule_precheck_enabled", False):
+        return {"status": "disabled", "categoryId": body.categoryId}
+    try:
+        cache = CategoryCache(lookup.settings.category_cache_file)
+        with _douyin_locks[hash(body.categoryId) % len(_douyin_locks)]:
+            rows = cache.fresh_douyin_sku_rules(body.categoryId)
+            fetched = body.refresh or not rows
+            if fetched:
+                # Reuse the same authorized shop and platform request as the
+                # attributes form; its delivery writes the SKU definitions.
+                schema_auto(AutoSchemaBody(categoryId=body.categoryId, title=body.title, refresh=True),
+                            response, central, lookup)
+                rows = cache.fresh_douyin_sku_rules(body.categoryId)
+            if not rows:
+                return {"status": "rule_missing", "categoryId": body.categoryId}
+            signatures = {json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":")) for row in rows}
+            if len(signatures) != 1:
+                return {"status": "inconsistent", "categoryId": body.categoryId}
+            return {"status": "available", "categoryId": body.categoryId, "source": "douyin",
+                    "fromCache": not fetched, "rule": rows[0]}
+    except CacheUnavailable:
+        raise HTTPException(503, "规格规则缓存暂不可用") from None
 
 
 @router.post("/category", dependencies=[Depends(require_permission("category.read"))])

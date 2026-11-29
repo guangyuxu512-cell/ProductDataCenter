@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import re
 import time
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from app.modules.central.client import CentralApplicationClient, CentralConnectionError
 from .cache import CacheUnavailable, CategoryCache
@@ -37,6 +37,8 @@ def receive_lookup_result(settings, context, terminal, digest: str) -> None:
         required.add("operation")
     required |= ({"items" if operation == "schema" else "data"} if terminal.status == "success"
                  else {"error_stage", "safe_error_code"})
+    if operation == "schema" and terminal.status == "success" and isinstance(result, dict) and "sku_rules" in result:
+        required.add("sku_rules")
     if (not isinstance(result, dict) or set(result) != required
             or result.get("kind") != "douyin.category_schema"
             or result.get("category_id") != context.category_id
@@ -86,6 +88,18 @@ def receive_lookup_result(settings, context, terminal, digest: str) -> None:
         saved = {"digest": digest, "status": "failed", "stage": stage, "error": error, "code": code}
     if len(json.dumps(saved, ensure_ascii=False).encode("utf-8")) > 4 * 1024 * 1024 + 16 * 1024:
         raise ValueError("result too large")
+    if (operation == "schema" and terminal.status == "success" and "sku_rules" in result
+            and getattr(settings, "sku_rule_precheck_enabled", False)):
+        try:
+            from app.modules.prechecks.douyin_sku_rules import read_douyin_sku_rules
+            rule = read_douyin_sku_rules(result["sku_rules"])
+            if rule is not None:
+                shop_id = str(uuid5(NAMESPACE_URL, "ecommerce-worker:douyin:" + context.platform_shop_id))
+                CategoryCache(settings.category_cache_file).put_douyin_sku(
+                    shop_id, context.category_id, context.product_id, context.revision, rule)
+        except Exception:
+            # Cache failure must not prevent the attribute lookup from completing.
+            pass
     CategoryCache(settings.category_cache_file).put_worker_result(str(context.task_id), saved)
 
 
@@ -96,6 +110,11 @@ def lookup(settings, *, operation: str, category_id: str, title: str,
         raise LookupError("not_configured")
     central = CentralApplicationClient(settings)
     claim = {"product_id": "lookup:" + uuid4().hex, "revision": 1, "attempts": 1}
+    if operation == "schema" and getattr(settings, "sku_rule_precheck_enabled", False):
+        try:
+            CategoryCache(settings.category_cache_file).reserve_douyin_sku(category_id, claim["product_id"], 1)
+        except CacheUnavailable:
+            pass
     try:
         ticket = central.submit_worker_precheck(claim, category_id, title, delivery="product",
                                                 operation=operation, image_url=image_url, shop_id=shop_id,

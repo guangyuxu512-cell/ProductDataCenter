@@ -22,6 +22,7 @@ from .group_rules import GroupRuleStore
 from .retry_store import PrecheckRetryStore, RetryStoreUnavailable
 from .service import _main_image, check_product
 from .worker_schema import WorkerSchemaResultError, read_worker_schema
+from .douyin_sku_rules import read_douyin_sku_rules
 from app.modules.ai_workflow.store import WorkflowStore
 
 log = logging.getLogger(__name__)
@@ -145,6 +146,12 @@ class PrecheckRunner:
         if operation == "schema":
             schema_body = AutoSchemaBody(categoryId=category_id, title=title)
             category_id, title = schema_body.categoryId, schema_body.title
+            if getattr(getattr(self.service, "settings", None), "sku_rule_precheck_enabled", False):
+                try:
+                    CategoryCache(self.service.settings.category_cache_file).reserve_douyin_sku(
+                        category_id, claim["product_id"], claim["revision"])
+                except Exception:
+                    log.warning("无法预约 SKU 规则缓存；预检仍将使用本次平台结果")
         pending_retry = retry_receipt is not None and not retry_receipt.dispatched
         if pending_retry and retry_receipt.attempts >= 12:
             self._retry_failure(claim, retry_receipt)
@@ -327,9 +334,20 @@ class PrecheckRunner:
                         # A concurrent claimant may still be processing this revision.
                         # Re-deliver so it is never acknowledged before persistence.
                         raise RuntimeError("precheck changed while saving")
+        sku_arguments = ({"sku_rule_override": terminal.result["sku_rules"]}
+                         if "sku_rules" in terminal.result else {})
         result = check_product(claim["product_id"], self.service, self.central, self.lookup,
-                               schema_override=schema)
+                               schema_override=schema, **sku_arguments)
         finish(result)
+        if getattr(getattr(self.service, "settings", None), "sku_rule_precheck_enabled", False) and "sku_rules" in terminal.result:
+            try:
+                rule = read_douyin_sku_rules(terminal.result["sku_rules"])
+                if rule is not None:
+                    shop_id = str(uuid5(NAMESPACE_URL, "ecommerce-worker:douyin:" + context.platform_shop_id))
+                    CategoryCache(self.service.settings.category_cache_file).put_douyin_sku(
+                        shop_id, context.category_id, claim["product_id"], claim["revision"], rule)
+            except Exception:
+                log.warning("无法保存 SKU 规则缓存；已保留本次预检结果")
         # A live precheck can discover changed platform rules while the editor
         # still has a persistent form cache. Compare with the same shop first;
         # on change invalidate this category so the next read fetches live rules.

@@ -160,6 +160,7 @@ class Capabilities(BaseModel):
     importProducts: bool = False
     categoryLookup: bool = False
     autoPrecheck: bool = False
+    skuRulePrecheck: bool = False
     sourceProductIdentity: bool = False
     jushuitanSupplierName: bool = False
     aiWorkflow: bool = False
