@@ -4,13 +4,13 @@
 
 2026-11-30 对 HuanYu 的只读样例：围裙 `1000008509` 的颜色允许自定义，尺码的 cascader 未返回 `support_diy`；实际平台控件将这一字段缺失按不允许自定义处理，尺码树包含 791 个叶选项，`均码` 的选项 ID 为 `38314`。计时器 `1000010090` 未返回 `spec_detail.items`，而是明确返回允许自定义的类型候选。这两个实际结构不能代表所有平台类目。
 
-自动预检读取同次响应的类目规格；旧设备没有回传时，只在缓存中同类目所有新鲜规则一致时复用。缓存按店铺及类目隔离，保留完整选项树，新鲜规则最多使用一天；以请求顺序隔离并发回传，旧结果不能覆盖新结果。原包、类目、图片、规格和 SKU 不因检查改写。未识别字段、缺少分支、不完整枚举或平台未返回规则时显示规则未确认，不假报通过、不将其当作抖店拒绝。检查通过的历史商品不会批量自动重跑；启用后，尚无 SKU 结论的历史通过记录显示“SKU待预检”，用户点击后才重新检查。
+自动预检读取本次响应的类目规格；旧设备没有回传时保持未确认，不使用其他店铺缓存。独立读取表单时只复用对应店铺的规则。缓存按店铺及类目隔离，保留完整选项树，新鲜规则最多使用一天；以请求顺序隔离并发回传，旧结果不能覆盖新结果。原包、类目、图片、规格和 SKU 不因检查改写。未识别字段、缺少分支、不完整枚举或平台未返回规则时显示规则未确认，不假报通过、不将其当作抖店拒绝。检查通过的历史商品不会批量自动重跑；启用后，尚无 SKU 结论的历史通过记录显示“SKU待预检”，用户点击后才重新检查。
 
 `BACKEND_SKU_RULE_PRECHECK_ENABLED` 默认为关闭，接收端先兼容新旧信封，后更新原有设备能力；只有发布和真实店铺验证完成后才能按发布流程启用。回滚先恢复设备能力，再回滚商品库接收端。旧上架软件使用的独立计划接口保留兼容，但商品库自动预检不会读取它的聚水潭缓存。
 
 ## AI 读取
 
-在本功能正式启用后，带 `category.read` 的 Token 可调用 `POST /api/v1/sku-rules/douyin/category`，JSON 为 `{"categoryId":"1000008509"}`。命中新鲜且一致的缓存返回 `status: "available"`、`source: "douyin"`、`fromCache` 与平台 SKU 规则 `rule`；首次缺失或 `refresh: true` 通过原有授权店铺查询并缓存，不通过聚水潭。`rule_missing`、`inconsistent`、`disabled` 或请求失败都不是规则通过。`rule` 只含平台类目规格定义，不含商品值、Session 或凭据。
+在本功能正式启用后，带 `category.read` 的 Token 可调用 `POST /api/v1/sku-rules/douyin/category`，JSON 传 `categoryId`，建议同时传授权店铺的 `shopId`。命中对应店铺的新鲜缓存返回 `status: "available"`、`scope: "shop"`、`source: "douyin"`、`fromCache` 与平台 SKU 规则 `rule`；首次缺失或 `refresh: true` 通过原有授权店铺查询并缓存，不通过聚水潭。未指定店铺时 `scope: "cached_consensus"` 只表示当前缓存之间一致，不能证明其他店铺的规则相同。`rule_missing`、`inconsistent`、`disabled` 或请求失败都不是规则通过。`rule` 只含平台类目规格定义，不含商品值、Session 或凭据。
 
 商品自身的 SKU 结论在 `POST /api/v1/prechecks/query` 的 `items[].result.skuCheck`；`verified` 为已核实、`invalid` 为明确不符合、`unknown` 为规则未核实；问题定位见 `issueDetails`。修改商品后沿用现有预检队列和版本防覆盖。
 

@@ -1,7 +1,6 @@
 """Durable, read-only checks for newly saved product packages."""
 from collections import Counter
 from decimal import Decimal, InvalidOperation
-import json
 from threading import Lock
 
 from fastapi import Response
@@ -129,7 +128,7 @@ def _main_image(detail: dict) -> str:
 
 
 def _check_direct_sku(result: dict, product_id: str, category_id: str, service: ProductService,
-                      rule=_SKU_RULE_NOT_RETURNED) -> bool:
+                      rule=_SKU_RULE_NOT_RETURNED, *, shop_id: str | None = None) -> bool:
     """Add SKU issues without editing the saved category, product, or groups.
 
     A missing, expired, inconsistent, or unavailable rule is indeterminate:
@@ -137,9 +136,8 @@ def _check_direct_sku(result: dict, product_id: str, category_id: str, service: 
     """
     if rule is _SKU_RULE_NOT_RETURNED:
         try:
-            rows = CategoryCache(service.settings.category_cache_file).fresh_douyin_sku_rules(category_id)
-            signatures = {json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":")) for row in rows}
-            rule = rows[0] if rows and len(signatures) == 1 else None
+            rule = (CategoryCache(service.settings.category_cache_file).fresh_douyin_sku_rule(shop_id, category_id)
+                    if shop_id else None)
         except CacheUnavailable:
             rule = None
     snapshot = service.repository.edit_snapshot(product_id)
@@ -237,7 +235,9 @@ def check_product(product_id: str, service: ProductService, central: CentralAppl
                        fieldId=f"picture-{field.id}")
     sku_unverified = False
     if getattr(getattr(service, "settings", None), "sku_rule_precheck_enabled", False):
-        sku_unverified = _check_direct_sku(result, product_id, str(category_id), service, sku_rule_override)
+        shop_id = getattr(schema, "shopId", None)
+        sku_unverified = _check_direct_sku(result, product_id, str(category_id), service, sku_rule_override,
+                                           shop_id=str(shop_id) if shop_id else None)
     if unverified:
         # This is our incomplete check, not a rejection reported by the platform.
         # Keep the saved values untouched and do not claim a successful check.

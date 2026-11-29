@@ -168,6 +168,27 @@ def test_ai_reads_direct_rules_and_cache_miss_fetches_once(tmp_path):
         assert client.post("/api/v1/sku-rules/douyin/category", json={"categoryId": "1000008509"}).json()["status"] == "disabled"
 
 
+def test_ai_request_for_one_shop_never_substitutes_another_shop(tmp_path):
+    path = tmp_path / "category.sqlite3"
+    settings = SimpleNamespace(category_cache_file=path, sku_rule_precheck_enabled=True)
+    cache, rule = CategoryCache(path), observed_shape_excerpt()
+    shop_a = "12345678-1234-4234-8234-123456789010"
+    shop_b = "12345678-1234-4234-8234-123456789011"
+    cache.reserve_douyin_sku("1000008509", "one", 1)
+    assert cache.put_douyin_sku(shop_a, "1000008509", "one", 1, rule)
+    app = create_application()
+    app.dependency_overrides[require_api_access] = lambda: Principal("test", frozenset({"category.read"}))
+    app.dependency_overrides[get_central] = lambda: None
+    app.dependency_overrides[get_lookup] = lambda: SimpleNamespace(settings=settings)
+    with patch("app.modules.prechecks.sku_rules_api.schema") as fetch, TestClient(app) as client:
+        present = client.post("/api/v1/sku-rules/douyin/category", json={"categoryId": "1000008509", "shopId": shop_a})
+        assert present.json()["status"] == "available" and present.json()["scope"] == "shop"
+        assert present.json()["rule"] == rule and fetch.call_count == 0
+        missing = client.post("/api/v1/sku-rules/douyin/category", json={"categoryId": "1000008509", "shopId": shop_b})
+        assert missing.json()["status"] == "rule_missing" and "rule" not in missing.json()
+        assert fetch.call_count == 1
+
+
 def test_capability_exposes_sku_check_only_when_enabled_and_precheck_authorized():
     from app.core.config import Settings
     from app.modules.products.api import capabilities

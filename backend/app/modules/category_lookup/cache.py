@@ -221,10 +221,24 @@ class CategoryCache:
         try:
             with self._transaction() as db:
                 rows = db.execute("SELECT payload FROM category_cache WHERE kind=? AND cache_key=? "
-                                  "AND updated_at >= datetime('now', '-1 day') LIMIT 500",
+                                  "AND updated_at >= datetime('now', '-1 day') LIMIT 501",
                                   (DOUYIN_SKU_CACHE_KIND, category_id)).fetchall()
+            if len(rows) > 500:
+                raise CacheUnavailable()
             values = [json.loads(row[0]) for row in rows]
             return [row["rule"] for row in values if isinstance(row, dict) and isinstance(row.get("rule"), dict)]
+        except (sqlite3.Error, OSError, ValueError, TypeError):
+            raise CacheUnavailable() from None
+
+    def fresh_douyin_sku_rule(self, shop_id: str, category_id: str) -> dict | None:
+        """Never substitute a different shop's definitions for this shop."""
+        try:
+            with self._transaction() as db:
+                row = db.execute("SELECT payload FROM category_cache WHERE kind=? AND shop_id=? AND cache_key=? "
+                                 "AND updated_at >= datetime('now', '-1 day')",
+                                 (DOUYIN_SKU_CACHE_KIND, shop_id, category_id)).fetchone()
+            value = json.loads(row[0]) if row else None
+            return value["rule"] if isinstance(value, dict) and isinstance(value.get("rule"), dict) else None
         except (sqlite3.Error, OSError, ValueError, TypeError):
             raise CacheUnavailable() from None
 

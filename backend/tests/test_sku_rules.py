@@ -242,7 +242,7 @@ def test_auto_precheck_does_not_change_category_and_stops_routing_if_rules_missi
     path = tmp_path / "category.sqlite3"
     service = SimpleNamespace(repository=Repository(), settings=SimpleNamespace(
         sku_rule_precheck_enabled=True, category_cache_file=path))
-    with patch("app.modules.prechecks.service.schema_auto", return_value=SimpleNamespace(attributes=[])):
+    with patch("app.modules.prechecks.service.schema_auto", return_value=SimpleNamespace(attributes=[], shopId="shop1")):
         missing = check_product("manual:12345678", service, None, None)
         assert missing["status"] == "failed"
         assert missing["skuCheck"]["status"] == "unknown"
@@ -259,6 +259,9 @@ def test_auto_precheck_does_not_change_category_and_stops_routing_if_rules_missi
                 "ui_type": "cascader_multi_select", "property_values": [
                     {"cp_id": 4704, "cpv_id": 38314, "value": "均码", "is_leaf": True}]}}], "additions": {}}
         cache.reserve_douyin_sku("1000008509", "manual:12345678", 1)
+        assert cache.put_douyin_sku("other-shop", "1000008509", "manual:12345678", 1, direct)
+        # A different shop's cache is never used as proof for this check.
+        assert check_product("manual:12345678", service, None, None)["status"] == "failed"
         assert cache.put_douyin_sku("shop1", "1000008509", "manual:12345678", 1, direct)
         verified = check_product("manual:12345678", service, None, None)
         assert verified["status"] == "ready" and verified["skuCheck"]["status"] == "verified"
