@@ -49,6 +49,44 @@ def test_real_shape_known_standard_and_custom_are_read_only():
     assert result["dimensions"][1]["values"][0] == {"name": "均码", "status": "standard", "optionId": "38314"}
 
 
+def test_collector_dimension_count_suffix_matches_without_editing_product():
+    product, rule = snapshot(), observed_shape_excerpt()
+    product["specGroups"][0]["name"] = "颜色分类（12）"
+    product["specGroups"][1]["name"] = "尺码大小 (2)"
+    before = deepcopy(product)
+    result, problems, unknown = check_douyin_sku(product, "1000008509", rule)
+    assert product == before
+    assert not problems and not unknown and result["status"] == "verified"
+    assert result["dimensions"][0]["sourceName"] == "颜色分类（12）"
+    assert result["dimensions"][0]["platformName"] == "颜色分类"
+
+
+def test_exact_platform_name_wins_and_unknown_groups_do_not_fake_missing():
+    product, rule = snapshot(), observed_shape_excerpt()
+    product["specGroups"][0]["name"] = "颜色分类（12）"
+    exact = deepcopy(rule["items"][0])
+    exact["required"] = False
+    exact["additions"]["name"] = "颜色分类（12）"
+    rule["items"].append(exact)
+    result, _, _ = check_douyin_sku(product, "1000008509", rule)
+    assert result["dimensions"][0]["platformName"] == "颜色分类（12）"
+
+    product = snapshot()
+    product["specGroups"][0]["name"] = "无法识别的规格"
+    result, problems, unknown = check_douyin_sku(product, "1000008509", observed_shape_excerpt())
+    assert result["status"] == "unknown" and unknown
+    assert not any("缺少抖店必填规格“颜色分类”" in issue for issue in problems)
+
+
+def test_duplicate_source_groups_cannot_both_claim_one_platform_dimension():
+    product = snapshot()
+    duplicate = deepcopy(product["specGroups"][0])
+    duplicate["name"] = "颜色分类（2）"
+    product["specGroups"].append(duplicate)
+    result, problems, unknown = check_douyin_sku(product, "1000008509", observed_shape_excerpt())
+    assert result["status"] == "unknown" and unknown and not problems
+
+
 def test_synthetic_complete_and_incomplete_options_do_not_false_pass():
     rule = observed_shape_excerpt()
     result, invalid, unknown = check_douyin_sku(snapshot("测试无此码"), "1000008509", rule)
