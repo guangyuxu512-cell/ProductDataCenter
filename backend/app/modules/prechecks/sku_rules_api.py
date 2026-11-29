@@ -15,7 +15,7 @@ from app.core.config import get_settings
 from app.core.security.access import require_api_access, require_permission
 from app.core.security.scoped_tokens import Principal
 from app.modules.category_lookup.cache import CacheUnavailable, CategoryCache, SKU_RULE_CACHE_KIND
-from app.modules.category_lookup.api import AutoSchemaBody, SchemaBody, get_central, get_lookup, schema, schema_auto
+from app.modules.category_lookup.api import AutoSchemaBody, SchemaBody, _shops, get_central, get_lookup, schema, schema_auto
 from app.modules.category_lookup.client import DouyinCategoryClient
 from app.modules.central.client import CentralApplicationClient
 from app.modules.products.api import get_service
@@ -84,6 +84,11 @@ def douyin_category_rules(body: DouyinCategoryRequest, response: Response, princ
     response.headers["Cache-Control"] = "no-store"
     if not getattr(lookup.settings, "sku_rule_precheck_enabled", False):
         return {"status": "disabled", "categoryId": body.categoryId}
+    authorized_shops = sorted(str(shop.shop_id) for shop in _shops(central))
+    if body.shopId and str(body.shopId) not in authorized_shops:
+        raise HTTPException(403, "店铺未授权或登录状态不可用")
+    if not authorized_shops:
+        raise HTTPException(503, "没有可用的抖店登录状态")
     try:
         cache = CategoryCache(lookup.settings.category_cache_file)
         with _douyin_locks[hash(body.categoryId) % len(_douyin_locks)]:
@@ -91,7 +96,7 @@ def douyin_category_rules(body: DouyinCategoryRequest, response: Response, princ
                 if body.shopId:
                     value = cache.fresh_douyin_sku_rule(str(body.shopId), body.categoryId)
                     return [value] if value else []
-                return cache.fresh_douyin_sku_rules(body.categoryId)
+                return cache.fresh_douyin_sku_rules(body.categoryId, authorized_shops)
             rows = rules()
             fetched = body.refresh or not rows
             if fetched:

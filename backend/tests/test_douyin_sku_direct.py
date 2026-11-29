@@ -2,6 +2,7 @@
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import patch
+from uuid import UUID
 
 from fastapi.testclient import TestClient
 
@@ -157,7 +158,8 @@ def test_ai_reads_direct_rules_and_cache_miss_fetches_once(tmp_path):
     app.dependency_overrides[require_api_access] = lambda: Principal("test", frozenset({"category.read"}))
     app.dependency_overrides[get_central] = lambda: None
     app.dependency_overrides[get_lookup] = lambda: SimpleNamespace(settings=settings)
-    with patch("app.modules.prechecks.sku_rules_api.schema_auto", side_effect=fetch), TestClient(app) as client:
+    with patch("app.modules.prechecks.sku_rules_api.schema_auto", side_effect=fetch), \
+         patch("app.modules.prechecks.sku_rules_api._shops", return_value=[SimpleNamespace(shop_id="shop-a")]), TestClient(app) as client:
         first = client.post("/api/v1/sku-rules/douyin/category", json={"categoryId": "1000008509"})
         second = client.post("/api/v1/sku-rules/douyin/category", json={"categoryId": "1000008509"})
         assert first.status_code == 200 and first.json()["fromCache"] is False
@@ -180,12 +182,18 @@ def test_ai_request_for_one_shop_never_substitutes_another_shop(tmp_path):
     app.dependency_overrides[require_api_access] = lambda: Principal("test", frozenset({"category.read"}))
     app.dependency_overrides[get_central] = lambda: None
     app.dependency_overrides[get_lookup] = lambda: SimpleNamespace(settings=settings)
-    with patch("app.modules.prechecks.sku_rules_api.schema") as fetch, TestClient(app) as client:
+    shops = [SimpleNamespace(shop_id=UUID(shop_a)), SimpleNamespace(shop_id=UUID(shop_b))]
+    with patch("app.modules.prechecks.sku_rules_api.schema") as fetch, \
+         patch("app.modules.prechecks.sku_rules_api._shops", return_value=shops), TestClient(app) as client:
         present = client.post("/api/v1/sku-rules/douyin/category", json={"categoryId": "1000008509", "shopId": shop_a})
         assert present.json()["status"] == "available" and present.json()["scope"] == "shop"
         assert present.json()["rule"] == rule and fetch.call_count == 0
         missing = client.post("/api/v1/sku-rules/douyin/category", json={"categoryId": "1000008509", "shopId": shop_b})
         assert missing.json()["status"] == "rule_missing" and "rule" not in missing.json()
+        assert fetch.call_count == 1
+        denied = client.post("/api/v1/sku-rules/douyin/category", json={"categoryId": "1000008509",
+            "shopId": "12345678-1234-4234-8234-123456789012"})
+        assert denied.status_code == 403
         assert fetch.call_count == 1
 
 
