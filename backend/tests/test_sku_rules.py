@@ -14,6 +14,7 @@ from app.main import create_application
 from app.modules.category_lookup.cache import CategoryCache
 from app.modules.prechecks.sku_rules_cache import cached_category_rule
 from app.modules.prechecks.service import check_product
+from app.modules.prechecks.listing_readiness import ListingSkuCheck
 from app.modules.products.api import get_service
 
 from app.modules.prechecks.sku_rules import plan_sku_rules, sku_check_result
@@ -63,6 +64,90 @@ def test_incomplete_options_and_absent_rules_are_not_false_rejections_or_passes(
     assert result["dimensions"][1]["values"][0]["status"] == "unknown"
     assert sku_check_result(result, "1000008509")["status"] == "unknown"
     assert sku_check_result(plan_sku_rules(product(), None), "1000008509")["status"] == "unknown"
+
+
+def test_explicit_custom_dimensions_with_no_required_fields_keep_real_sku_data():
+    source = {"specGroups": [{"name": "颜色", "values": [
+        {"id": "red", "name": "红色款", "url": "https://example.test/red.jpg"},
+        {"id": "blue", "name": "蓝色款", "url": ""}]},
+        {"name": "尺码", "values": [{"id": "size", "name": "均码", "url": ""}]}],
+        "skus": [{"specIds": ["red", "size"], "price": "9.90", "stock": 7, "merchantCode": "原编码"},
+                 {"specIds": ["blue", "size"], "price": "12.30", "stock": 4, "merchantCode": ""}]}
+    rule = {"productSpecRule": {"skuStandardization": True, "supportPropertyDiy": True,
+        "requiredSpecDetails": [{"sellPropertyName": "尺码", "required": False, "supportDiy": True,
+                                 "propertyValues": []},
+                                {"sellPropertyName": "颜色规格", "required": False, "supportDiy": True,
+                                 "propertyValues": []}]}}
+    before = deepcopy(source)
+    plan = plan_sku_rules(source, rule)
+    assert source == before and plan["snapshot"] == before
+    assert not plan["issues"] and not plan["unverified"]
+    assert plan["dimensions"][0]["platformName"] == "颜色"
+    assert plan["dimensions"][0]["allowCustom"] is True
+    assert [v["status"] for v in plan["dimensions"][0]["values"]] == ["custom", "custom"]
+    check = sku_check_result(plan, "1000003461")
+    assert check["status"] == "verified"
+    assert ListingSkuCheck.model_validate(check).model_dump() == check
+
+
+def test_empty_optional_field_list_allows_custom_but_missing_rules_do_not():
+    source = {"specGroups": [{"name": "商品规格", "values": [{"id": "v", "name": "单件"}]}],
+              "skus": [{"specIds": ["v"], "price": "10", "stock": 1}]}
+    rule = {"productSpecRule": {"supportPropertyDiy": True, "requiredSpecDetails": []}}
+    result = plan_sku_rules(source, rule)
+    assert not result["unverified"] and not result["issues"]
+    assert sku_check_result(result, "1000001858")["status"] == "verified"
+    del rule["productSpecRule"]["requiredSpecDetails"]
+    assert plan_sku_rules(source, rule)["unverified"]
+    rule["productSpecRule"] = {"supportPropertyDiy": False, "requiredSpecDetails": []}
+    assert plan_sku_rules(source, rule)["unverified"]
+
+
+def test_custom_dimensions_do_not_bypass_required_fields_or_invalid_values():
+    source = {"specGroups": [{"name": "款式", "values": [{"id": "v", "name": "单件"}]}],
+              "skus": [{"specIds": ["v"], "price": "10", "stock": 1}]}
+    rule = {"productSpecRule": {"supportPropertyDiy": True, "requiredSpecDetails": [
+        {"sellPropertyName": "尺码大小", "required": True, "supportDiy": False,
+         "needPagingQueryValue": False, "propertyValues": [{"sellPropertyValueId": "1", "sellPropertyValueName": "均码"}]}]}}
+    assert any("缺少平台必填规格“尺码大小”" in issue for issue in plan_sku_rules(source, rule)["issues"])
+    rule["productSpecRule"]["requiredSpecDetails"] = []
+    source["specGroups"][0]["values"][0]["name"] = "很" * 51
+    assert any("超过平台 50 字" in issue for issue in plan_sku_rules(source, rule)["issues"])
+    source["specGroups"][0]["values"] = [{"id": "1", "name": "红|蓝"}, {"id": "2", "name": "红/蓝"}]
+    assert any("重复规格值" in issue for issue in plan_sku_rules(source, rule)["issues"])
+    source["specGroups"][0]["values"] = [{"id": "1", "name": "红色"}]
+    source["specGroups"].append(deepcopy(source["specGroups"][0]))
+    assert any("多个规格对应" in issue for issue in plan_sku_rules(source, rule)["issues"])
+
+
+def test_listing_api_returns_custom_plan_and_does_not_change_product(tmp_path):
+    snapshot = {**product(), "version": "a" * 64}
+    before = deepcopy(snapshot)
+    group = "12345678-1234-1234-1234-123456789012"
+
+    class Service:
+        def detail(self, product_id, allowed_groups=None):
+            return {"product": {"source_platform": "jushuitan", "group_id": group}}
+
+        def edit_snapshot(self, product_id, allowed_groups=None):
+            return deepcopy(snapshot)
+
+    app = create_application()
+    app.dependency_overrides[require_api_access] = lambda: Principal("trusted", frozenset({"product.update"}))
+    app.dependency_overrides[get_service] = Service
+    cache = CategoryCache(tmp_path / "category.sqlite3")
+    body = {"accountKey": "b" * 64, "shopId": "101", "shopName": "测试店",
+            "categoryId": "1000008509", "productId": "manual:12345678", "expectedVersion": "a" * 64,
+            "rule": {"productSpecRule": {"supportPropertyDiy": True, "skuStandardization": True,
+                                         "requiredSpecDetails": []}}}
+    with patch("app.modules.prechecks.sku_rules_api._cache", return_value=cache), TestClient(app) as client:
+        response = client.post("/api/v1/sku-rules/plan", json=body)
+    assert response.status_code == 200
+    result = response.json()
+    assert result["status"] == "checked" and result["skuCheck"]["status"] == "verified"
+    assert result["plan"]["snapshot"] == before and snapshot == before
+    assert not result["plan"]["issues"] and not result["plan"]["unverified"]
+    assert ListingSkuCheck.model_validate(result["skuCheck"]).model_dump() == result["skuCheck"]
 
 
 def test_complete_restricted_options_and_required_field_are_enforced():

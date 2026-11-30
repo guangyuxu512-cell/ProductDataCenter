@@ -11,7 +11,7 @@ from app.core.security.scoped_tokens import Principal
 from app.main import create_application
 from app.modules.category_lookup.api import get_central, get_lookup
 from app.modules.category_lookup.cache import CategoryCache
-from app.modules.prechecks.douyin_sku_rules import check_douyin_sku, read_douyin_sku_rules
+from app.modules.prechecks.douyin_sku_rules import check_douyin_sku, describe_douyin_sku_rules, read_douyin_sku_rules
 from app.modules.prechecks.worker_schema import read_worker_schema
 
 
@@ -37,6 +37,119 @@ def snapshot(size="均码"):
         "specGroups": [{"name": "颜色分类", "values": [{"id": "a", "name": "自己的颜色"}]},
                        {"name": "尺码大小", "values": [{"id": "b", "name": size}]}],
         "skus": [{"specIds": ["a", "b"], "price": "12"}]}
+
+
+def observed_hat_rule_excerpt():
+    # HuanYu and 水物语 returned the same shape for 服装/服装配饰/帽子
+    # (1000003461): global custom types, an optional select for size, and the
+    # explicit limits below. Only two of its 12 observed size values are kept.
+    return {"required": True, "available": True, "hidden": False,
+        "additions": {"support_diy": True, "spec_limit": 3, "spec_single_limit": 200,
+            "spec_value_limit": 450, "spec_item_len_limit": 64, "spec_value_len_limit": 64},
+        "items": [{"required": False, "available": True, "hidden": False, "additions": {
+            "cp_id": 2989, "name": "尺码", "support_diy": True, "ui_type": "select",
+            "property_values": [{"cp_id": 2989, "cpv_id": 38314, "value": "均码", "is_leaf": True},
+                                {"cp_id": 2989, "cpv_id": 12924, "value": "M", "is_leaf": True}]}}]}
+
+
+def custom_hat_snapshot():
+    return {"category": [{"id": "1000003461", "name": "帽子"}],
+        "specGroups": [{"name": "颜色", "values": [{"id": "red", "name": "红色"},
+                                                     {"id": "blue", "name": "蓝色"}]},
+                       {"name": "款式", "values": [{"id": "style", "name": "带护颈"}]}],
+        "skus": [{"specIds": ["red", "style"], "price": "10"},
+                 {"specIds": ["blue", "style"], "price": "12"}]}
+
+
+def test_real_hat_shape_recognizes_custom_types_without_altering_skus():
+    product, rule = custom_hat_snapshot(), observed_hat_rule_excerpt()
+    before = deepcopy((product, rule))
+    result, invalid, unknown = check_douyin_sku(product, "1000003461", rule)
+    assert (product, rule) == before
+    assert result["status"] == "verified" and not invalid and not unknown
+    assert [dimension["platformName"] for dimension in result["dimensions"]] == ["颜色", "款式"]
+    assert all(dimension["allowCustom"] is True for dimension in result["dimensions"])
+    assert all(value["status"] == "custom" and value["optionId"] is None
+               for dimension in result["dimensions"] for value in dimension["values"])
+
+
+def test_custom_types_require_explicit_permission_and_unambiguous_rules():
+    product, rule = custom_hat_snapshot(), observed_hat_rule_excerpt()
+    for change in ({"support_diy": False}, {"support_diy": None}, {"disable_add": True},
+                   {"spec_value_len_limit": None}):
+        candidate = deepcopy(rule)
+        candidate["additions"].update(change)
+        result, _, unknown = check_douyin_sku(product, "1000003461", candidate)
+        assert result["status"] == "unknown" and unknown
+    candidate = deepcopy(rule)
+    candidate["items"].append({"required": False, "hidden": True, "additions": {
+        "name": "颜色", "ui_type": "select", "support_diy": False}})
+    result, _, unknown = check_douyin_sku(product, "1000003461", candidate)
+    assert result["status"] == "unknown" and unknown
+    candidate = deepcopy(rule)
+    candidate["items"][0]["required"] = True
+    result, invalid, _ = check_douyin_sku(product, "1000003461", candidate)
+    assert result["status"] == "invalid" and any("尺码" in issue for issue in invalid)
+    candidate = deepcopy(rule)
+    candidate["items"][0].pop("required")
+    result, _, unknown = check_douyin_sku(product, "1000003461", candidate)
+    assert result["status"] == "unknown" and unknown
+
+
+def test_custom_type_and_value_limits_match_observed_platform_constraints():
+    product, rule = custom_hat_snapshot(), observed_hat_rule_excerpt()
+    product["specGroups"][0]["values"][0]["name"] = "😀" * 33  # 66 UTF-16 units, limit 64
+    result, invalid, _ = check_douyin_sku(product, "1000003461", rule)
+    assert result["status"] == "invalid" and any("64" in issue for issue in invalid)
+    product = custom_hat_snapshot()
+    rule["additions"]["spec_value_limit"] = 1
+    result, invalid, _ = check_douyin_sku(product, "1000003461", rule)
+    assert result["status"] == "invalid" and any("1" in issue for issue in invalid)
+    product, rule = custom_hat_snapshot(), observed_hat_rule_excerpt()
+    product["specGroups"][0]["values"][1]["name"] = "红色"
+    result, invalid, _ = check_douyin_sku(product, "1000003461", rule)
+    assert result["status"] == "invalid" and any("重复" in issue for issue in invalid)
+
+
+def test_optional_select_uses_real_platform_options_and_custom_setting():
+    product, rule = custom_hat_snapshot(), observed_hat_rule_excerpt()
+    product["specGroups"][1] = {"name": "尺码", "values": [{"id": "s", "name": "均码"}]}
+    result, invalid, unknown = check_douyin_sku(product, "1000003461", rule)
+    assert result["status"] == "verified" and not invalid and not unknown
+    assert result["dimensions"][1]["values"][0]["optionId"] == "38314"
+    # This branch is synthetic: the excerpt above intentionally contains only
+    # two real options and must not imply the live platform has only two.
+    rule["items"][0]["additions"]["support_diy"] = False
+    product["specGroups"][1]["values"][0]["name"] = "无此尺码"
+    result, invalid, unknown = check_douyin_sku(product, "1000003461", rule)
+    assert result["status"] == "invalid" and invalid and not unknown
+
+
+def test_guidance_does_not_claim_unknown_or_disabled_rules_are_allowed():
+    rule = observed_hat_rule_excerpt()
+    rule["disabled"] = "unknown"
+    assert describe_douyin_sku_rules(rule)["customTypeAllowed"] is None
+    rule = observed_hat_rule_excerpt()
+    rule["disabled"] = True
+    assert describe_douyin_sku_rules(rule)["customTypeAllowed"] is False
+    rule = observed_hat_rule_excerpt()
+    rule["items"][0]["disabled"] = "unknown"
+    assert describe_douyin_sku_rules(rule)["dimensions"][0]["enabled"] is None
+    assert describe_douyin_sku_rules(rule)["customTypeCheckable"] is False
+    rule = observed_hat_rule_excerpt()
+    rule["items"][0]["additions"]["property_values"].append(
+        {"cp_id": 2989, "cpv_id": 999, "value": "均码", "is_leaf": True})
+    assert describe_douyin_sku_rules(rule)["dimensions"][0]["optionsComplete"] is False
+
+
+def test_guidance_exposes_large_returned_option_sets_without_truncating():
+    rule = observed_hat_rule_excerpt()
+    rule["items"][0]["additions"]["property_values"] = [
+        {"cp_id": 2989, "cpv_id": number + 1, "value": f"规格{number}", "is_leaf": True}
+        for number in range(1001)]
+    detail = describe_douyin_sku_rules(rule)["dimensions"][0]
+    assert detail["optionsTreeWellFormed"] is True and detail["optionsComplete"] is None
+    assert len(detail["options"]) == 1001
 
 
 def test_real_shape_known_standard_and_custom_are_read_only():
@@ -191,6 +304,7 @@ def test_ai_reads_direct_rules_and_cache_miss_fetches_once(tmp_path):
         calls.append(body.categoryId)
         cache.reserve_douyin_sku(body.categoryId, "lookup:test", len(calls))
         cache.put_douyin_sku("shop-a", body.categoryId, "lookup:test", len(calls), rule)
+        return SimpleNamespace(shopId="shop-a")
 
     app = create_application()
     app.dependency_overrides[require_api_access] = lambda: Principal("test", frozenset({"category.read"}))
@@ -206,6 +320,33 @@ def test_ai_reads_direct_rules_and_cache_miss_fetches_once(tmp_path):
         assert calls == ["1000008509"]
         settings.sku_rule_precheck_enabled = False
         assert client.post("/api/v1/sku-rules/douyin/category", json={"categoryId": "1000008509"}).json()["status"] == "disabled"
+
+
+def test_ai_hat_rule_response_explains_custom_types_and_actual_select_options(tmp_path):
+    path = tmp_path / "category.sqlite3"
+    settings = SimpleNamespace(category_cache_file=path, sku_rule_precheck_enabled=True)
+    cache, rule = CategoryCache(path), observed_hat_rule_excerpt()
+    shop = "12345678-1234-4234-8234-123456789010"
+    cache.reserve_douyin_sku("1000003461", "hat", 1)
+    assert cache.put_douyin_sku(shop, "1000003461", "hat", 1, rule)
+    app = create_application()
+    app.dependency_overrides[require_api_access] = lambda: Principal("test", frozenset({"category.read"}))
+    app.dependency_overrides[get_central] = lambda: None
+    app.dependency_overrides[get_lookup] = lambda: SimpleNamespace(settings=settings)
+    with patch("app.modules.prechecks.sku_rules_api._shops", return_value=[SimpleNamespace(shop_id=UUID(shop))]), TestClient(app) as client:
+        response = client.post("/api/v1/sku-rules/douyin/category", json={"categoryId": "1000003461", "shopId": shop})
+    assert response.status_code == 200
+    data = response.json()
+    assert data["rule"] == rule  # existing callers retain the original complete tree
+    assert data["guidance"]["customTypeAllowed"] is True
+    assert data["guidance"]["customTypeValueMode"] == "text"
+    assert data["guidance"]["customTypeCheckable"] is True
+    assert data["guidance"]["listedTypeRulesTakePrecedence"] is True
+    assert data["guidance"]["limits"]["maxSpecTypes"] == 3
+    dimension = data["guidance"]["dimensions"][0]
+    assert dimension["name"] == "尺码" and dimension["required"] is False
+    assert dimension["allowCustomValues"] is True
+    assert {item["name"]: item["id"] for item in dimension["options"]} == {"均码": "38314", "M": "12924"}
 
 
 def test_ai_request_for_one_shop_never_substitutes_another_shop(tmp_path):
@@ -233,6 +374,61 @@ def test_ai_request_for_one_shop_never_substitutes_another_shop(tmp_path):
             "shopId": "12345678-1234-4234-8234-123456789012"})
         assert denied.status_code == 403
         assert fetch.call_count == 1
+
+
+def test_refresh_without_new_sku_data_cannot_advertise_old_cache_as_latest(tmp_path):
+    path = tmp_path / "category.sqlite3"
+    settings = SimpleNamespace(category_cache_file=path, sku_rule_precheck_enabled=True)
+    cache, rule = CategoryCache(path), observed_hat_rule_excerpt()
+    category = "1000003461"
+    shop = "12345678-1234-4234-8234-123456789010"
+    cache.reserve_douyin_sku(category, "old", 1)
+    assert cache.put_douyin_sku(shop, category, "old", 1, rule)
+    app = create_application()
+    app.dependency_overrides[require_api_access] = lambda: Principal("test", frozenset({"category.read"}))
+    app.dependency_overrides[get_central] = lambda: None
+    app.dependency_overrides[get_lookup] = lambda: SimpleNamespace(settings=settings)
+    shops = [SimpleNamespace(shop_id=UUID(shop))]
+    with patch("app.modules.prechecks.sku_rules_api.schema"), \
+         patch("app.modules.prechecks.sku_rules_api._shops", return_value=shops), TestClient(app) as client:
+        result = client.post("/api/v1/sku-rules/douyin/category", json={
+            "categoryId": category, "shopId": shop, "refresh": True}).json()
+        assert result == {"status": "rule_missing", "categoryId": category}
+        cached = client.post("/api/v1/sku-rules/douyin/category", json={
+            "categoryId": category, "shopId": shop}).json()
+        assert cached["fromCache"] is True and cached["rule"] == rule
+
+    def refreshed(body, response, central, lookup):
+        cache.reserve_douyin_sku(category, "fresh", 1)
+        assert cache.put_douyin_sku(shop, category, "fresh", 1, rule)
+
+    with patch("app.modules.prechecks.sku_rules_api.schema", side_effect=refreshed), \
+         patch("app.modules.prechecks.sku_rules_api._shops", return_value=shops), TestClient(app) as client:
+        result = client.post("/api/v1/sku-rules/douyin/category", json={
+            "categoryId": category, "shopId": shop, "refresh": True}).json()
+        assert result["status"] == "available" and result["fromCache"] is False
+        assert result["rule"] == rule  # an unchanged definition can still be newly fetched
+
+
+def test_auto_refresh_requires_new_rule_from_the_selected_shop(tmp_path):
+    path = tmp_path / "category.sqlite3"
+    settings = SimpleNamespace(category_cache_file=path, sku_rule_precheck_enabled=True)
+    cache, rule = CategoryCache(path), observed_hat_rule_excerpt()
+    category = "1000003461"
+    shop_a = "12345678-1234-4234-8234-123456789010"
+    shop_b = "12345678-1234-4234-8234-123456789011"
+    cache.reserve_douyin_sku(category, "old", 1)
+    assert cache.put_douyin_sku(shop_a, category, "old", 1, rule)
+    app = create_application()
+    app.dependency_overrides[require_api_access] = lambda: Principal("test", frozenset({"category.read"}))
+    app.dependency_overrides[get_central] = lambda: None
+    app.dependency_overrides[get_lookup] = lambda: SimpleNamespace(settings=settings)
+    shops = [SimpleNamespace(shop_id=UUID(shop_a)), SimpleNamespace(shop_id=UUID(shop_b))]
+    with patch("app.modules.prechecks.sku_rules_api.schema_auto", return_value=SimpleNamespace(shopId=UUID(shop_b))), \
+         patch("app.modules.prechecks.sku_rules_api._shops", return_value=shops), TestClient(app) as client:
+        result = client.post("/api/v1/sku-rules/douyin/category", json={
+            "categoryId": category, "refresh": True}).json()
+        assert result == {"status": "rule_missing", "categoryId": category}
 
 
 def test_capability_exposes_sku_check_only_when_enabled_and_precheck_authorized():
