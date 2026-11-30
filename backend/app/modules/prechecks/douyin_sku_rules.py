@@ -6,8 +6,12 @@ contains, or writes, product SKU values, image URLs or shop credentials.
 from __future__ import annotations
 
 import json
+import math
 import re
+from types import SimpleNamespace
 from typing import Any
+
+from app.modules.category_lookup.attribute_values import measure_valid
 
 _ALIASES = {"颜色": "颜色分类", "尺码": "尺码大小"}
 _UNSAFE = re.compile(r"https?://|pdc_[A-Za-z0-9_-]+|Bearer\s+|\b(?:cookie|token|authorization|password)\s*[:=]", re.I)
@@ -58,10 +62,18 @@ def read_douyin_sku_rules(value: Any) -> dict | None:
             addition = row.get("additions")
             if not isinstance(addition, dict):
                 raise ValueError()
-            result["additions"] = fields({k: v for k, v in addition.items() if k != "property_values"},
+            result["additions"] = fields({k: v for k, v in addition.items()
+                                          if k not in {"property_values", "measure_templates"}},
                 {"cp_id", "name", "support_diy", "support_remark", "ui_type", "is_default", "has_measure_templates"})
             if "property_values" in addition:
                 result["additions"]["property_values"] = options(addition["property_values"])
+            if "measure_templates" in addition:
+                # A malformed or unsupported template must not invalidate the
+                # other SKU definitions or turn an unknown measure into a pass.
+                result["additions"]["has_measure_templates"] = True
+                templates = _sku_measure_templates(addition["measure_templates"])
+                if templates is not None:
+                    result["additions"]["measure_templates"] = templates
             return result
 
         result = fields({k: v for k, v in value.items() if k not in {"items", "additions"}},
@@ -92,6 +104,83 @@ def _id(value: Any) -> str | None:
 
 def _text(value: Any) -> str:
     return value.strip() if isinstance(value, str) else ""
+
+
+def _sku_measure_templates(value: Any) -> list[dict] | None:
+    """Keep only an explicitly bounded single-number/unit platform template.
+
+    Other template types remain unknown. In particular, a blank platform data
+    type is not renamed: the real response can supply precise numeric bounds
+    and zero decimal places while leaving that field blank.
+    """
+    if not isinstance(value, list) or len(value) != 1 or not isinstance(value[0], dict):
+        return None
+    template = value[0]
+    if set(template) - {"template_id", "display_name", "value_modules"}:
+        return None
+    template_id, name, modules = _id(template.get("template_id")), template.get("display_name"), template.get("value_modules")
+    if not template_id or not _text(name) or not _scalar(name) or not isinstance(modules, list) or len(modules) != 1:
+        return None
+    module = modules[0]
+    module_keys = {"module_id", "input_type", "validate_rule", "unit_linkage", "unit_options", "value_options",
+                   "prefix", "prefix_id", "suffix", "suffix_id", "extra", "value_required", "required_tips",
+                   "module_shading_words"}
+    if not isinstance(module, dict) or set(module) - module_keys:
+        return None
+    module_id, rule, units = _id(module.get("module_id")), module.get("validate_rule"), module.get("unit_options")
+    if (not module_id or module.get("input_type") != "input" or module.get("value_required") is not True
+            or type(module.get("prefix_id")) is not int or module["prefix_id"] != 0
+            or type(module.get("suffix_id")) is not int or module["suffix_id"] != 0
+            or module.get("extra") != {"unit_rule_type": "不区分单位"}
+            or "unit_linkage" not in module or module["unit_linkage"] not in (None, {})
+            or module.get("value_options") != [] or not isinstance(rule, dict)
+            or set(rule) - {"data_type", "unit_rules", "min", "max", "precision", "time_format"}
+            or rule.get("time_format") != ""
+            or "unit_rules" not in rule or rule["unit_rules"] not in (None, [])
+            or rule.get("data_type") not in ("", "int", "float")
+            or not isinstance(units, list) or not 0 < len(units) <= 100):
+        return None
+    prefix, suffix = module.get("prefix"), module.get("suffix")
+    minimum, maximum, precision = rule.get("min"), rule.get("max"), rule.get("precision")
+    if (not isinstance(prefix, str) or not _scalar(prefix) or not isinstance(suffix, str) or not _scalar(suffix)
+            or any(type(v) not in (int, float) or (type(v) is int and abs(v) > 9007199254740991)
+                   or (type(v) is float and not math.isfinite(v)) for v in (minimum, maximum))
+            or minimum > maximum or type(precision) is not int or not 0 <= precision <= 12
+            or (rule["data_type"] == "" and precision != 0)):
+        return None
+    clean_units, seen_names, seen_ids = [], set(), set()
+    for unit in units:
+        if not isinstance(unit, dict) or set(unit) != {"label", "value"}:
+            return None
+        label, unit_id = unit.get("label"), _id(unit.get("value"))
+        if not _text(label) or not _scalar(label) or not unit_id or label in seen_names or unit_id in seen_ids:
+            return None
+        seen_names.add(label)
+        seen_ids.add(unit_id)
+        clean_units.append({"label": label, "value": unit_id})
+    return [{"template_id": template_id, "display_name": name, "value_modules": [{
+        "module_id": module_id, "input_type": "input", "prefix": prefix, "prefix_id": 0,
+        "suffix": suffix, "suffix_id": 0, "extra": {"unit_rule_type": "不区分单位"},
+        "value_required": True, "unit_linkage": None, "value_options": [], "unit_options": clean_units,
+        "validate_rule": {"data_type": rule["data_type"], "min": minimum, "max": maximum,
+                          "precision": precision, "unit_rules": [], "time_format": ""},
+    }]}]
+
+
+def _sku_measure_check(value: str, templates: Any) -> bool | None:
+    templates = _sku_measure_templates(templates)
+    if templates is None:
+        return None
+    module = templates[0]["value_modules"][0]
+    rule = module["validate_rule"]
+    normalized = SimpleNamespace(modules=[SimpleNamespace(
+        prefix=module["prefix"], suffix=module["suffix"], required=True,
+        units=[SimpleNamespace(label=unit["label"], value=unit["value"]) for unit in module["unit_options"]],
+        dataType=rule["data_type"], minimum=rule["min"], maximum=rule["max"],
+        precision=rule["precision"], unitRules=None,
+    )])
+    # A non-match does not establish that the platform rejected the value.
+    return True if measure_valid(value, [normalized]) is True else None
 
 
 def _spec_name(value: Any, *, strip_count: bool = False) -> str:
@@ -205,7 +294,7 @@ def describe_douyin_sku_rules(value: Any) -> dict | None:
         field_flags_valid = all(field.get(key) is None or type(field[key]) is bool
                                 for key in ("disabled", "available", "hidden"))
         tree_well_formed = complete and all(len(ids) == 1 for ids in options.values())
-        dimensions.append({"name": _text(data.get("name")), "platformId": platform_id,
+        dimension = {"name": _text(data.get("name")), "platformId": platform_id,
                            "required": field.get("required") if type(field.get("required")) is bool else None,
                            "enabled": field.get("disabled") is not True if field_flags_valid else None,
                            "uiType": data.get("ui_type"), "allowCustomValues": allow_custom,
@@ -215,7 +304,18 @@ def describe_douyin_sku_rules(value: Any) -> dict | None:
                            "optionsTreeWellFormed": tree_well_formed,
                            "optionsComplete": None if tree_well_formed else False,
                            "options": [{"id": option_id, "name": name} for name, ids in options.items()
-                                       for option_id in sorted(ids, key=int)]})
+                                       for option_id in sorted(ids, key=int)]}
+        templates = _sku_measure_templates(data.get("measure_templates"))
+        if templates is not None:
+            template, module = templates[0], templates[0]["value_modules"][0]
+            numeric = module["validate_rule"]
+            dimension["measureTemplates"] = [{"id": template["template_id"], "name": template["display_name"],
+                "modules": [{"id": module["module_id"], "inputType": module["input_type"],
+                    "dataType": numeric["data_type"], "minimum": numeric["min"], "maximum": numeric["max"],
+                    "precision": numeric["precision"], "required": module["value_required"],
+                    "prefix": module["prefix"], "suffix": module["suffix"],
+                    "unitRuleType": module["extra"]["unit_rule_type"], "units": module["unit_options"]}]}]
+        dimensions.append(dimension)
     custom_types = _custom_type_allowed(rule)
     return {"customTypeAllowed": custom_types,
             "customTypeValueMode": "text" if custom_types is True else None,
@@ -282,9 +382,17 @@ def check_douyin_sku(snapshot: dict, category_id: str, rules: Any) -> tuple[dict
         if field:
             matched.add(id(field))
         options, complete, unavailable = _options(addition.get("property_values"), platform_id)
-        known_ui = is_custom_type or (field is not None and field.get("disabled") is not True
+        ui_type = addition.get("ui_type")
+        multiselect_flags = (ui_type != "multi_select" or (field is not None
+            and field.get("available") is True and field.get("hidden") is False and field.get("disabled") is False
+            and type(field.get("required")) is bool))
+        known_ui = is_custom_type or (field is not None and field.get("disabled") is not True and multiselect_flags
                     and all(field.get(key) is None or type(field[key]) is bool for key in ("disabled", "available", "hidden"))
-                    and addition.get("ui_type") in {"cascader_multi_select", "select", "text"})
+                    and ui_type in {"cascader_multi_select", "multi_select", "select", "text"})
+        measure_templates = (addition.get("measure_templates") if field is not None
+            and field.get("available") is True and field.get("hidden") is False and field.get("disabled") is False
+            and type(field.get("required")) is bool and support is True and addition.get("ui_type") == "measure"
+            else None)
         if addition.get("has_measure_templates"):
             complete, allow = False, None
         item = {"sourceName": name, "platformName": platform_name, "platformId": platform_id,
@@ -315,6 +423,9 @@ def check_douyin_sku(snapshot: dict, category_id: str, rules: Any) -> tuple[dict
                 status, option_id = "invalid", None
             elif is_custom_type and value_length is None:
                 status, option_id = "unknown", None
+            elif (measure_templates is not None and addition.get("has_measure_templates")
+                  and _sku_measure_check(value, measure_templates) is True):
+                status, option_id = "measure", None
             elif not known_ui or value in unavailable or addition.get("has_measure_templates"):
                 status, option_id = "unknown", None
             elif option_id:
