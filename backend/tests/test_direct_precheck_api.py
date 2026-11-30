@@ -201,8 +201,9 @@ def test_product_result_uses_product_queue_without_center_task_lookup(tmp_path, 
     assert calls == []
 
 
-@pytest.mark.parametrize("include_sku", [True, False])
-def test_direct_product_delivery_runs_sku_check_without_cross_shop_fallback(tmp_path, monkeypatch, include_sku):
+@pytest.mark.parametrize("sku_case", ["standard", "missing", "custom_types"])
+def test_direct_product_delivery_runs_sku_check_without_cross_shop_fallback(tmp_path, monkeypatch, sku_case):
+    include_sku = sku_case != "missing"
     client, _, headers, _, _, device = setup(tmp_path, monkeypatch)
     settings = direct_api.get_settings().model_copy(update={"sku_rule_precheck_enabled": True})
     monkeypatch.setattr(direct_api, "get_settings", lambda: settings)
@@ -228,6 +229,20 @@ def test_direct_product_delivery_runs_sku_check_without_cross_shop_fallback(tmp_
               "sourceAttributes": [], "targetCategory": [], "targetAttributes": []}
     snapshot = {"category": [{"id": category_id}],
                 "specGroups": [{"name": "Size", "values": [{"id": "own", "name": "M"}]}]}
+    if sku_case == "custom_types":
+        # Direct Worker delivery must retain the latest platform rules for
+        # custom specification types, not just standard SKU options.
+        rule = {"required": True, "available": True, "hidden": False,
+                "additions": {"support_diy": True, "spec_limit": 3, "spec_single_limit": 200,
+                    "spec_value_limit": 450, "spec_item_len_limit": 64, "spec_value_len_limit": 64},
+                "items": [{"required": False, "available": True, "hidden": False,
+                    "additions": {"cp_id": 2989, "name": "尺码", "support_diy": True,
+                        "ui_type": "select", "property_values": [
+                            {"cp_id": 2989, "cpv_id": 38314, "value": "均码", "is_leaf": True}]}}]}
+        snapshot = {"category": [{"id": category_id}],
+                    "specGroups": [{"name": "颜色", "values": [{"id": "red", "name": "红色"}]},
+                                   {"name": "款式", "values": [{"id": "style", "name": "带护颈"}]}],
+                    "skus": [{"specIds": ["red", "style"], "price": "10"}]}
     repository = Mock(detail=Mock(return_value=detail), edit_snapshot=Mock(return_value=snapshot))
     runner = object.__new__(PrecheckRunner)
     runner.service = SimpleNamespace(settings=settings, repository=repository)
@@ -267,5 +282,8 @@ def test_direct_product_delivery_runs_sku_check_without_cross_shop_fallback(tmp_
     assert runner.queue.complete.call_count == 1
     saved = runner.queue.complete.call_args.args[1]
     assert saved["skuCheck"]["status"] == ("verified" if include_sku else "unknown")
+    if sku_case == "custom_types":
+        assert [item["platformName"] for item in saved["skuCheck"]["dimensions"]] == ["颜色", "款式"]
+        assert all(item["allowCustom"] is True for item in saved["skuCheck"]["dimensions"])
     shop_id = str(uuid5(NAMESPACE_URL, "ecommerce-worker:douyin:123"))
     assert cache.fresh_douyin_sku_rule(shop_id, category_id) == (rule if include_sku else None)
