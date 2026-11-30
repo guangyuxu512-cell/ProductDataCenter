@@ -5,6 +5,7 @@
 - 商品库正式 API 运行镜像 `product-data-center-api:ae94467-sku-measure-validated`，后端源代码为 `ae94467c043a200802326d33105ac3bb03bbe66e`；网页保持原已部署版本。该后端已通过主分支 CI、正式数据的隔离恢复和公网接口核验。
 - 自动化 2 号当前已核实加载抖店预检能力 `2.0.5`；SKU 数值／单位模板的设备回传仍在验证，尚不能把模板端到端识别当成已完成。未上报能力版本的设备不计为已更新。
 - 两家店 52 个已有类目完成实时规格规则核对，其中一次 502 单独重试成功；40 件历史误报已重检，商品、SKU、RPA 包和分组未改。此结果不能代表所有店铺和类目。
+- 已发现部分平台 SKU 表单声明依赖品牌等条件；当前规则缓存只按店铺和类目区分，尚不能证明其他品牌或销售条件下使用同一规则是正确的。遇到此类条件需核对实际平台结果，不能把当前 `verified` 当成所有条件均已校验。
 - `POST /api/v1/listing-readiness/query` 需要 `product.read`，反馈写入 `/reports` 需要 `product.update`；均受商品分组范围限制。凭据只能通过安全方式提供，不写入手册或日志。
 
 本文给处理商品的 AI 使用，覆盖读取、编辑、预检、图片、分组和处理状态。上架软件的多店随机上架不属于这条处理流程。示例中的 ID 和版本均为演示值，实际调用时必须换成接口读到的值。
@@ -146,6 +147,8 @@ AI 处理状态不是随意 PATCH 一个 `status` 字段，而是通过领取和
 先用商品编辑快照读取已保存类目的最后一级 ID、版本、`specGroups` 和 `skus`；通过 `POST /api/v1/category-lookup/tree`、请求 `{"parentId":"0"}`，可从 `shops[].id` 选择授权店铺；属性表自动查询返回的 `shopId` 也标明实际店铺。查询 SKU 规则时将实际字符串类目 ID、授权店铺 UUID 和可选的 `refresh: true` 传给上述接口。返回 `available` 时，`guidance.dimensions[].options` 中每项 `{id,name}` 是平台返回的选项，`allowCustomValues` 表示该类型的自定义能力；不要将候选规格、其他店铺规则或原商品包中的值冒充当前店铺的平台选项。
 
 对平台明确返回且受支持的数值单位控件，`guidance.dimensions[].measureTemplates[].modules[]` 包含模板与模块 ID、`dataType`、`minimum`、`maximum`、`precision` 和 `units`（每项有平台单位 `label`、`value`）。`dataType` 为空时按平台原值保留，不能自行改成整数或小数。字段缺失、模板不受支持、设备尚未回传或规则不完整时必须保持未确认，不能编造范围或单位。商品已有 `skuCheck.dimensions[].values[].status: "measure"` 只表示该商品的值已按当前明确模板核对，并不是可选值全集。
+
+已确认部分抖店响应在规格规则上声明品牌、预售类型等动态依赖。目前商品库按店铺和类目缓存 SKU 规则，查询时未带入商品保存的品牌，也未按这些依赖划分缓存；不同依赖条件是否改变规则尚未全面验证。对于依赖品牌或销售条件的类目，请核对实际平台响应与商品当前条件，不能从一个品牌、类目或店铺的验证结果推断其他情况。
 
 旧上架软件流程的 `POST /api/v1/sku-rules/category` 是共享缓存查询，`available`、`rule_missing`、`inconsistent` 分别表示已有一致缓存、缓存缺失或缓存不一致；规则按店铺和类目隔离，缓存保留 24 小时。`/api/v1/sku-rules/plan` 是目标店的临时匹配计划，校验商品版本和类目但不写商品；回传共享规则需 `category.rules_write`。它们不是商品库自身抖店预检的必要步骤。
 
