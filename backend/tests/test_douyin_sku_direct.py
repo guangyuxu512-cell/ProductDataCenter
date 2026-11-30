@@ -61,6 +61,44 @@ def custom_hat_snapshot():
                  {"specIds": ["blue", "style"], "price": "12"}]}
 
 
+def observed_empty_custom_rule_projection():
+    # The real category response had no items or candidates, value=[], and
+    # explicit custom-type limits. The device must omit value from the shared
+    # projection and normalize absent items to an empty list.
+    return {"required": True, "available": True, "hidden": False, "disabled": False,
+        "items": [], "additions": {"support_diy": True, "spec_limit": 3, "spec_single_limit": 200,
+            "spec_value_limit": 450, "spec_item_len_limit": 64, "spec_value_len_limit": 64}}
+
+
+def test_empty_custom_type_projection_checks_multiple_product_shapes_without_editing():
+    rule = observed_empty_custom_rule_projection()
+    for name, count in (("颜色分类", 14), ("规格", 6)):
+        product = {"specGroups": [{"name": name, "values": [
+            {"id": f"local-{n}", "name": f"测试规格{n}"} for n in range(count)]}]}
+        before = deepcopy((product, rule))
+        result, invalid, unknown = check_douyin_sku(product, "1000010088", rule)
+        assert (product, rule) == before
+        assert result["status"] == "verified" and not invalid and not unknown
+        assert result["dimensions"][0]["allowCustom"] is True
+        assert len(result["dimensions"][0]["values"]) == count
+        assert all(v["status"] == "custom" and v["optionId"] is None for v in result["dimensions"][0]["values"])
+    guidance = describe_douyin_sku_rules(rule)
+    assert guidance["customTypeAllowed"] is True and guidance["customTypeCheckable"] is True
+    assert guidance["dimensions"] == []  # no platform options were invented
+
+
+def test_empty_custom_type_projection_never_infers_missing_permission_or_limits():
+    product = {"specGroups": [{"name": "规格", "values": [{"name": "样例"}]}]}
+    for key, value in (("support_diy", False), ("support_diy", None),
+                       ("spec_limit", None), ("spec_value_len_limit", None)):
+        rule = observed_empty_custom_rule_projection()
+        rule["additions"][key] = value
+        result, invalid, unknown = check_douyin_sku(product, "1000010088", rule)
+        assert result["status"] == "unknown" and unknown and not invalid
+    result, invalid, unknown = check_douyin_sku(product, "1000010088", None)
+    assert result["status"] == "unknown" and unknown and not invalid
+
+
 def test_real_hat_shape_recognizes_custom_types_without_altering_skus():
     product, rule = custom_hat_snapshot(), observed_hat_rule_excerpt()
     before = deepcopy((product, rule))
