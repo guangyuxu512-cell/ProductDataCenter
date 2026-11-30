@@ -297,6 +297,11 @@ def plan_sku_rules(snapshot: dict, product_rule: dict | None) -> dict:
         issues.append(f"SKU 数量 {len(snapshot['skus'])} 个，平台最多允许 {max_rows} 个")
     if restricted and not fields:
         unverified.append("平台未返回可用的标准规格字段")
+    # 聚水潭明确允许自定义规格类型、且没有必填标准类型时，其表单允许
+    # 保留不在可选字段列表里的规格；字段列表为空也不代表规则缺失。
+    free_custom = (rule.get("supportPropertyDiy") is True and
+                   isinstance(rule.get("requiredSpecDetails"), list) and len(fields) == len(raw_fields) and
+                   all(field.get("required") is False for field in fields))
     adapted = []
     for index, group in enumerate(groups):
         source = _name(group.get("name"))
@@ -314,6 +319,28 @@ def plan_sku_rules(snapshot: dict, product_rule: dict | None) -> dict:
         if len(matches) != 1:
             if len(matches) > 1:
                 unverified.append(f"规格“{source}”对应了多个平台字段")
+            elif free_custom and source:
+                if source in used:
+                    issues.append(f"多个规格对应平台字段“{source}”")
+                    adapted.append(group)
+                    continue
+                used.add(source)
+                dimension.update(platformName=source, required=False, allowCustom=True)
+                seen_values = set()
+                for item in dimension["values"]:
+                    label = item["name"]
+                    if not label:
+                        item["status"] = "invalid"
+                        issues.append(f"“{source}”有未填写的规格值")
+                    elif len(label) > 50:
+                        item["status"] = "invalid"
+                        issues.append(f"规格“{source}”的值超过平台 50 字限制")
+                    elif label in seen_values:
+                        item["status"] = "invalid"
+                        issues.append(f"规格“{source}”转换后出现重复规格值")
+                    else:
+                        item["status"] = "custom"
+                        seen_values.add(label)
             elif restricted and fields:
                 issues.append(f"规格“{source}”无法对应平台标准字段")
             else:
