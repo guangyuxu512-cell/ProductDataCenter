@@ -61,6 +61,147 @@ def custom_hat_snapshot():
                  {"specIds": ["blue", "style"], "price": "12"}]}
 
 
+def observed_empty_custom_rule_projection():
+    # The real category response had no items or candidates, value=[], and
+    # explicit custom-type limits. The device must omit value from the shared
+    # projection and normalize absent items to an empty list.
+    return {"required": True, "available": True, "hidden": False, "disabled": False,
+        "items": [], "additions": {"support_diy": True, "spec_limit": 3, "spec_single_limit": 200,
+            "spec_value_limit": 450, "spec_item_len_limit": 64, "spec_value_len_limit": 64}}
+
+
+def observed_measure_sku_rule_excerpt():
+    # Two authorized shops returned this control and template structure for
+    # category 1000004722. Only two of the 12 real color options are included;
+    # the product snapshot used below is synthetic.
+    return {"required": True, "available": True, "hidden": False, "disabled": False,
+        "additions": {"support_diy": True, "spec_limit": 3, "spec_single_limit": 200,
+            "spec_value_limit": 450, "spec_item_len_limit": 64, "spec_value_len_limit": 64},
+        "items": [
+            {"required": True, "available": True, "hidden": False, "disabled": False, "additions": {
+                "cp_id": 2752, "name": "颜色分类", "support_diy": True, "ui_type": "multi_select",
+                "property_values": [{"cp_id": 2752, "cpv_id": 195474, "value": "透明色", "is_leaf": True},
+                                    {"cp_id": 2752, "cpv_id": 5518, "value": "红色", "is_leaf": True}]}},
+            {"required": True, "available": True, "hidden": False, "disabled": False, "additions": {
+                "cp_id": 1359, "name": "件数", "support_diy": True, "ui_type": "measure",
+                "has_measure_templates": True, "measure_templates": [{"template_id": 609, "display_name": "件数",
+                    "value_modules": [{"module_id": 1318, "input_type": "input", "prefix": "", "prefix_id": 0,
+                        "suffix": "", "suffix_id": 0, "extra": {"unit_rule_type": "不区分单位"},
+                        "unit_linkage": None, "value_options": [], "value_required": True,
+                        "unit_options": [{"label": "个", "value": 23}, {"label": "只", "value": 28},
+                                         {"label": "片", "value": 112}, {"label": "瓶", "value": 118},
+                                         {"label": "对", "value": 208}],
+                        "validate_rule": {"data_type": "", "min": 1, "max": 1000, "precision": 0,
+                                          "unit_rules": [], "time_format": ""}}]}]}}]}
+
+
+def test_real_multiselect_and_measure_template_check_without_changing_product():
+    rule = observed_measure_sku_rule_excerpt()
+    product = {"specGroups": [{"name": "颜色分类", "values": [{"id": "a", "name": "红色"},
+                                                               {"id": "b", "name": "测试自定义颜色"}]},
+                              {"name": "件数", "values": [{"id": "c", "name": "1个"},
+                                                         {"id": "d", "name": "2个"},
+                                                         {"id": "e", "name": "3个"}]}]}
+    before = deepcopy((product, rule))
+    result, invalid, unknown = check_douyin_sku(product, "1000004722", rule)
+    assert (product, rule) == before
+    assert result["status"] == "verified" and not invalid and not unknown
+    assert [item["status"] for item in result["dimensions"][0]["values"]] == ["standard", "custom"]
+    assert [item["status"] for item in result["dimensions"][1]["values"]] == ["measure"] * 3
+    guidance = describe_douyin_sku_rules(rule)
+    template = guidance["dimensions"][1]["measureTemplates"][0]
+    module = template["modules"][0]
+    assert (template["id"], module["id"], module["dataType"]) == ("609", "1318", "")
+    assert (module["minimum"], module["maximum"], module["precision"]) == (1, 1000, 0)
+    assert module["unitRuleType"] == "不区分单位"
+    assert {"label": "个", "value": "23"} in module["units"]
+
+
+def test_measure_values_never_pass_without_explicit_supported_template_and_bounds():
+    product = {"specGroups": [{"name": "颜色分类", "values": [{"id": "a", "name": "测试色"}]},
+                              {"name": "件数", "values": [{"id": "b", "name": "1个"}]}]}
+    for change in ("legacy", "linkage", "unit_rules", "missing_max", "missing_precision", "blank_fraction",
+                   "unknown_unit", "out_of_range", "fraction", "missing_field_flag", "unknown_extra", "time_format"):
+        rule = observed_measure_sku_rule_excerpt()
+        field = rule["items"][1]
+        module = field["additions"]["measure_templates"][0]["value_modules"][0]
+        if change == "legacy":
+            del field["additions"]["measure_templates"]
+        elif change == "linkage":
+            module["unit_linkage"] = {"present": True}
+        elif change == "unit_rules":
+            module["validate_rule"]["unit_rules"] = [{"present": True}]
+        elif change == "missing_max":
+            del module["validate_rule"]["max"]
+        elif change == "missing_precision":
+            del module["validate_rule"]["precision"]
+        elif change == "blank_fraction":
+            module["validate_rule"]["precision"] = 1
+        elif change == "missing_field_flag":
+            del field["disabled"]
+        elif change == "unknown_extra":
+            module["extra"]["unknown_restriction"] = True
+        elif change == "time_format":
+            module["validate_rule"]["time_format"] = "yyyy-MM-dd"
+        draft = deepcopy(product)
+        if change == "unknown_unit":
+            draft["specGroups"][1]["values"][0]["name"] = "1盒"
+        elif change == "out_of_range":
+            draft["specGroups"][1]["values"][0]["name"] = "1001个"
+        elif change == "fraction":
+            draft["specGroups"][1]["values"][0]["name"] = "1.5个"
+        result, invalid, unknown = check_douyin_sku(draft, "1000004722", rule)
+        assert result["status"] == "unknown" and not invalid and unknown, change
+
+
+def test_multiselect_never_infers_custom_permission_and_unsafe_templates_are_omitted():
+    rule = observed_measure_sku_rule_excerpt()
+    del rule["items"][0]["additions"]["support_diy"]
+    product = {"specGroups": [{"name": "颜色分类", "values": [{"name": "没有确认的颜色"}]},
+                              {"name": "件数", "values": [{"name": "1个"}]}]}
+    result, _, unknown = check_douyin_sku(product, "1000004722", rule)
+    assert result["status"] == "unknown" and unknown
+    rule = observed_measure_sku_rule_excerpt()
+    del rule["items"][0]["available"]
+    result, _, unknown = check_douyin_sku(product, "1000004722", rule)
+    assert result["status"] == "unknown" and unknown
+    rule["items"][1]["additions"]["measure_templates"][0]["value_modules"][0]["unit_options"].append(
+        {"label": "https://invalid.example", "value": 999})
+    clean = read_douyin_sku_rules(rule)
+    assert clean is not None
+    assert clean["items"][1]["additions"]["has_measure_templates"] is True
+    assert "measure_templates" not in clean["items"][1]["additions"]
+
+
+def test_empty_custom_type_projection_checks_multiple_product_shapes_without_editing():
+    rule = observed_empty_custom_rule_projection()
+    for name, count in (("颜色分类", 14), ("规格", 6)):
+        product = {"specGroups": [{"name": name, "values": [
+            {"id": f"local-{n}", "name": f"测试规格{n}"} for n in range(count)]}]}
+        before = deepcopy((product, rule))
+        result, invalid, unknown = check_douyin_sku(product, "1000010088", rule)
+        assert (product, rule) == before
+        assert result["status"] == "verified" and not invalid and not unknown
+        assert result["dimensions"][0]["allowCustom"] is True
+        assert len(result["dimensions"][0]["values"]) == count
+        assert all(v["status"] == "custom" and v["optionId"] is None for v in result["dimensions"][0]["values"])
+    guidance = describe_douyin_sku_rules(rule)
+    assert guidance["customTypeAllowed"] is True and guidance["customTypeCheckable"] is True
+    assert guidance["dimensions"] == []  # no platform options were invented
+
+
+def test_empty_custom_type_projection_never_infers_missing_permission_or_limits():
+    product = {"specGroups": [{"name": "规格", "values": [{"name": "样例"}]}]}
+    for key, value in (("support_diy", False), ("support_diy", None),
+                       ("spec_limit", None), ("spec_value_len_limit", None)):
+        rule = observed_empty_custom_rule_projection()
+        rule["additions"][key] = value
+        result, invalid, unknown = check_douyin_sku(product, "1000010088", rule)
+        assert result["status"] == "unknown" and unknown and not invalid
+    result, invalid, unknown = check_douyin_sku(product, "1000010088", None)
+    assert result["status"] == "unknown" and unknown and not invalid
+
+
 def test_real_hat_shape_recognizes_custom_types_without_altering_skus():
     product, rule = custom_hat_snapshot(), observed_hat_rule_excerpt()
     before = deepcopy((product, rule))
@@ -347,6 +488,31 @@ def test_ai_hat_rule_response_explains_custom_types_and_actual_select_options(tm
     assert dimension["name"] == "尺码" and dimension["required"] is False
     assert dimension["allowCustomValues"] is True
     assert {item["name"]: item["id"] for item in dimension["options"]} == {"均码": "38314", "M": "12924"}
+
+
+def test_ai_reads_platform_measure_template_from_existing_shop_cache(tmp_path):
+    path = tmp_path / "category.sqlite3"
+    settings = SimpleNamespace(category_cache_file=path, sku_rule_precheck_enabled=True)
+    cache = CategoryCache(path)
+    shop, category = "12345678-1234-4234-8234-123456789010", "1000004722"
+    rule = read_douyin_sku_rules(observed_measure_sku_rule_excerpt())
+    cache.reserve_douyin_sku(category, "measure", 1)
+    assert cache.put_douyin_sku(shop, category, "measure", 1, rule)
+    app = create_application()
+    app.dependency_overrides[require_api_access] = lambda: Principal("test", frozenset({"category.read"}))
+    app.dependency_overrides[get_central] = lambda: None
+    app.dependency_overrides[get_lookup] = lambda: SimpleNamespace(settings=settings)
+    with patch("app.modules.prechecks.sku_rules_api._shops", return_value=[SimpleNamespace(shop_id=UUID(shop))]), TestClient(app) as client:
+        response = client.post("/api/v1/sku-rules/douyin/category", json={"categoryId": category, "shopId": shop})
+    assert response.status_code == 200
+    data = response.json()
+    assert data["status"] == "available" and data["fromCache"] is True
+    dimensions = {item["name"]: item for item in data["guidance"]["dimensions"]}
+    assert dimensions["颜色分类"]["allowCustomValues"] is True
+    module = dimensions["件数"]["measureTemplates"][0]["modules"][0]
+    assert (module["id"], module["minimum"], module["maximum"], module["precision"]) == ("1318", 1, 1000, 0)
+    assert {"label": "个", "value": "23"} in module["units"]
+    assert "1个" not in response.text  # rules never carry a product's selected value
 
 
 def test_ai_request_for_one_shop_never_substitutes_another_shop(tmp_path):
