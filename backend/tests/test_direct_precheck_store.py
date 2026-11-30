@@ -251,6 +251,23 @@ def test_temporarily_unavailable_session_can_retry_without_new_snapshot(tmp_path
     assert resumed["task_id"] == task_id
 
 
+def test_signer_outage_retries_same_task_and_shop_after_delay(tmp_path):
+    now = [1000.0]
+    store = DirectTaskStore(tmp_path / "cache.sqlite3", clock=lambda: now[0])
+    device = str(uuid4())
+    entry = shop(device, "123")
+    task_id = enqueue(store, 1)
+    first = store.claim(device_id=device, credential_hash="a" * 64, shops=[entry])
+    assert store.finish(task_id, device_id=device, credential_hash="a" * 64, attempt=first["attempt"],
+                        digest="b" * 64, retry_kind="signer",
+                        apply_result=lambda _: pytest.fail("temporary signing failure finalized"))
+    assert store.claim(device_id=device, credential_hash="a" * 64, shops=[entry]) is None
+    now[0] += 16
+    resumed = store.claim(device_id=device, credential_hash="a" * 64, shops=[entry])
+    assert resumed["task_id"] == task_id and resumed["platform_shop_id"] == "123"
+    assert resumed["attempt"] == first["attempt"] + 1
+
+
 def test_concurrent_claims_never_duplicate_a_task_or_exceed_capacity(tmp_path):
     store = DirectTaskStore(tmp_path / "cache.sqlite3")
     devices = [str(uuid4()) for _ in range(5)]
