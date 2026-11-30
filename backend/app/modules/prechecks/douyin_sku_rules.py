@@ -135,6 +135,95 @@ def _options(values: Any, expected_id: str | None) -> tuple[dict[str, set[str]],
     return result, complete, unavailable
 
 
+def _custom_type_allowed(rule: dict) -> bool | None:
+    """Interpret the global type switch separately from per-value controls."""
+    if any(rule.get(key) is not None and type(rule[key]) is not bool for key in ("disabled", "available", "hidden")):
+        return None
+    if rule.get("disabled") is True or rule.get("available") is False or rule.get("hidden") is True:
+        return False
+    additions = rule.get("additions") or {}
+    support, disabled = additions.get("support_diy"), additions.get("disable_add")
+    if type(support) is not bool or (disabled is not None and type(disabled) is not bool):
+        return None
+    return support and not disabled
+
+
+def _custom_type_limits(rule: dict) -> dict[str, int] | None:
+    # For free-form types, validate the same explicit limits as the platform
+    # form. Missing or malformed limits cannot establish a successful check.
+    additions = rule.get("additions") or {}
+    keys = ("spec_limit", "spec_single_limit", "spec_value_limit",
+            "spec_item_len_limit", "spec_value_len_limit")
+    values = {key: additions.get(key) for key in keys}
+    if _custom_type_allowed(rule) is not True or any(type(value) is not int or value < 1 for value in values.values()):
+        return None
+    fields = [*rule["items"], *additions.get("spec_candidate_rules", [])]
+    if any(field.get(key) is not None and type(field[key]) is not bool
+           for field in fields for key in ("disabled", "available", "hidden")):
+        return None
+    if any(type(field.get("required")) is not bool for field in rule["items"]
+           if field.get("hidden") is not True and field.get("available") is not False):
+        return None
+    if any(type(field.get("required")) is not bool or field["required"] is True
+           for field in additions.get("spec_candidate_rules", [])
+           if field.get("hidden") is not True and field.get("available") is not False):
+        return None
+    return values
+
+
+def _js_length(value: str) -> int | None:
+    try:
+        return len(value.encode("utf-16-le")) // 2
+    except UnicodeEncodeError:
+        return None
+
+
+def describe_douyin_sku_rules(value: Any) -> dict | None:
+    """Expose the rule meaning and actual options to AI without product data."""
+    rule = read_douyin_sku_rules(value)
+    if rule is None:
+        return None
+    additions = rule["additions"]
+    limits = {"maxSpecTypes": additions.get("spec_limit"),
+              "maxValuesPerType": additions.get("spec_single_limit"),
+              "maxSkuCombinations": additions.get("spec_value_limit"),
+              "maxTypeNameLength": additions.get("spec_item_len_limit"),
+              "maxValueNameLength": additions.get("spec_value_len_limit")}
+    limits = {key: value if type(value) is int and value > 0 else None for key, value in limits.items()}
+    fields = [*rule["items"], *additions.get("spec_candidate_rules", [])]
+    dimensions = []
+    for field in fields:
+        if field.get("hidden") is True or field.get("available") is False:
+            continue
+        data = field["additions"]
+        platform_id = _id(data.get("cp_id"))
+        options, complete, _ = _options(data.get("property_values"), platform_id)
+        custom = data.get("support_diy")
+        allow_custom = custom if type(custom) is bool else None
+        if allow_custom is None and custom is None and data.get("ui_type") in {"select", "cascader_multi_select"}:
+            allow_custom = False
+        field_flags_valid = all(field.get(key) is None or type(field[key]) is bool
+                                for key in ("disabled", "available", "hidden"))
+        tree_well_formed = complete and all(len(ids) == 1 for ids in options.values())
+        dimensions.append({"name": _text(data.get("name")), "platformId": platform_id,
+                           "required": field.get("required") if type(field.get("required")) is bool else None,
+                           "enabled": field.get("disabled") is not True if field_flags_valid else None,
+                           "uiType": data.get("ui_type"), "allowCustomValues": allow_custom,
+                           # A complete-looking tree is not proof that the
+                           # platform returned all pages. Its projection has no
+                           # completeness marker; expose only what we know.
+                           "optionsTreeWellFormed": tree_well_formed,
+                           "optionsComplete": None if tree_well_formed else False,
+                           "options": [{"id": option_id, "name": name} for name, ids in options.items()
+                                       for option_id in sorted(ids, key=int)]})
+    custom_types = _custom_type_allowed(rule)
+    return {"customTypeAllowed": custom_types,
+            "customTypeValueMode": "text" if custom_types is True else None,
+            "customTypeCheckable": _custom_type_limits(rule) is not None,
+            "listedTypeRulesTakePrecedence": True,
+            "limits": limits, "dimensions": dimensions}
+
+
 def check_douyin_sku(snapshot: dict, category_id: str, rules: Any) -> tuple[dict, list[str], list[str]]:
     """Return evidence and problems without changing the source product."""
     empty = {"schemaVersion": 1, "categoryId": category_id, "status": "unknown", "dimensions": []}
@@ -144,12 +233,14 @@ def check_douyin_sku(snapshot: dict, category_id: str, rules: Any) -> tuple[dict
             or not isinstance(snapshot, dict)
             or not isinstance(snapshot.get("specGroups"), list)):
         return empty, [], ["抖店未返回可识别的 SKU 规则"]
-    fields = [row for row in rule["items"] if row.get("hidden") is not True and row.get("available") is not False]
-    fields += [row for row in rule["additions"].get("spec_candidate_rules", [])
-               if row.get("hidden") is not True and row.get("available") is not False]
+    all_fields = [*rule["items"], *rule["additions"].get("spec_candidate_rules", [])]
+    fields = [row for row in all_fields if row.get("hidden") is not True and row.get("available") is not False]
+    hidden_fields = [row for row in all_fields if row.get("hidden") is True or row.get("available") is False]
     groups = snapshot["specGroups"]
     dimensions, invalid, unknown, matched = [], [], [], set()
     unmatched_group = False
+    custom_limits = _custom_type_limits(rule)
+    custom_types_seen, custom_names = False, set()
     if not groups:
         return empty, [], ["商品没有可核对的规格"]
     for group in groups:
@@ -168,28 +259,47 @@ def check_douyin_sku(snapshot: dict, category_id: str, rules: Any) -> tuple[dict
         field = candidates[0] if len(candidates) == 1 else None
         if field is not None and id(field) in matched:
             field = None
-        if field is None:
+        # A disabled/hidden or ambiguous standard field must never be silently
+        # treated as a new custom type.
+        hidden_match = any(_spec_name(item["additions"].get("name")) in {
+            canonical, _spec_name(name, strip_count=True)} for item in hidden_fields)
+        # A product snapshot does not carry the platform's is_default marker;
+        # do not infer that a possible default group is an ordinary custom type.
+        is_custom_type = (field is None and not candidates and not hidden_match and name != "默认"
+                          and custom_limits is not None)
+        if field is None and not is_custom_type:
             unmatched_group = True
         addition = field["additions"] if field else {}
-        platform_name = _text(addition.get("name")) or None
+        platform_name = name if is_custom_type else _text(addition.get("name")) or None
         platform_id = _id(addition.get("cp_id"))
-        required = field.get("required") if field and type(field.get("required")) is bool else None
+        required = False if is_custom_type else field.get("required") if field and type(field.get("required")) is bool else None
         support = addition.get("support_diy")
-        allow = support if type(support) is bool else None
-        # The actual cascader component reads an absent support_diy as false;
-        # no such inference is made for other control types.
-        if allow is None and addition.get("ui_type") == "cascader_multi_select":
+        allow = True if is_custom_type else support if type(support) is bool else None
+        # The actual select/cascader component requires a platform option when
+        # support_diy is absent; no inference is made for other control types.
+        if allow is None and support is None and addition.get("ui_type") in {"select", "cascader_multi_select"}:
             allow = False
         if field:
             matched.add(id(field))
         options, complete, unavailable = _options(addition.get("property_values"), platform_id)
-        known_ui = (field is not None and field.get("disabled") is not True
+        known_ui = is_custom_type or (field is not None and field.get("disabled") is not True
                     and all(field.get(key) is None or type(field[key]) is bool for key in ("disabled", "available", "hidden"))
-                    and addition.get("ui_type") in {"cascader_multi_select", "text"})
+                    and addition.get("ui_type") in {"cascader_multi_select", "select", "text"})
         if addition.get("has_measure_templates"):
             complete, allow = False, None
         item = {"sourceName": name, "platformName": platform_name, "platformId": platform_id,
                 "required": required, "allowCustom": allow, "values": []}
+        if is_custom_type:
+            custom_types_seen = True
+            if name in custom_names:
+                invalid.append(f"规格类型“{name}”重复")
+            custom_names.add(name)
+            name_length = _js_length(name)
+            if name_length is None:
+                unknown.append(f"规格类型“{name}”无法计算长度")
+            elif name_length > custom_limits["spec_item_len_limit"]:
+                invalid.append(f"规格类型“{name}”超过平台 {custom_limits['spec_item_len_limit']} 字限制")
+        seen_values = set()
         if not values:
             unknown.append(f"{name}没有规格值")
         for entry in values:
@@ -199,7 +309,13 @@ def check_douyin_sku(snapshot: dict, category_id: str, rules: Any) -> tuple[dict
                 continue
             matches = options.get(value, set())
             option_id = next(iter(matches)) if len(matches) == 1 else None
-            if not known_ui or value in unavailable or addition.get("has_measure_templates"):
+            value_length = _js_length(value) if is_custom_type else None
+            if is_custom_type and (value in seen_values or
+                                   (value_length is not None and value_length > custom_limits["spec_value_len_limit"])):
+                status, option_id = "invalid", None
+            elif is_custom_type and value_length is None:
+                status, option_id = "unknown", None
+            elif not known_ui or value in unavailable or addition.get("has_measure_templates"):
                 status, option_id = "unknown", None
             elif option_id:
                 status = "standard"
@@ -212,11 +328,30 @@ def check_douyin_sku(snapshot: dict, category_id: str, rules: Any) -> tuple[dict
             else:
                 status = "unknown"
             item["values"].append({"name": value, "status": status, "optionId": option_id})
+            seen_values.add(value)
             if status == "invalid":
-                invalid.append(f"{name}“{value}”不在抖店允许的规格选项中")
+                if is_custom_type and value_length is not None and value_length > custom_limits["spec_value_len_limit"]:
+                    invalid.append(f"{name}“{value}”超过平台 {custom_limits['spec_value_len_limit']} 字限制")
+                elif is_custom_type:
+                    invalid.append(f"{name}“{value}”规格值重复")
+                else:
+                    invalid.append(f"{name}“{value}”不在抖店允许的规格选项中")
             elif status == "unknown":
                 unknown.append(f"{name}“{value}”的抖店规则未确认")
         dimensions.append(item)
+    if custom_types_seen:
+        if len(groups) > custom_limits["spec_limit"]:
+            invalid.append(f"规格类型超过平台 {custom_limits['spec_limit']} 项限制")
+        combinations = 1
+        for group in groups:
+            values = group.get("values") if isinstance(group, dict) else None
+            if not isinstance(values, list) or not values:
+                continue
+            if len(values) > custom_limits["spec_single_limit"]:
+                invalid.append(f"规格“{_text(group.get('name'))}”超过平台 {custom_limits['spec_single_limit']} 个规格值限制")
+            combinations *= len(values)
+        if combinations > custom_limits["spec_value_limit"]:
+            invalid.append(f"SKU 组合超过平台 {custom_limits['spec_value_limit']} 个限制")
     for field in rule["items"]:
         if field.get("required") is True and field.get("hidden") is not True and field.get("available") is not False and id(field) not in matched:
             name = _text(field["additions"].get("name"))

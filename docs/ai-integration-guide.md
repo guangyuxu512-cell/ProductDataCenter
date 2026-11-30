@@ -132,7 +132,9 @@ AI 处理状态不是随意 PATCH 一个 `status` 字段，而是通过领取和
 
 该结果只记录商品当前使用的规格值及其匹配结果，不是全部可选规格清单；平台返回分页、缺少选项或规则时不会编造候选。始终按目标 `shopId`、商品版本和 `stale` 判断，不能将其他店铺的检查结果当成当前店铺的通过结果。
 
-商品库直接读取抖店 SKU 定义的候选接口、缓存与启用条件见 [抖店 SKU 预检](douyin-sku-precheck-20261130.md)；原上架转换计划的历史接口见 [商品库集中检查 SKU 规格](sku-rules-centralized-20261129.md)。候选上线前 SKU 自动预检开关仍关闭，普通预检通过不代表 SKU 规则已检查。规则未取得不能判为通过；检查不会改写商品类目或 SKU。
+商品库读取抖店 SKU 定义的接口、缓存与启用条件见 [抖店 SKU 预检](douyin-sku-precheck-20261130.md)；原上架转换计划的历史接口见 [商品库集中检查 SKU 规格](sku-rules-centralized-20261129.md)。SKU 自动预检的实际开关以 `GET /api/v1/capabilities` 的 `skuRulePrecheck` 为准；历史 `ready` 结果缺少 `skuCheck` 时不代表 SKU 规则已检查。规则未取得不能判为通过；检查不会改写商品类目或 SKU。
+
+`POST /api/v1/sku-rules/douyin/category` 需要 `category.read`，传真实字符串 `categoryId`，推荐同时传已授权的店铺 UUID `shopId`。成功响应的 `rule` 保留收到的规格定义，`guidance` 将自定义规格类型、各已列出类型的真实选项、是否允许自定义值和平台限制分别列出。特别注意：`customTypeAllowed: true` 表示允许按商品实际情况使用自定义类型，不意味着平台会给每一种颜色或款式提供固定列表；已经列出的类型仍以其自身规则为准。`optionsComplete` 为 `null` 或 `false` 时不能断定未列出的选项一定无效；`customTypeCheckable: false` 或规则缺失时不能断言通过。显式 `refresh: true` 没有取得新的 SKU 规则时返回 `rule_missing`，不会把旧缓存冒充最新。修改需要先读当前编辑快照、保留 SKU 与图片价格的对应关系，并在保存后重新预检。
 
 确认类目需在商品编辑 PATCH 中提交完整的 `category` 路径数组，元素为平台真实返回的 `{ "id": "字符串ID", "name": "中文名" }`；不是提交 `categoryId` 或 `categoryConfirmed`。属性按真实 ID 提交 `attributes`，多选属性的 `values` 必须包含该属性要保留的全部值；规则、格式和示例见[商品编辑说明](ai-product-edit-api.md)。
 
