@@ -60,7 +60,6 @@ def main():
         (credentials / "api_token").write_text(token)
         (credentials / "rpa_token").write_text(rpa_token)
         (credentials / "central_token").write_text(central_token)
-        (credentials / "signer_token").write_text(secrets.token_urlsafe(32))
         hashed = command("openssl", "passwd", "-6", "-stdin", stdin=web_password + "\n")
         (credentials / "htpasswd").write_text("reviewer:" + hashed + "\n")
         with socket.socket() as sock:
@@ -80,8 +79,7 @@ def main():
                    PRODUCT_API_IMAGE=f"product-data-center-api:{run}",
                    PRODUCT_WEB_IMAGE=f"product-data-center-web:{run}", LOCAL_API_PORT=str(local_api_port),
                    CENTRAL_APPLICATION_BASE_URL="https://control-center.invalid",
-                   CENTRAL_APPLICATION_TOKEN_FILE=str(credentials / "central_token"),
-                   PRODUCT_SIGNER_API_KEY_FILE=str(credentials / "signer_token"))
+                   CENTRAL_APPLICATION_TOKEN_FILE=str(credentials / "central_token"))
         def compose(*args, **kwargs):
             return command("docker", "compose", "-p", run, "-f", str(ROOT / "deploy/compose.yaml"),
                            "-f", str(ROOT / "deploy/compose.rpa.yaml"), *args, env=env, **kwargs)

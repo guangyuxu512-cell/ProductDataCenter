@@ -1,5 +1,5 @@
 # Optional overlay, applied only after the central API and its grant are ready.
-# It does not change the product DB, RPA credential, web service, or signer.
+# It does not change the product DB, RPA credentialor web service.
 services:
   product-api:
     environment:
