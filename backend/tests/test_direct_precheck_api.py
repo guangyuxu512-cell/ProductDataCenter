@@ -73,7 +73,7 @@ def test_signer_outage_requeues_without_marking_session_invalid(tmp_path, monkey
     assert client.post("/api/v1/direct-precheck-worker/claim", headers=headers).status_code == 204
 
 
-def test_claim_sign_renew_and_result_are_direct(tmp_path, monkeypatch):
+def test_claim_renew_and_result_are_direct(tmp_path, monkeypatch):
     client, task_id, headers, calls, received, device = setup(tmp_path, monkeypatch)
     claimed = client.post("/api/v1/direct-precheck-worker/claim", headers=headers)
     assert claimed.status_code == 200
@@ -81,9 +81,6 @@ def test_claim_sign_renew_and_result_are_direct(tmp_path, monkeypatch):
     assert task["task_id"] == task_id and task["result_delivery"] == "product_direct"
     headers["X-Precheck-Attempt"] = str(task["direct_attempt"])
     calls.clear()
-    signed = client.post(f"/api/v1/direct-precheck-worker/{task_id}/sign", headers=headers,
-                         json={"user_agent": "Mozilla/5.0 synthetic", "ms_token": "synthetic"})
-    assert signed.status_code == 200 and "a_bogus=" in signed.json()["url"]
     assert client.post(f"/api/v1/direct-precheck-worker/{task_id}/renew", headers=headers).status_code == 200
     terminal = {"status": "success", "result": {"kind": "douyin.category_schema", "category_id": "123",
         "device_id": str(device), "local_shop_id": "local", "platform_shop_id": "123", "items": [],
@@ -93,7 +90,7 @@ def test_claim_sign_renew_and_result_are_direct(tmp_path, monkeypatch):
     assert result.status_code == 200 and result.json()["accepted"] is True
     assert client.post(f"/api/v1/direct-precheck-worker/{task_id}/result", headers=headers, content=body).status_code == 200
     assert len(received) == 1
-    assert calls == []  # signing, renewal and result do not call the center
+    assert calls == []  # renewal and result do not call the center
 
 
 def test_direct_claim_rejects_missing_or_unapproved_device_credential(tmp_path, monkeypatch):
@@ -117,8 +114,6 @@ def test_existing_assignment_rejects_a_different_device_credential(tmp_path, mon
     headers["X-Precheck-Attempt"] = str(task["direct_attempt"])
     headers["Authorization"] = "Bearer ccw_" + "y" * 64
     assert client.post(f"/api/v1/direct-precheck-worker/{task_id}/renew", headers=headers).status_code == 409
-    assert client.post(f"/api/v1/direct-precheck-worker/{task_id}/sign", headers=headers,
-                       json={"user_agent": "synthetic"}).status_code == 409
     terminal = {"status": "failed", "result": None, "error_code": "FIXTURE", "error_message": "fixture"}
     assert client.post(f"/api/v1/direct-precheck-worker/{task_id}/result", headers=headers,
                        json=terminal).status_code == 409
@@ -152,13 +147,13 @@ def test_explicit_shop_lookup_preserves_session_expired_result(tmp_path, monkeyp
     assert len(received) == 1 and received[0][2].error_code == "SHOP_SESSION_EXPIRED"
 
 
-def test_cookie_in_sign_request_is_rejected_without_echo(tmp_path, monkeypatch):
+def test_retired_sign_endpoint_is_not_exposed(tmp_path, monkeypatch):
     client, task_id, headers, _, _, _ = setup(tmp_path, monkeypatch)
     task = client.post("/api/v1/direct-precheck-worker/claim", headers=headers).json()
     headers["X-Precheck-Attempt"] = str(task["direct_attempt"])
     response = client.post(f"/api/v1/direct-precheck-worker/{task_id}/sign", headers=headers,
                            json={"user_agent": "synthetic", "cookie": "synthetic-private-cookie"})
-    assert response.status_code == 422
+    assert response.status_code == 404
     assert "synthetic-private-cookie" not in response.text
 
 
@@ -183,8 +178,6 @@ def test_draining_stops_claims_and_disabling_still_accepts_leased_results(tmp_pa
     headers["X-Precheck-Attempt"] = str(task["direct_attempt"])
     monkeypatch.setattr(direct_api, "get_settings", lambda: settings.model_copy(update={"direct_worker_precheck_enabled": False}))
     assert client.post("/api/v1/direct-precheck-worker/claim", headers=headers).status_code == 404
-    assert client.post(f"/api/v1/direct-precheck-worker/{task_id}/sign", headers=headers,
-                       json={"user_agent": "synthetic"}).status_code == 200
     terminal = {"status": "success", "result": {"kind": "douyin.category_schema", "category_id": "123",
         "device_id": str(device), "local_shop_id": "local", "platform_shop_id": "123", "items": [],
         "http_status": 200, "platform_code": 0}, "error_code": None, "error_message": None}

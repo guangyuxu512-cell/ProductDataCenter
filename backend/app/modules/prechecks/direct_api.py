@@ -18,7 +18,6 @@ from app.core.config import get_settings
 from app.core.database.session import get_database_engine
 from app.modules.central.client import CentralApplicationClient, CentralConnectionError
 from app.modules.category_lookup.worker_lookup import receive_lookup_result
-from .direct_signing import SigningFields, sign_task
 from .direct_store import DirectTaskConflict, DirectTaskStore, DirectTaskUnavailable
 from .queue import PrecheckQueue
 from .runner import PrecheckRunner
@@ -154,28 +153,6 @@ async def _body(request: Request, limit: int) -> bytes:
         if len(data) > limit:
             raise HTTPException(413, "请求过大")
     return bytes(data)
-
-
-@router.post("/{task_id}/sign")
-async def sign(task_id: UUID, request: Request, response: Response, authorization: str | None = Header(default=None),
-               device: str | None = Header(default=None, alias="X-Device-ID"),
-               attempt: str | None = Header(default=None, alias="X-Precheck-Attempt")):
-    settings = _enabled()
-    device_id, _, digest = _identity(authorization, device)
-    try:
-        fields = SigningFields.model_validate_json(await _body(request, 16384))
-    except (ValueError, ValidationError):
-        raise HTTPException(422, "签名参数无效") from None
-    try:
-        task = await run_in_threadpool(DirectTaskStore(settings.category_cache_file).current,
-            str(task_id), device_id=str(device_id), credential_hash=digest, attempt=_attempt(attempt))
-        result = await run_in_threadpool(sign_task, task, fields)
-    except DirectTaskConflict:
-        raise HTTPException(409, "任务已失效") from None
-    except (DirectTaskUnavailable, ValueError, KeyError):
-        raise HTTPException(503, "签名暂不可用") from None
-    response.headers["Cache-Control"] = "no-store"
-    return result
 
 
 def _validate_result(task: dict, terminal: WorkerDelivery):
