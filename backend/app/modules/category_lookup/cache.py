@@ -1,4 +1,9 @@
-"""Persistent category definitions only; never store cookies or product values."""
+"""Private runtime cache for category data and short-lived precheck metadata.
+
+Never persist cookies or full Session contents. Product task metadata uses a
+separate namespace; titles and image URLs are removed after completion, and
+the idempotency receipt is retained temporarily for safe delivery retries.
+"""
 from __future__ import annotations
 
 import json

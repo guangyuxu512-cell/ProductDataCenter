@@ -42,6 +42,15 @@ def test_interactive_category_result_is_returned_directly_without_central_sessio
     assert CategoryCache(settings.category_cache_file).take_worker_result(str(task_id)) is None
 
 
+def test_interactive_legacy_lookup_waits_for_direct_tasks_during_rollback(tmp_path, monkeypatch):
+    from app.modules.prechecks.direct_store import DirectTaskStore
+    settings = Settings(_env_file=None, category_cache_file=tmp_path / "categories.sqlite3", worker_precheck_enabled=True)
+    monkeypatch.setattr(DirectTaskStore, "has_active_assignments", lambda self: True)
+    monkeypatch.setattr(worker_lookup, "CentralApplicationClient", lambda _: pytest.fail("premature legacy dispatch"))
+    with pytest.raises(worker_lookup.LookupError, match="worker_unavailable"):
+        worker_lookup.lookup(settings, operation="tree", category_id="0", title="商品", shop_id=None, timeout=0.01)
+
+
 def test_wrong_worker_or_unknown_result_field_is_rejected(tmp_path):
     settings = Settings(_env_file=None, category_cache_file=tmp_path / "categories.sqlite3")
     context = SimpleNamespace(task_id=uuid4(), device_id=uuid4(), category_id="0", operation="tree",

@@ -56,7 +56,12 @@ class Settings(BaseSettings):
     sku_rule_precheck_enabled: bool = False
     # Category lookup and automatic prechecks use authorized Workers.
     worker_precheck_enabled: bool = False
-    # A separate persistent NAS cache; never stores Sessions or product data.
+    # Opt-in only after the direct execution clients and old queue are ready.
+    direct_worker_precheck_enabled: bool = False
+    # Stop new direct claims while allowing leased work to finish and report.
+    direct_worker_precheck_drain: bool = False
+    # Existing private persistent cache; direct prechecks temporarily retain
+    # task metadata here. It never stores cookies or full Sessions.
     category_cache_file: Path | None = None
 
     @field_validator("central_application_enabled", mode="before")
