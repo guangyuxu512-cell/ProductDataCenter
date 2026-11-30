@@ -14,12 +14,13 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from app.core.config import get_settings
 from app.core.security.access import require_api_access, require_permission
 from app.core.security.scoped_tokens import Principal
-from app.modules.category_lookup.cache import CacheUnavailable, CategoryCache, SKU_RULE_CACHE_KIND
+from app.modules.category_lookup.cache import CacheUnavailable, CategoryCache, DOUYIN_SKU_CACHE_KIND, SKU_RULE_CACHE_KIND
 from app.modules.category_lookup.api import AutoSchemaBody, SchemaBody, _shops, get_central, get_lookup, schema, schema_auto
 from app.modules.category_lookup.client import DouyinCategoryClient
 from app.modules.central.client import CentralApplicationClient
 from app.modules.products.api import get_service
 from app.modules.products.service import ProductService
+from .douyin_sku_rules import describe_douyin_sku_rules
 from .sku_rules import plan_sku_rules, sanitize_product_rule, sku_check_result
 from .sku_rules_cache import MAX_AGE_SECONDS, choose_cached_rule, fresh_rule
 
@@ -101,22 +102,39 @@ def douyin_category_rules(body: DouyinCategoryRequest, response: Response, princ
             fetched = body.refresh or not rows
             if fetched:
                 # Reuse the same authorized shop and platform request as the
-                # attributes form; its delivery writes the SKU definitions.
+                # attributes form; its delivery writes the SKU definitions. An
+                # attribute response can succeed without SKU rules, so only
+                # call this a refresh if the selected shop's SKU generation
+                # actually advanced. Keep an older cache entry for normal reads.
+                before = {shop: cache.get(DOUYIN_SKU_CACHE_KIND, shop, body.categoryId)
+                          for shop in authorized_shops}
                 if body.shopId:
                     schema(SchemaBody(shopId=body.shopId, categoryId=body.categoryId, title=body.title, refresh=True),
                            response, central, lookup)
+                    fetched_shop = str(body.shopId)
                 else:
-                    schema_auto(AutoSchemaBody(categoryId=body.categoryId, title=body.title, refresh=True),
-                                response, central, lookup)
+                    result = schema_auto(AutoSchemaBody(categoryId=body.categoryId, title=body.title, refresh=True),
+                                         response, central, lookup)
+                    fetched_shop = str(result.shopId)
+                old = before.get(fetched_shop)
+                new = cache.get(DOUYIN_SKU_CACHE_KIND, fetched_shop, body.categoryId)
+                old_generation = old.get("generation", 0) if isinstance(old, dict) else 0
+                new_generation = new.get("generation", 0) if isinstance(new, dict) else 0
+                if (fetched_shop not in before or type(old_generation) is not int
+                        or type(new_generation) is not int or new_generation <= old_generation):
+                    return {"status": "rule_missing", "categoryId": body.categoryId}
                 rows = rules()
             if not rows:
                 return {"status": "rule_missing", "categoryId": body.categoryId}
             signatures = {json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":")) for row in rows}
             if len(signatures) != 1:
                 return {"status": "inconsistent", "categoryId": body.categoryId}
+            guidance = describe_douyin_sku_rules(rows[0])
+            if guidance is None:
+                return {"status": "rule_missing", "categoryId": body.categoryId}
             return {"status": "available", "categoryId": body.categoryId, "source": "douyin",
                     "fromCache": not fetched, "scope": "shop" if body.shopId else "cached_consensus",
-                    "shopId": str(body.shopId) if body.shopId else None, "rule": rows[0]}
+                    "shopId": str(body.shopId) if body.shopId else None, "rule": rows[0], "guidance": guidance}
     except CacheUnavailable:
         raise HTTPException(503, "规格规则缓存暂不可用") from None
 
