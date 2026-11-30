@@ -97,7 +97,12 @@ def _claim(device: UUID, token: str, digest: str):
                              attempt=task["attempt"], digest="0" * 64, apply_result=lambda _: False)
                 continue
         values = dict(task["params"])
-        values.pop("full_category_tree", None)
+        # The executing device must construct the same tree query before it
+        # asks the independent signer; older devices safely ignore this field.
+        if task["operation"] == "tree":
+            values["full_category_tree"] = bool(values.get("full_category_tree", False))
+        else:
+            values.pop("full_category_tree", None)
         values.pop("require_schema_metadata", None)
         values.pop("require_schema_hints", None)
         values.pop("require_schema_unit_rules", None)
@@ -211,6 +216,10 @@ def _receive(task_id: UUID, device: UUID, credential_hash: str, attempt: int, bo
                 retry = "session"
             elif terminal.error_code == result.get("safe_error_code") == "RPA_SESSION_UNAVAILABLE":
                 retry = "unavailable"
+        if (terminal.status == "failed" and terminal.error_code == "SIGNER_UNAVAILABLE"
+                and result.get("error_stage") == "signer"
+                and result.get("safe_error_code") == "SIGNER_UNAVAILABLE"):
+            retry = "signer"
         if (terminal.status == "failed" and terminal.error_code == "PLATFORM_BUSINESS_REJECTED"
                 and result.get("error_stage") == "platform"
                 and result.get("safe_error_code") == "PLATFORM_BUSINESS_REJECTED"

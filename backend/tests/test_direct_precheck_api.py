@@ -15,7 +15,7 @@ from app.modules.prechecks.runner import PrecheckRunner
 from app.modules.prechecks import direct_api
 
 
-def setup(tmp_path, monkeypatch, *, requested_shop=False):
+def setup(tmp_path, monkeypatch, *, requested_shop=False, operation="schema", params=None):
     settings = Settings(_env_file=None, worker_precheck_enabled=True, direct_worker_precheck_enabled=True,
                         auto_precheck_enabled=True, category_cache_file=tmp_path / "cache.sqlite3")
     device = uuid4()
@@ -41,10 +41,36 @@ def setup(tmp_path, monkeypatch, *, requested_shop=False):
     monkeypatch.setattr(direct_api, "receive_lookup_result", lambda *args: received.append(args))
     product_id = "lookup:" + uuid4().hex
     task_id = DirectTaskStore(settings.category_cache_file).enqueue(
-        product_id=product_id, revision=1, operation="schema", params={"category_id": "123", "title": "fixture"},
+        product_id=product_id, revision=1, operation=operation,
+        params=params or {"category_id": "123", "title": "fixture"},
         requested_shop=str(shop_id) if requested_shop else None)
     headers = {"Authorization": "Bearer " + token, "X-Device-ID": str(device)}
     return TestClient(create_application()), task_id, headers, calls, received, device
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_tree_claim_keeps_the_exact_tree_scope(tmp_path, monkeypatch, full):
+    client, task_id, headers, *_ = setup(tmp_path, monkeypatch, operation="tree",
+        params={"category_id": "123", "title": "fixture", "full_category_tree": full})
+    response = client.post("/api/v1/direct-precheck-worker/claim", headers=headers)
+    assert response.status_code == 200
+    assert response.json()["task_id"] == task_id
+    assert response.json()["input"]["operation"] == "tree"
+    assert response.json()["input"]["full_category_tree"] is full
+
+
+def test_signer_outage_requeues_without_marking_session_invalid(tmp_path, monkeypatch):
+    client, task_id, headers, _, received, device = setup(tmp_path, monkeypatch)
+    task = client.post("/api/v1/direct-precheck-worker/claim", headers=headers).json()
+    headers["X-Precheck-Attempt"] = str(task["direct_attempt"])
+    terminal = {"status": "failed", "error_code": "SIGNER_UNAVAILABLE", "error_message": "暂不可用",
+                "result": {"kind": "douyin.category_schema", "category_id": "123", "device_id": str(device),
+                           "local_shop_id": "local", "platform_shop_id": "123", "http_status": None,
+                           "platform_code": None, "error_stage": "signer", "safe_error_code": "SIGNER_UNAVAILABLE"}}
+    response = client.post(f"/api/v1/direct-precheck-worker/{task_id}/result", headers=headers, json=terminal)
+    assert response.status_code == 200 and response.json()["accepted"] is True
+    assert not received
+    assert client.post("/api/v1/direct-precheck-worker/claim", headers=headers).status_code == 204
 
 
 def test_claim_sign_renew_and_result_are_direct(tmp_path, monkeypatch):

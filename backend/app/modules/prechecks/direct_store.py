@@ -348,7 +348,7 @@ class DirectTaskStore:
         task_id, device_id = str(UUID(task_id)), str(UUID(device_id))
         if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
             raise ValueError("invalid result digest")
-        if retry_kind not in (None, "session", "unavailable", "platform"):
+        if retry_kind not in (None, "session", "unavailable", "platform", "signer"):
             raise ValueError("invalid retry kind")
         nonce = str(uuid4())
         with self._transaction() as db:
@@ -370,7 +370,7 @@ class DirectTaskStore:
                     raise DirectTaskConflict("result differs from accepted receipt")
                 return task["accepted"]
             can_retry = task.get("expires_at") is None or task["expires_at"] > self.clock()
-            if can_retry and (retry_kind in {"session", "unavailable"} or (retry_kind == "platform"
+            if can_retry and (retry_kind in {"session", "unavailable", "signer"} or (retry_kind == "platform"
                     and not task.get("requested_shop") and len(set(task.get("avoid_platform_shops", []))) < 2)):
                 if retry_kind == "platform":
                     task["avoid_platform_shops"] = sorted(set(task.get("avoid_platform_shops", [])) | {task["platform_shop_id"]})
@@ -379,10 +379,14 @@ class DirectTaskStore:
                     snapshot = [device_id, task["local_shop_id"], task["platform_shop_id"], task.get("session_revision")]
                     if snapshot not in snapshots:
                         snapshots.append(snapshot)
-                else:
+                elif retry_kind == "unavailable":
                     recent = [value for value in task.get("unavailable_until", []) if value[3] > self.clock()]
                     recent.append([device_id, task["local_shop_id"], task["platform_shop_id"], self.clock() + 60])
                     task["unavailable_until"] = recent
+                else:
+                    # Signing failed before any platform call. Retry the same
+                    # task after a delay without excluding the shop/session.
+                    task["not_before"] = self.clock() + 15
                 self._put(db, RECEIPT, task_id, str(attempt), {"device_id": device_id,
                           "credential_hash": credential_hash, "digest": digest, "accepted": True})
                 for key in ("device_id", "local_shop_id", "platform_shop_id", "session_revision", "credential_hash", "lease_until"):
