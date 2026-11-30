@@ -14,7 +14,7 @@ class DirectPrecheckClient(CentralApplicationClient):
     def submit_worker_precheck(self, claim, category_id, title, *, delivery="central", operation="schema",
                                image_url=None, shop_id=None, full_category_tree=False,
                                require_schema_metadata=False, require_schema_hints=False,
-                               require_schema_unit_rules=False, retry=None):
+                               require_schema_unit_rules=False, retry=None, expires_at=None):
         if delivery != "product":
             raise CentralConnectionError("invalid_configuration")
         values = {"category_id": category_id, "title": title,
@@ -27,7 +27,8 @@ class DirectPrecheckClient(CentralApplicationClient):
         try:
             task_id = self.store.enqueue(product_id=claim["product_id"], revision=claim["revision"],
                                          operation=operation, params=values,
-                                         requested_shop=str(shop_id) if shop_id is not None else None)
+                                         requested_shop=str(shop_id) if shop_id is not None else None,
+                                         expires_at=expires_at)
         except DirectTaskConflict:
             raise CentralConnectionError("idempotency_conflict") from None
         except (DirectTaskUnavailable, ValueError, KeyError):

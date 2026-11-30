@@ -131,8 +131,11 @@ def lookup(settings, *, operation: str, category_id: str, title: str,
         except CacheUnavailable:
             pass
     try:
+        direct_deadline = ({"expires_at": time.time() + max(0, deadline - time.monotonic())}
+                           if settings.direct_worker_precheck_enabled else {})
         ticket = central.submit_worker_precheck(claim, category_id, title, delivery="product",
                                                 operation=operation, image_url=image_url, shop_id=shop_id,
+                                                **direct_deadline,
                                                 **({"full_category_tree": True} if operation == "tree" else
                                                    {"require_schema_metadata": True, "require_schema_hints": True,
                                                     "require_schema_unit_rules": True}

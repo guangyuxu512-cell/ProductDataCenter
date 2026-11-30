@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import re
 import sqlite3
 import time
@@ -158,7 +159,7 @@ class DirectTaskStore:
         db.execute("DELETE FROM category_cache WHERE kind=? AND shop_id=? AND cache_key=?", (kind, shop, key))
 
     def enqueue(self, *, product_id: str, revision: int, operation: str, params: dict,
-                requested_shop: str | None = None) -> str:
+                requested_shop: str | None = None, expires_at: float | None = None) -> str:
         if (not isinstance(product_id, str) or not 1 <= len(product_id) <= 128
                 or type(revision) is not int or revision < 1
                 or operation not in {"schema", "tree", "search", "predict"}
@@ -170,6 +171,11 @@ class DirectTaskStore:
         _validate_input(operation, params)
         definition = {"product_id": product_id, "revision": revision, "operation": operation,
                       "params": params, "requested_shop": requested_shop}
+        if expires_at is not None:
+            if (not re.fullmatch(r"lookup:[0-9a-f]{32}", product_id)
+                    or type(expires_at) not in (int, float) or not math.isfinite(expires_at)):
+                raise ValueError("invalid lookup deadline")
+            definition["expires_at"] = expires_at
         digest = hashlib.sha256(_json(definition).encode("utf-8")).hexdigest()
         with self._transaction() as db:
             existing = self._get(db, IDENTITY, product_id, str(revision))
@@ -186,6 +192,14 @@ class DirectTaskStore:
             self._put(db, IDENTITY, product_id, str(revision), {"task_id": task_id, "request_hash": digest})
             return task_id
 
+    def _expire_lookup(self, db, task: dict, *, kind: str, shop: str, key: str, now: float):
+        """Retain receipts without dispatching an interactive lookup after its deadline."""
+        task["params"] = {"category_id": task["params"]["category_id"]}
+        task["finished_at"] = now
+        self._delete(db, kind, shop, key)
+        self._put(db, DONE, QUEUE, task["task_id"], task)
+        self._put(db, INDEX, QUEUE, task["task_id"], {"kind": DONE, "shop": QUEUE})
+
     def _requeue_expired(self, db, now: float):
         rows = db.execute("SELECT shop_id,cache_key,payload FROM category_cache WHERE kind=?", (RUNNING,)).fetchall()
         active = []
@@ -197,6 +211,9 @@ class DirectTaskStore:
             # the assignment fenced until that exact receipt is replayed.
             if task.get("completion_digest") or task["lease_until"] > now:
                 active.append(task)
+                continue
+            if task.get("expires_at") is not None and task["expires_at"] <= now:
+                self._expire_lookup(db, task, kind=RUNNING, shop=device, key=task_id, now=now)
                 continue
             for key in ("device_id", "local_shop_id", "platform_shop_id", "session_revision", "credential_hash",
                         "lease_until", "completion_digest", "completion_until", "completion_nonce"):
@@ -212,8 +229,8 @@ class DirectTaskStore:
         device_id = str(UUID(device_id))
         if len(credential_hash) != 64 or any(c not in "0123456789abcdef" for c in credential_hash):
             raise ValueError("invalid credential digest")
-        now = self.clock()
         with self._transaction() as db:
+            now = self.clock()
             active = self._requeue_expired(db, now)
             device_tasks = [item for item in active if item["device_id"] == device_id]
             used_shops = {item["platform_shop_id"] for item in device_tasks}
@@ -245,6 +262,9 @@ class DirectTaskStore:
             for queue_shop, queue_key, raw in rows:
                 task = json.loads(raw)
                 task_id = task["task_id"]
+                if task.get("expires_at") is not None and task["expires_at"] <= now:
+                    self._expire_lookup(db, task, kind=PENDING, shop=queue_shop, key=queue_key, now=now)
+                    continue
                 avoid = set(task.get("avoid_platform_shops", []))
                 blocked = {tuple(value) for value in task.get("avoid_snapshots", [])}
                 unavailable = {(value[0], value[1], value[2]) for value in task.get("unavailable_until", [])
@@ -349,8 +369,9 @@ class DirectTaskStore:
                 if not hmac.compare_digest(task.get("result_digest", ""), digest):
                     raise DirectTaskConflict("result differs from accepted receipt")
                 return task["accepted"]
-            if retry_kind in {"session", "unavailable"} or (retry_kind == "platform" and not task.get("requested_shop")
-                                            and len(set(task.get("avoid_platform_shops", []))) < 2):
+            can_retry = task.get("expires_at") is None or task["expires_at"] > self.clock()
+            if can_retry and (retry_kind in {"session", "unavailable"} or (retry_kind == "platform"
+                    and not task.get("requested_shop") and len(set(task.get("avoid_platform_shops", []))) < 2)):
                 if retry_kind == "platform":
                     task["avoid_platform_shops"] = sorted(set(task.get("avoid_platform_shops", [])) | {task["platform_shop_id"]})
                 elif retry_kind == "session":
