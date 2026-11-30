@@ -1,5 +1,12 @@
 # 商品库 AI 接口说明
 
+## 已核实的发布和验证状态（2026-11-30）
+
+- 商品库正式 API 运行镜像 `product-data-center-api:ae94467-sku-measure-validated`，后端源代码为 `ae94467c043a200802326d33105ac3bb03bbe66e`；网页保持原已部署版本。该后端已通过主分支 CI、正式数据的隔离恢复和公网接口核验。
+- 自动化 2 号当前已核实加载抖店预检能力 `2.0.5`；SKU 数值／单位模板的设备回传仍在验证，尚不能把模板端到端识别当成已完成。未上报能力版本的设备不计为已更新。
+- 两家店 52 个已有类目完成实时规格规则核对，其中一次 502 单独重试成功；40 件历史误报已重检，商品、SKU、RPA 包和分组未改。此结果不能代表所有店铺和类目。
+- `POST /api/v1/listing-readiness/query` 需要 `product.read`，反馈写入 `/reports` 需要 `product.update`；均受商品分组范围限制。凭据只能通过安全方式提供，不写入手册或日志。
+
 本文给处理商品的 AI 使用，覆盖读取、编辑、预检、图片、分组和处理状态。上架软件的多店随机上架不属于这条处理流程。示例中的 ID 和版本均为演示值，实际调用时必须换成接口读到的值。
 
 ## 连接与权限
@@ -135,6 +142,12 @@ AI 处理状态不是随意 PATCH 一个 `status` 字段，而是通过领取和
 商品库读取抖店 SKU 定义的接口、缓存与启用条件见 [抖店 SKU 预检](douyin-sku-precheck-20261130.md)；原上架转换计划的历史接口见 [商品库集中检查 SKU 规格](sku-rules-centralized-20261129.md)。SKU 自动预检的实际开关以 `GET /api/v1/capabilities` 的 `skuRulePrecheck` 为准；历史 `ready` 结果缺少 `skuCheck` 时不代表 SKU 规则已检查。规则未取得不能判为通过；检查不会改写商品类目或 SKU。
 
 `POST /api/v1/sku-rules/douyin/category` 需要 `category.read`，传真实字符串 `categoryId`，推荐同时传已授权的店铺 UUID `shopId`。成功响应的 `rule` 保留收到的规格定义，`guidance` 将自定义规格类型、各已列出类型的真实选项、是否允许自定义值和平台限制分别列出。特别注意：`customTypeAllowed: true` 表示允许按商品实际情况使用自定义类型，不意味着平台会给每一种颜色或款式提供固定列表；已经列出的类型仍以其自身规则为准。`optionsComplete` 为 `null` 或 `false` 时不能断定未列出的选项一定无效；`customTypeCheckable: false` 或规则缺失时不能断言通过。显式 `refresh: true` 没有取得新的 SKU 规则时返回 `rule_missing`，不会把旧缓存冒充最新。修改需要先读当前编辑快照、保留 SKU 与图片价格的对应关系，并在保存后重新预检。
+
+先用商品编辑快照读取已保存类目的最后一级 ID、版本、`specGroups` 和 `skus`；通过 `POST /api/v1/category-lookup/tree`、请求 `{"parentId":"0"}`，可从 `shops[].id` 选择授权店铺；属性表自动查询返回的 `shopId` 也标明实际店铺。查询 SKU 规则时将实际字符串类目 ID、授权店铺 UUID 和可选的 `refresh: true` 传给上述接口。返回 `available` 时，`guidance.dimensions[].options` 中每项 `{id,name}` 是平台返回的选项，`allowCustomValues` 表示该类型的自定义能力；不要将候选规格、其他店铺规则或原商品包中的值冒充当前店铺的平台选项。
+
+对平台明确返回且受支持的数值单位控件，`guidance.dimensions[].measureTemplates[].modules[]` 包含模板与模块 ID、`dataType`、`minimum`、`maximum`、`precision` 和 `units`（每项有平台单位 `label`、`value`）。`dataType` 为空时按平台原值保留，不能自行改成整数或小数。字段缺失、模板不受支持、设备尚未回传或规则不完整时必须保持未确认，不能编造范围或单位。商品已有 `skuCheck.dimensions[].values[].status: "measure"` 只表示该商品的值已按当前明确模板核对，并不是可选值全集。
+
+旧上架软件流程的 `POST /api/v1/sku-rules/category` 是共享缓存查询，`available`、`rule_missing`、`inconsistent` 分别表示已有一致缓存、缓存缺失或缓存不一致；规则按店铺和类目隔离，缓存保留 24 小时。`/api/v1/sku-rules/plan` 是目标店的临时匹配计划，校验商品版本和类目但不写商品；回传共享规则需 `category.rules_write`。它们不是商品库自身抖店预检的必要步骤。
 
 确认类目需在商品编辑 PATCH 中提交完整的 `category` 路径数组，元素为平台真实返回的 `{ "id": "字符串ID", "name": "中文名" }`；不是提交 `categoryId` 或 `categoryConfirmed`。属性按真实 ID 提交 `attributes`，多选属性的 `values` 必须包含该属性要保留的全部值；规则、格式和示例见[商品编辑说明](ai-product-edit-api.md)。
 
