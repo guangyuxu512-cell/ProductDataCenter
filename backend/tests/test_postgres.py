@@ -2174,6 +2174,87 @@ def test_direct_worker_result_uses_real_queue_and_preserves_new_revision(engine,
             conn.execute(text("DELETE FROM products WHERE product_id=:id"), {"id": product_id})
 
 
+def test_product_owned_precheck_uses_real_queue_and_fences_revision(engine, monkeypatch, tmp_path):
+    """Direct claim and delivery use real PostgreSQL, with only the center simulated."""
+    from uuid import uuid4
+    from fastapi.testclient import TestClient
+    from app.main import create_application
+    from app.modules.central.client import CentralDeviceShop
+    from app.modules.prechecks import direct_api
+    from app.modules.prechecks.direct_client import DirectPrecheckClient
+    from app.modules.prechecks.queue import PrecheckQueue
+
+    product_id = "32345678"
+    device_id, shop_id = uuid4(), uuid4()
+    token = "ccw_" + "x" * 64
+    settings = Settings(_env_file=None, auto_precheck_enabled=True, worker_precheck_enabled=True,
+                        direct_worker_precheck_enabled=True, category_cache_file=tmp_path / "cache.sqlite3")
+    with engine.begin() as conn:
+        conn.execute(text("""INSERT INTO products(product_id,source_platform,source_product_id,title,
+            shop_name,category_path,current_price_min,current_price_max,captured_at,title_status,uu_json)
+            VALUES (:id,'douyin',:id,'测试商品','测试店','家居/厨房',9.9,9.9,now(),
+                    '商品库已修改','{\"goodsInfo\":{\"catId1\":\"100\",\"catId2\":\"200\",\"catId3\":\"300\"}}')"""),
+            {"id": product_id})
+        conn.execute(text("""INSERT INTO product_images(product_id,image_type,sort_order,rel_path,source_url)
+            VALUES (:id,'main',0,'','https://fixture.invalid/main.png')"""), {"id": product_id})
+        conn.execute(text("""INSERT INTO product_skus(product_id,sku_id,sku_name,current_price,sort_order)
+            VALUES (:id,'sku-1','白色',9.9,0)"""), {"id": product_id})
+    try:
+        queue = PrecheckQueue(engine)
+        revision = queue.results([product_id])[0]["revision"]
+        original = next(item for item in queue.claim(100) if item["product_id"] == product_id)
+        dispatch = DirectPrecheckClient(settings)
+        ticket = dispatch.submit_worker_precheck(original, "300", "测试商品", delivery="product",
+                                                  require_schema_metadata=True)
+        assert dispatch.submit_worker_precheck(original, "300", "测试商品", delivery="product",
+                                               require_schema_metadata=True).task_id == ticket.task_id
+        assert queue.wait_for_worker(original)
+
+        calls = []
+        class Central:
+            def __init__(self, _): pass
+            def authenticate_worker(self, actual, credential):
+                assert (actual, credential) == (device_id, token)
+                calls.append("authenticate")
+            def legacy_prechecks_inflight(self):
+                calls.append("legacy")
+                return 0
+            def list_device_shops(self):
+                calls.append("directory")
+                return [CentralDeviceShop(device_id=device_id, local_shop_id="local", platform_shop_id="shop",
+                    shop_id=shop_id, display_name="fixture", platform="douyin", session_status="valid",
+                    session_revision="a" * 64, worker_version="0.5.27", capability_version="2.0.3")]
+
+        monkeypatch.setattr(direct_api, "get_settings", lambda: settings)
+        monkeypatch.setattr(direct_api, "get_database_engine", lambda: engine)
+        monkeypatch.setattr(direct_api, "CentralApplicationClient", Central)
+        client = TestClient(create_application())
+        headers = {"Authorization": "Bearer " + token, "X-Device-ID": str(device_id)}
+        claim = client.post("/api/v1/direct-precheck-worker/claim", headers=headers)
+        assert claim.status_code == 200 and claim.json()["task_id"] == str(ticket.task_id)
+        headers["X-Precheck-Attempt"] = str(claim.json()["direct_attempt"])
+        calls.clear()
+        terminal = {"status": "success", "error_code": None, "error_message": None,
+                    "result": {"kind": "douyin.category_schema", "category_id": "300",
+                               "device_id": str(device_id), "local_shop_id": "local", "platform_shop_id": "shop",
+                               "http_status": 200, "platform_code": 0, "items": []}}
+        wire = json.dumps(terminal, separators=(",", ":")).encode()
+        path = f"/api/v1/direct-precheck-worker/{ticket.task_id}/result"
+        first = client.post(path, headers=headers, content=wire)
+        assert first.status_code == 200 and first.json()["accepted"] is True
+        saved = queue.results([product_id])[0]
+        assert saved["revision"] == revision and saved["state"] == "done"
+        assert client.post(path, headers=headers, content=wire).json()["accepted"] is True
+        assert calls == []
+        assert queue.enqueue([product_id])[0]["revision"] > revision
+        stale = client.post(path, headers=headers, content=wire)
+        assert stale.status_code == 200
+        assert queue.results([product_id])[0]["state"] == "pending"
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM products WHERE product_id=:id"), {"id": product_id})
+
+
 def test_expired_shop_defers_real_queue_then_another_shop_completes(engine, monkeypatch):
     """Product API and PostgreSQL are real; central/Worker responses are synthetic."""
     import hashlib

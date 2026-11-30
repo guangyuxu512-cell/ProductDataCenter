@@ -44,6 +44,16 @@ server {
         proxy_read_timeout 120s;
         client_max_body_size 5m;
     }
+    # Direct execution authenticates its device credential in the API.  Like
+    # /rpa/v1/, it must not inherit the browser's Basic or LAN restrictions.
+    location ^~ /api/v1/direct-precheck-worker/ {
+        auth_basic off;
+        proxy_pass http://product-api:8180;
+        proxy_set_header Authorization $http_authorization;
+        proxy_set_header Host $host;
+        proxy_read_timeout 120s;
+        client_max_body_size 5m;
+    }
     location /api/ {
         ${WEB_NETWORK_DIRECTIVES}
         proxy_pass http://product-api:8180;

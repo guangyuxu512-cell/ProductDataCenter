@@ -50,6 +50,62 @@ def test_shop_inventory_only_comes_from_authorized_worker_mappings(configured):
     assert not hasattr(client, "read_session")
 
 
+def test_device_shop_directory_preserves_device_identity(configured):
+    device, shop_id = uuid4(), uuid4()
+    def handler(request):
+        assert request.url.path == "/internal/applications/v1/worker-prechecks/device-shops"
+        assert request.headers["Authorization"] == "Bearer " + APPLICATION_TOKEN
+        return httpx.Response(200, headers={"Cache-Control": "no-store"}, json=[{
+            "device_id": str(device), "local_shop_id": "local", "platform_shop_id": "123",
+            "shop_id": str(shop_id), "display_name": "测试店铺", "platform": "douyin",
+            "session_status": "valid", "session_revision": "a" * 64,
+            "worker_version": "0.5.26", "capability_version": "2.0.3"}])
+    mapping = mock_client(configured, handler).list_device_shops()[0]
+    assert mapping.device_id == device and mapping.shop_id == shop_id
+    assert not hasattr(mapping, "cookies")
+
+
+def test_direct_worker_authentication_checks_device_without_task_data(configured):
+    device = uuid4()
+    worker_token = "ccw_" + "x" * 64
+    def handler(request):
+        assert request.url.path == "/api/v1/worker/provisioning"
+        assert request.headers["Authorization"] == "Bearer " + worker_token
+        assert "X-Application-ID" not in request.headers
+        assert not request.content
+        return httpx.Response(200, headers={"Cache-Control": "no-store"},
+                              json={"device_id": str(device), "device_display_name": "fixture", "device_enabled": True})
+    client = mock_client(configured, handler)
+    client.authenticate_worker(device, worker_token)
+    with pytest.raises(CentralConnectionError, match="worker_denied"):
+        client.authenticate_worker(uuid4(), worker_token)
+
+
+def test_legacy_precheck_status_is_strict_and_noncaching(configured):
+    def handler(request):
+        assert request.url.path == "/internal/applications/v1/worker-prechecks/inflight"
+        return httpx.Response(200, headers={"Cache-Control": "no-store"}, json={"count": 3})
+    assert mock_client(configured, handler).legacy_prechecks_inflight() == 3
+    for value in ({"count": -1}, {"count": True}, {"count": 0, "unexpected": "x"}):
+        client = mock_client(configured, lambda request: httpx.Response(
+            200, headers={"Cache-Control": "no-store"}, json=value))
+        with pytest.raises(CentralConnectionError, match="invalid_response"):
+            client.legacy_prechecks_inflight()
+
+
+def test_direct_worker_authentication_rejects_redirect_and_does_not_leak(configured):
+    device = uuid4()
+    worker_token = "ccw_" + "x" * 64
+    hosts = []
+    def handler(request):
+        hosts.append(request.url.host)
+        return httpx.Response(307, headers={"Location": "https://other.test/collect"})
+    with pytest.raises(CentralConnectionError) as error:
+        mock_client(configured, handler).authenticate_worker(device, worker_token)
+    assert hosts == ["central.test"]
+    assert worker_token not in str(error.value)
+
+
 @pytest.mark.parametrize("status", [422, 503])
 def test_complete_tree_is_explicit_and_unsupported_worker_fails_closed(configured, status):
     import json
