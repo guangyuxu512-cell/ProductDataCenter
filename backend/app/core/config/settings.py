@@ -26,6 +26,10 @@ class Settings(BaseSettings):
     listing_readiness_file: Path | None = None
     # Product AI handoffs are service-owned metadata, never part of UU packages.
     ai_workflow_file: Path | None = None
+    # Reporting is opt-in and independent of product/RPA credentials.
+    reporting_enabled: bool | None = False
+    reporting_base_url: str | None = Field(default=None, repr=False)
+    reporting_token_file: Path | None = Field(default=None, repr=False)
     data_root: Path = Path("/data")
     # User-uploaded product images live on a persistent NAS mount.  A public
     # URL is configured explicitly; the incoming Host header is never trusted.
@@ -77,6 +81,13 @@ class Settings(BaseSettings):
                 return False
         # Invalid optional integration config must not take existing APIs down.
         return None
+
+    @field_validator("reporting_enabled", mode="before")
+    @classmethod
+    def parse_optional_reporting_switch(cls, value):
+        # Bad optional reporting configuration must not prevent the product API
+        # from starting.  The sender remains disabled until configuration is fixed.
+        return cls.parse_optional_central_switch(value)
 
     @model_validator(mode="after")
     def check_postgres(self):

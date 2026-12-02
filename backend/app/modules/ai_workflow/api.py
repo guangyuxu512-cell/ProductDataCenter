@@ -42,7 +42,8 @@ class Resume(BaseModel):
 
 
 def _store() -> WorkflowStore:
-    return WorkflowStore(get_settings().configured_ai_workflow())
+    settings = get_settings()
+    return WorkflowStore(settings.configured_ai_workflow(), reporting_enabled=settings.reporting_enabled)
 
 
 def _service() -> WorkflowService:
