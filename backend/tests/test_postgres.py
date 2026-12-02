@@ -859,6 +859,461 @@ def test_manual_product_can_be_edited_and_read_by_rpa(engine, tmp_path):
             conn.execute(text("DELETE FROM products WHERE product_id=:id"), {"id": product_id})
 
 
+def _workflow_reporting_events(store):
+    db = store._open(False)
+    try:
+        return [json.loads(row[0]) for row in db.execute(
+            "SELECT payload FROM workflow_reporting_outbox ORDER BY sequence")]
+    finally:
+        db.close()
+
+
+def test_workflow_reporting_records_results_and_confirmed_moves(engine, tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from uuid import uuid4
+    from app.core.security.scoped_tokens import MASTER
+    from app.modules.ai_workflow.service import WorkflowService
+    from app.modules.ai_workflow.store import WorkflowConfig, WorkflowStore
+
+    repo = ProductRepository(engine)
+    products = ProductService(repo, Settings(_env_file=None))
+    label = uuid4().hex[:8]
+    source = str(products.save_group("上报来源" + label)["group"]["groupId"])
+    target = str(products.save_group("上报目标" + label)["group"]["groupId"])
+    manual = str(products.save_group("上报人工" + label)["group"]["groupId"])
+    product = repo.create_manual("上报隔离商品", group_id=source)
+    ungrouped = repo.create_manual("上报未分组")
+    store = WorkflowStore(tmp_path / "workflow-report.sqlite3", reporting_enabled=True)
+    store.save_config(WorkflowConfig(enabled=True, maxFailures=3, manualGroupId=manual))
+    service = WorkflowService(engine, store)
+    try:
+        attempt = str(uuid4())
+        claim = service.claim(product, source, attempt, MASTER)
+        # Change the stored lease to a still-valid earlier value so heartbeat
+        # makes an observable, persisted extension in this isolated test.
+        with store.transaction() as db:
+            state = store.get_locked(db, product)
+            state["leaseUntil"] = (datetime.now(timezone.utc) + timedelta(minutes=15)).isoformat(timespec="seconds")
+            store.put_locked(db, state)
+        service.heartbeat(product, attempt, MASTER)
+        service.finish(product, attempt, "completed", "", target, MASTER, claim["version"])
+        service.finish(product, attempt, "completed", "", target, MASTER, claim["version"])
+        records = _workflow_reporting_events(store)
+        assert [row["eventType"] for row in records] == ["work.status", "work.status", "item.result", "work.status", "item.routing"]
+        work = [row for row in records if row["eventType"] == "work.status"]
+        assert [row["detail"]["stateSequence"] for row in work] == [1, 2, 3]
+        assert [row["status"] for row in work] == ["working", "working", "completed"]
+        assert all(row["actor"] is None and row["attemptId"] == attempt for row in records)
+        assert len({row["taskId"] for row in records}) == 1
+        assert records[2]["detail"]["routingState"] == "pending"
+        assert records[2]["detail"]["targetGroupId"] is None
+        assert records[4]["detail"]["targetGroupId"] == target
+        assert records[4]["detail"]["routingState"] == "confirmed"
+        assert all(row["group"]["id"] == source for row in records)
+
+        other_attempt = str(uuid4())
+        service.claim(ungrouped, None, other_attempt, MASTER)
+        service.finish(ungrouped, other_attempt, "paused", "设备暂不可用", None, MASTER)
+        ungrouped_rows = [row for row in _workflow_reporting_events(store) if row["subject"]["id"] == ungrouped]
+        assert len(ungrouped_rows) == 3 and all(row["group"] is None for row in ungrouped_rows)
+        assert store.read([ungrouped])[ungrouped]["failureCount"] == 0
+
+        for _ in range(3):
+            failure_attempt = str(uuid4())
+            service.claim(product, target, failure_attempt, MASTER)
+            service.finish(product, failure_attempt, "failed", "测试失败", None, MASTER)
+        assert store.read([product])[product]["status"] == "manual"
+        service.resume(product, "origin", MASTER)
+        resumed = _workflow_reporting_events(store)[-1]
+        assert resumed["eventType"] == "item.routing" and resumed["status"] == "completed"
+        assert resumed["attemptId"] is None and resumed["taskId"] is None
+        assert resumed["group"]["id"] == manual and resumed["detail"]["targetGroupId"] == target
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM products WHERE product_id=ANY(CAST(:ids AS text[]))"),
+                         {"ids": [product, ungrouped]})
+            conn.execute(text("DELETE FROM product_groups WHERE group_id::text=ANY(CAST(:ids AS text[]))"),
+                         {"ids": [source, target, manual]})
+
+
+def test_workflow_reporting_cross_store_crashes_and_conflict(engine, tmp_path, monkeypatch):
+    from uuid import uuid4
+    from app.core.security.scoped_tokens import MASTER
+    from app.modules.ai_workflow.service import WorkflowService
+    from app.modules.ai_workflow.store import WorkflowStore
+
+    repo = ProductRepository(engine)
+    products = ProductService(repo, Settings(_env_file=None))
+    label = uuid4().hex[:8]
+    source = str(products.save_group("断点来源" + label)["group"]["groupId"])
+    target = str(products.save_group("断点目标" + label)["group"]["groupId"])
+    other = str(products.save_group("断点外部" + label)["group"]["groupId"])
+    ids = [repo.create_manual("断点隔离商品", group_id=source) for _ in range(3)]
+    store = WorkflowStore(tmp_path / "cross-store.sqlite3", reporting_enabled=True)
+    service = WorkflowService(engine, store)
+    try:
+        # SQLite result/outbox commit succeeds; PostgreSQL commit fails.
+        attempt = str(uuid4())
+        claim = service.claim(ids[0], source, attempt, MASTER)
+        def fail_commit(conn):
+            raise RuntimeError("injected PostgreSQL commit failure")
+        event.listen(engine, "commit", fail_commit)
+        try:
+            with pytest.raises(RuntimeError, match="injected"):
+                service.finish(ids[0], attempt, "completed", "", target, MASTER, claim["version"])
+        finally:
+            event.remove(engine, "commit", fail_commit)
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT group_id::text FROM products WHERE product_id=:id"), {"id": ids[0]}).scalar_one() == source
+        assert store.read([ids[0]])[ids[0]]["status"] == "routing"
+        assert len([r for r in _workflow_reporting_events(store) if r["eventType"] == "item.result"]) == 1
+        assert not any(r["eventType"] == "item.routing" for r in _workflow_reporting_events(store))
+        service.reconcile(ids[0])
+        assert _workflow_reporting_events(store)[-1]["detail"]["targetGroupId"] == target
+
+        # PostgreSQL committed; the process fails before reconciliation.
+        attempt2 = str(uuid4())
+        claim2 = service.claim(ids[1], source, attempt2, MASTER)
+        original_reconcile = service.reconcile
+        monkeypatch.setattr(service, "reconcile", lambda product_id: (_ for _ in ()).throw(RuntimeError("injected after commit")))
+        with pytest.raises(RuntimeError, match="after commit"):
+            service.finish(ids[1], attempt2, "completed", "", target, MASTER, claim2["version"])
+        monkeypatch.setattr(service, "reconcile", original_reconcile)
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT group_id::text FROM products WHERE product_id=:id"), {"id": ids[1]}).scalar_one() == target
+        service.reconcile(ids[1])
+        rows2 = [r for r in _workflow_reporting_events(store) if r["subject"]["id"] == ids[1]]
+        assert sum(r["eventType"] == "item.result" for r in rows2) == 1
+        assert sum(r["eventType"] == "item.routing" for r in rows2) == 1
+
+        # Before the SQLite result commit, a failure rolls back both stores.
+        attempt3 = str(uuid4())
+        claim3 = service.claim(ids[2], source, attempt3, MASTER)
+        original_enqueue = store.enqueue_locked
+        def fail_enqueue(db, payload, **kwargs):
+            if payload["eventType"] == "item.result":
+                raise RuntimeError("injected SQLite event failure")
+            return original_enqueue(db, payload, **kwargs)
+        monkeypatch.setattr(store, "enqueue_locked", fail_enqueue)
+        with pytest.raises(RuntimeError, match="SQLite event"):
+            service.finish(ids[2], attempt3, "completed", "", target, MASTER, claim3["version"])
+        monkeypatch.setattr(store, "enqueue_locked", original_enqueue)
+        assert store.read([ids[2]])[ids[2]]["status"] == "running"
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT group_id::text FROM products WHERE product_id=:id"), {"id": ids[2]}).scalar_one() == source
+
+        # An external group change after an interrupted move is a conflict.
+        event.listen(engine, "commit", fail_commit)
+        try:
+            with pytest.raises(RuntimeError):
+                service.finish(ids[2], attempt3, "completed", "", target, MASTER, claim3["version"])
+        finally:
+            event.remove(engine, "commit", fail_commit)
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE products SET group_id=CAST(:group AS uuid) WHERE product_id=:id"),
+                         {"group": other, "id": ids[2]})
+        assert service.reconcile(ids[2]) is False
+        conflict = _workflow_reporting_events(store)[-1]
+        assert conflict["eventType"] == "item.routing" and conflict["status"] == "failed"
+        assert conflict["detail"]["reasonCode"] == "group_changed"
+        assert conflict["detail"]["targetGroupId"] is None
+        # Human returns the product to its source; a new attempt may proceed.
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE products SET group_id=CAST(:group AS uuid) WHERE product_id=:id"),
+                         {"group": source, "id": ids[2]})
+        new_attempt = str(uuid4())
+        next_claim = service.claim(ids[2], source, new_attempt, MASTER)
+        service.finish(ids[2], new_attempt, "completed", "", target, MASTER, next_claim["version"])
+        recovered = _workflow_reporting_events(store)[-1]
+        assert recovered["eventType"] == "item.routing" and recovered["status"] == "completed"
+        assert recovered["attemptId"] == new_attempt and recovered["eventId"] != conflict["eventId"]
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM products WHERE product_id=ANY(CAST(:ids AS text[]))"), {"ids": ids})
+            conn.execute(text("DELETE FROM product_groups WHERE group_id::text=ANY(CAST(:ids AS text[]))"),
+                         {"ids": [source, target, other]})
+
+
+def test_workflow_reporting_old_attempts_and_expired_lease(engine, tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from uuid import uuid4
+    from app.core.security.scoped_tokens import MASTER
+    from app.modules.ai_workflow.service import WorkflowService
+    from app.modules.ai_workflow.store import WorkflowStore
+
+    repo = ProductRepository(engine)
+    product = repo.create_manual("旧记录隔离商品")
+    path = tmp_path / "old-workflow.sqlite3"
+    old = WorkflowService(engine, WorkflowStore(path))
+    attempt = str(uuid4())
+    try:
+        old.claim(product, None, attempt, MASTER)
+        store = WorkflowStore(path, reporting_enabled=True)
+        service = WorkflowService(engine, store)
+        with store.transaction() as db:
+            state = store.get_locked(db, product)
+            state["leaseUntil"] = (datetime.now(timezone.utc) + timedelta(minutes=15)).isoformat(timespec="seconds")
+            store.put_locked(db, state)
+        service.heartbeat(product, attempt, MASTER)
+        first = _workflow_reporting_events(store)[0]
+        assert first["eventType"] == "work.status" and first["detail"]["stateSequence"] == 1
+        with store.transaction() as db:
+            state = store.get_locked(db, product)
+            state["leaseUntil"] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(timespec="seconds")
+            store.put_locked(db, state)
+        next_attempt = str(uuid4())
+        service.claim(product, None, next_attempt, MASTER)
+        rows = _workflow_reporting_events(store)
+        assert [row["status"] for row in rows] == ["working", "waiting", "working"]
+        assert rows[1]["attemptId"] == attempt and rows[1]["detail"]["stateSequence"] == 2
+        assert rows[2]["attemptId"] == next_attempt and rows[2]["detail"]["stateSequence"] == 1
+        assert rows[1]["taskId"] != rows[2]["taskId"]
+        assert store.read([product])[product]["failureCount"] == 0
+        # An already captured attempt still records its terminal event if the
+        # sender is temporarily disabled; no network call occurs here.
+        disabled = WorkflowService(engine, WorkflowStore(path, reporting_enabled=False))
+        disabled.finish(product, next_attempt, "paused", "设备不可用", None, MASTER)
+        assert [row["eventType"] for row in _workflow_reporting_events(store)[-2:]] == ["item.result", "work.status"]
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM products WHERE product_id=:id"), {"id": product})
+
+
+@pytest.mark.skipif(os.environ.get("PDC_RUN_REPORTING_STRESS") != "1", reason="explicit isolated stress run only")
+def test_workflow_reporting_1000_products_20_concurrent_ais(engine, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    import time
+    from uuid import uuid4
+    from app.core.security.scoped_tokens import Principal
+    from app.modules.ai_workflow.service import WorkflowError, WorkflowService
+    from app.modules.ai_workflow.store import WorkflowStore
+
+    started = time.perf_counter()
+    repo = ProductRepository(engine)
+    products = ProductService(repo, Settings(_env_file=None))
+    label = uuid4().hex[:8]
+    source = str(products.save_group("并发来源" + label)["group"]["groupId"])
+    target = str(products.save_group("并发目标" + label)["group"]["groupId"])
+    ids = ["manual:" + str(uuid4().int) for _ in range(1000)]
+    actors = [Principal(f"isolated-ai-{i}", frozenset({"product.update", "group.assign"})) for i in range(20)]
+    store = WorkflowStore(tmp_path / "concurrent-report.sqlite3", reporting_enabled=True)
+    service = WorkflowService(engine, store)
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("INSERT INTO products(product_id,source_platform,title,uu_json,group_id) "
+                              "VALUES (:id,'douyin','并发隔离商品','{}'::jsonb,CAST(:group AS uuid))"),
+                         [{"id": product, "group": source} for product in ids])
+
+        def claim(index):
+            attempt = str(uuid4())
+            actor = actors[index % len(actors)]
+            value = service.claim(ids[index], source, attempt, actor)
+            return (attempt, actor, value["version"])
+
+        with ThreadPoolExecutor(max_workers=20) as pool:
+            claims = list(pool.map(claim, range(len(ids))))
+        claimed_at = time.perf_counter()
+        assert len(claims) == len(ids)
+        # All competing claims for an already-leased item fail; other products
+        # in the same group have already been claimed concurrently.
+        def competing(_):
+            try:
+                service.claim(ids[0], source, str(uuid4()), actors[1])
+                return "unexpected-success"
+            except WorkflowError as error:
+                return error.status
+        with ThreadPoolExecutor(max_workers=20) as pool:
+            assert list(pool.map(competing, range(20))) == [409] * 20
+
+        def heartbeat(index):
+            attempt, actor, _ = claims[index]
+            return service.heartbeat(ids[index], attempt, actor)["status"]
+        with ThreadPoolExecutor(max_workers=20) as pool:
+            for _ in range(2):
+                assert list(pool.map(heartbeat, range(len(ids)))) == ["running"] * len(ids)
+        heartbeat_at = time.perf_counter()
+
+        def finish(index):
+            attempt, actor, version = claims[index]
+            if index < 500:
+                return service.finish(ids[index], attempt, "completed", "", target, actor, version)
+            if index < 750:
+                return service.finish(ids[index], attempt, "failed", "合成测试失败", None, actor)
+            return service.finish(ids[index], attempt, "paused", "合成网络暂停", None, actor)
+        with ThreadPoolExecutor(max_workers=20) as pool:
+            results = list(pool.map(finish, range(len(ids))))
+        finished_at = time.perf_counter()
+        assert sum(row["failureCount"] == 1 for row in results) == 250
+        assert sum(row["status"] == "paused" for row in results) == 250
+        # Replaying the same accepted result must not add an event or failure.
+        before = len(_workflow_reporting_events(store))
+        with ThreadPoolExecutor(max_workers=20) as pool:
+            list(pool.map(finish, range(0, 1000, 10)))
+        after = len(_workflow_reporting_events(store))
+        assert after == before
+        with engine.connect() as conn:
+            group_counts = dict(conn.execute(text("SELECT group_id::text,count(*) FROM products "
+                "WHERE product_id=ANY(CAST(:ids AS text[])) GROUP BY group_id"), {"ids": ids}).all())
+            assert group_counts == {source: 500, target: 500}
+            assert conn.execute(text("SELECT count(*) FROM products WHERE product_id=ANY(CAST(:ids AS text[])) "
+                "AND uu_json='{}'::jsonb"), {"ids": ids}).scalar_one() == 1000
+        rows = _workflow_reporting_events(store)
+        assert sum(row["eventType"] == "item.result" for row in rows) == 1000
+        assert sum(row["eventType"] == "item.routing" for row in rows) == 500
+        assert len({row["eventId"] for row in rows}) == len(rows)
+        assert all(row["actor"] is None for row in rows)
+        print(f"REPORTING_PG_STRESS products=1000 ais=20 claims=1000 conflicting_claims=20 "
+              f"heartbeats=2000 completed=500 failed=250 paused=250 duplicates=100 "
+              f"events={len(rows)} errors=0 claim_seconds={claimed_at-started:.2f} "
+              f"heartbeat_seconds={heartbeat_at-claimed_at:.2f} result_seconds={finished_at-heartbeat_at:.2f} "
+              f"total_seconds={time.perf_counter()-started:.2f}")
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM products WHERE product_id=ANY(CAST(:ids AS text[]))"), {"ids": ids})
+            conn.execute(text("DELETE FROM product_groups WHERE group_id::text=ANY(CAST(:ids AS text[]))"),
+                         {"ids": [source, target]})
+
+
+def test_workflow_group_snapshot_atomic_complete_and_single_sampler(engine, tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from uuid import uuid4
+    from app.modules.ai_workflow.group_snapshot import GroupSnapshot, _detail_size
+    from app.modules.ai_workflow.store import WorkflowStore
+
+    label = uuid4().hex[:8]
+    group_ids = [str(uuid4()) for _ in range(103)]
+    product_ids = ["manual:" + str(uuid4().int) for _ in range(9)]
+    store = WorkflowStore(tmp_path / "group-snapshot.sqlite3", reporting_enabled=True)
+    sampler = GroupSnapshot(engine, store)
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("INSERT INTO product_groups(group_id,group_name) VALUES(CAST(:id AS uuid),:name)"),
+                         [{"id": group_id, "name": f"快照{label}{i:03}" + "长" * 65}
+                          for i, group_id in enumerate(group_ids)])
+            conn.execute(text("INSERT INTO products(product_id,source_platform,title,uu_json,group_id) "
+                              "VALUES (:id,'douyin','快照隔离商品','{}'::jsonb,CAST(:group AS uuid))"),
+                         [{"id": pid, "group": group_ids[i % 3]} for i, pid in enumerate(product_ids)])
+        first = sampler.capture(interval=0, current=100)
+        assert first["snapshotSequence"] == 1
+        records = [row for row in _workflow_reporting_events(store) if row["eventType"] == "group.snapshot"]
+        assert len(records) == first["partCount"] and len(records) >= 3
+        assert {row["occurredAt"] for row in records} == {first["occurredAt"]}
+        assert [row["detail"]["partIndex"] for row in records] == list(range(len(records)))
+        assert all(row["detail"]["partCount"] == len(records) and len(row["detail"]["groups"]) <= 50
+                   and _detail_size(row["detail"]) <= 16 * 1024 for row in records)
+        counts = {group["id"]: group["productCount"] for row in records for group in row["detail"]["groups"]}
+        assert all(counts[group_id] == (3 if i < 3 else 0) for i, group_id in enumerate(group_ids))
+
+        # A partial SQLite write is rolled back, including the sequence.
+        original_enqueue = store.enqueue_locked
+        seen = 0
+        def fail_second(db, payload, **kwargs):
+            nonlocal seen
+            if payload["eventType"] == "group.snapshot":
+                seen += 1
+                if seen == 2:
+                    raise RuntimeError("injected snapshot failure")
+            return original_enqueue(db, payload, **kwargs)
+        monkeypatch.setattr(store, "enqueue_locked", fail_second)
+        with pytest.raises(RuntimeError, match="snapshot failure"):
+            sampler.capture(interval=0, current=101)
+        monkeypatch.setattr(store, "enqueue_locked", original_enqueue)
+        assert len(_workflow_reporting_events(store)) == len(records)
+        second = sampler.capture(interval=0, current=102)
+        assert second["snapshotSequence"] == 2
+
+        # Concurrent schedulers share one collection lock and one due time.
+        def concurrent(_):
+            return sampler.capture(interval=300, current=1000)
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            attempts = list(pool.map(concurrent, range(10)))
+        created = [value for value in attempts if value is not None]
+        assert len(created) == 1 and created[0]["snapshotSequence"] == 3
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM products WHERE product_id=ANY(CAST(:ids AS text[]))"), {"ids": product_ids})
+            conn.execute(text("DELETE FROM product_groups WHERE group_id::text=ANY(CAST(:ids AS text[]))"),
+                         {"ids": group_ids})
+
+
+def test_workflow_group_snapshot_rejects_changed_rls_scope(engine, tmp_path):
+    from app.modules.ai_workflow.group_snapshot import GroupSnapshot, SnapshotUnavailable
+    from app.modules.ai_workflow.store import WorkflowStore
+
+    store = WorkflowStore(tmp_path / "group-rls.sqlite3", reporting_enabled=True)
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE products ENABLE ROW LEVEL SECURITY"))
+        with pytest.raises(SnapshotUnavailable, match="scope_unverified"):
+            GroupSnapshot(engine, store).capture(interval=0, current=100)
+        db = store._open(False)
+        if db is not None:
+            try:
+                assert db.execute("SELECT count(*) FROM workflow_reporting_outbox").fetchone()[0] == 0
+            finally:
+                db.close()
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE products DISABLE ROW LEVEL SECURITY"))
+
+
+@pytest.mark.skipif(os.environ.get("PDC_RUN_REPORTING_STRESS") != "1", reason="explicit isolated stress run only")
+def test_workflow_group_snapshot_100k_products_does_not_block_claims(engine, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    import time
+    from uuid import uuid4
+    from app.core.security.scoped_tokens import Principal
+    from app.modules.ai_workflow.group_snapshot import GroupSnapshot, _detail_size
+    from app.modules.ai_workflow.service import WorkflowService
+    from app.modules.ai_workflow.store import WorkflowStore
+
+    started = time.perf_counter()
+    label = uuid4().hex[:8]
+    group_ids = [str(uuid4()) for _ in range(201)]
+    number_base = int.from_bytes(uuid4().bytes[:8], "big") * 1_000_000
+    store = WorkflowStore(tmp_path / "snapshot-100k.sqlite3", reporting_enabled=True)
+    sampler = GroupSnapshot(engine, store)
+    service = WorkflowService(engine, store)
+    actors = [Principal(f"snapshot-ai-{i}", frozenset({"product.update", "group.assign"})) for i in range(20)]
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("INSERT INTO product_groups(group_id,group_name) VALUES(CAST(:id AS uuid),:name)"),
+                         [{"id": group_id, "name": f"大样本{label}{i:03}"} for i, group_id in enumerate(group_ids)])
+            conn.execute(text("INSERT INTO products(product_id,source_platform,title,uu_json,group_id) "
+                "SELECT 'manual:' || (CAST(:base AS numeric)+n)::text,'douyin','快照压力隔离商品','{}'::jsonb, "
+                "(CAST(:groups AS uuid[]))[1+(n % 200)] FROM generate_series(1,100000) AS t(n)"),
+                {"base": number_base, "groups": group_ids[:200]})
+        inserted_at = time.perf_counter()
+
+        def claim(n):
+            before = time.perf_counter()
+            result = service.claim("manual:" + str(number_base + n), group_ids[n % 200], str(uuid4()), actors[n % 20])
+            return result["status"], time.perf_counter() - before
+        with ThreadPoolExecutor(max_workers=21) as pool:
+            snapshot_future = pool.submit(sampler.capture, interval=0, current=100)
+            claims = list(pool.map(claim, range(1, 101)))
+            captured = snapshot_future.result()
+        sampled_at = time.perf_counter()
+        assert all(status == "running" for status, _ in claims)
+        records = [row for row in _workflow_reporting_events(store) if row["eventType"] == "group.snapshot"]
+        assert len(records) == captured["partCount"] and len(records) >= 5
+        counts = {group["id"]: group["productCount"] for row in records for group in row["detail"]["groups"]}
+        assert all(counts[group_id] == 500 for group_id in group_ids[:200])
+        assert counts[group_ids[-1]] == 0
+        assert all(_detail_size(row["detail"]) <= 16 * 1024 for row in records)
+        latencies = sorted(latency for _, latency in claims)
+        print(f"REPORTING_SNAPSHOT_STRESS products=100000 groups=201 parts={len(records)} "
+              f"concurrent_claims=100 claim_errors=0 claim_p95_seconds={latencies[94]:.3f} "
+              f"insert_seconds={inserted_at-started:.2f} sample_and_claim_seconds={sampled_at-inserted_at:.2f}")
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM products WHERE product_id IN (SELECT 'manual:' || "
+                              "(CAST(:base AS numeric)+n)::text FROM generate_series(1,100000) AS t(n))"),
+                         {"base": number_base})
+            conn.execute(text("DELETE FROM product_groups WHERE group_id::text=ANY(CAST(:ids AS text[]))"),
+                         {"ids": group_ids})
+
+
 def test_product_deletion_cascades_records_and_preserves_shared_image(engine, tmp_path):
     from unittest.mock import patch
     from fastapi.testclient import TestClient

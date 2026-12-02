@@ -46,8 +46,9 @@ class WorkflowConfigConflict(Exception):
 
 
 class WorkflowStore:
-    def __init__(self, path: Path | None):
+    def __init__(self, path: Path | None, *, reporting_enabled: bool = False):
         self.path = Path(path) if path else None
+        self.reporting_enabled = reporting_enabled
 
     def _open(self, create: bool):
         if self.path is None or self.path.is_symlink():
@@ -74,6 +75,23 @@ class WorkflowStore:
                            "status TEXT NOT NULL, payload TEXT NOT NULL, updated_at TEXT NOT NULL)")
                 db.execute("CREATE INDEX IF NOT EXISTS workflow_pending_moves ON workflow_state(status) "
                            "WHERE status='routing'")
+                if self.reporting_enabled:
+                    db.execute("CREATE TABLE IF NOT EXISTS workflow_reporting_outbox ("
+                               "sequence INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, "
+                               "payload TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', "
+                               "attempts INTEGER NOT NULL DEFAULT 0, available_at REAL NOT NULL DEFAULT 0, "
+                               "lease_id TEXT, lease_until REAL, last_error TEXT, accepted_at TEXT)")
+                    db.execute("CREATE INDEX IF NOT EXISTS workflow_reporting_order "
+                               "ON workflow_reporting_outbox(status,sequence)")
+                    db.execute("CREATE TABLE IF NOT EXISTS workflow_reporting_snapshot_meta ("
+                               "collection TEXT PRIMARY KEY, sequence INTEGER NOT NULL, last_sample_at REAL NOT NULL, "
+                               "blocked_reason TEXT)")
+                    db.execute("CREATE TABLE IF NOT EXISTS workflow_reporting_snapshots ("
+                               "snapshot_id TEXT PRIMARY KEY, snapshot_sequence INTEGER NOT NULL UNIQUE, "
+                               "occurred_at TEXT NOT NULL, part_count INTEGER NOT NULL)")
+                    db.execute("CREATE TABLE IF NOT EXISTS workflow_reporting_snapshot_parts ("
+                               "event_id TEXT PRIMARY KEY, snapshot_sequence INTEGER NOT NULL, "
+                               "part_index INTEGER NOT NULL, UNIQUE(snapshot_sequence,part_index))")
                 db.commit()
             return db
         except (OSError, sqlite3.Error):
@@ -140,6 +158,14 @@ class WorkflowStore:
                    "status=excluded.status,payload=excluded.payload,updated_at=excluded.updated_at",
                    (state["productId"], state["status"], json.dumps(state, ensure_ascii=False, separators=(",", ":")),
                     state["updatedAt"]))
+
+    def enqueue_locked(self, db: sqlite3.Connection, event: dict, *, force: bool = False) -> None:
+        """Persist immutable reporting data in the workflow state transaction."""
+        if not self.reporting_enabled and not force:
+            return
+        payload = json.dumps(event, ensure_ascii=True, separators=(",", ":"))
+        db.execute("INSERT INTO workflow_reporting_outbox(event_id,payload) VALUES(?,?)",
+                   (event["eventId"], payload))
 
     def read(self, product_ids: list[str]) -> dict[str, dict]:
         if not product_ids:

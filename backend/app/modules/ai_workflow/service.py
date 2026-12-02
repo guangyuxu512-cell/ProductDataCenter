@@ -4,13 +4,14 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import hashlib
 import re
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy import text
 
 from app.core.security.scoped_tokens import Principal
 from app.modules.products.queries import group_scope_sql
 from .store import WorkflowStore
+from .reporting import ensure_task, move_context, result_event, routing_event, work_event
 
 LEASE = timedelta(minutes=30)
 
@@ -85,7 +86,7 @@ class WorkflowService:
     @staticmethod
     def _product(conn, product_id: str, principal: Principal | None = None, lock: bool = True) -> dict | None:
         scope, params = group_scope_sql(principal.groups if principal else None, "p")
-        query = ("SELECT p.product_id,p.group_id::text AS group_id,g.group_name,p.uu_json::text AS package FROM products p "
+        query = ("SELECT p.product_id,p.source_product_id,p.group_id::text AS group_id,g.group_name,p.uu_json::text AS package FROM products p "
                  "LEFT JOIN product_groups g ON g.group_id=p.group_id "
                  "WHERE p.product_id=:id" + scope + (" FOR UPDATE OF p" if lock else ""))
         row = conn.execute(text(query), {"id": product_id, **params}).mappings().first()
@@ -204,6 +205,8 @@ class WorkflowService:
                         raise WorkflowError(409, "商品正在由其他处理任务使用")
                     if state.get("attemptId") == attempt_id:
                         raise WorkflowError(409, "处理任务已过期，请使用新的任务编号")
+                    if self.store.reporting_enabled or state.get("reportTaskId"):
+                        self.store.enqueue_locked(db, work_event(state, product, state["attemptId"], "waiting"), force=True)
                     _event(state, "expired", state.get("attemptId"), "处理任务超时，未计为商品失败")
                 if state.get("status") == "completed":
                     raise WorkflowError(409, "本环节已完成，请先移动到下一环节")
@@ -212,6 +215,13 @@ class WorkflowService:
                     raise WorkflowError(409, "此处理任务已经结束，请使用新的任务编号")
                 state.update(status="running", attemptId=attempt_id, actor=_actor(principal),
                              leaseUntil=(now() + LEASE).isoformat(timespec="seconds"), updatedAt=timestamp())
+                # A task identifies one product attempt, not the entire group.
+                if self.store.reporting_enabled:
+                    state.update(reportTaskId=str(uuid4()), reportStateSequence=0)
+                    self.store.enqueue_locked(db, work_event(state, product, attempt_id, "working"))
+                else:
+                    state.pop("reportTaskId", None)
+                    state.pop("reportStateSequence", None)
                 _event(state, "claimed", attempt_id)
                 self.store.put_locked(db, state)
         return {**public_state(state), "attemptId": attempt_id, "version": version}
@@ -224,8 +234,11 @@ class WorkflowService:
             with self.store.transaction() as db:
                 state = self.store.get_locked(db, product_id)
                 self._check_running(state, product, attempt_id, principal)
+                previous_lease = state.get("leaseUntil")
                 state["leaseUntil"] = (now() + LEASE).isoformat(timespec="seconds")
                 state["updatedAt"] = timestamp()
+                if (self.store.reporting_enabled or state.get("reportTaskId")) and state["leaseUntil"] != previous_lease:
+                    self.store.enqueue_locked(db, work_event(state, product, attempt_id, "working"), force=True)
                 self.store.put_locked(db, state)
         return {**public_state(state), "attemptId": attempt_id}
 
@@ -259,6 +272,8 @@ class WorkflowService:
                     move = state.get("status") == "routing"
                 else:
                     self._check_running(state, product, attempt_id, principal)
+                    report_attempt = self.store.reporting_enabled or bool(state.get("reportTaskId"))
+                    task_id = ensure_task(state, product_id, attempt_id) if report_attempt else None
                     if outcome == "completed":
                         version = hashlib.sha256((product["package"] or "").encode("utf-8")).hexdigest()
                         if not expected_version or version != expected_version:
@@ -295,6 +310,11 @@ class WorkflowService:
                             _group_allowed(principal, next_group)
                             self._begin_move(conn, db, self.store, product, state, next_group, "advance")
                             move = True
+                    if report_attempt:
+                        if move:
+                            state["pendingMove"]["reporting"] = move_context(product, attempt_id, task_id)
+                        self.store.enqueue_locked(db, result_event(state, product, attempt_id, outcome, routing=move), force=True)
+                        self.store.enqueue_locked(db, work_event(state, product, attempt_id, outcome), force=True)
                     self.store.put_locked(db, state)
         if move:
             self.reconcile(product_id)
@@ -316,6 +336,10 @@ class WorkflowService:
                     raise WorkflowError(409, "请选择待人工分组以外的环节")
                 _event(state, "resumed", None)
                 self._begin_move(conn, db, self.store, product, state, target, "resume")
+                if self.store.reporting_enabled:
+                    # A human resume is not another AI attempt.
+                    state["pendingMove"]["reporting"] = move_context(product, None, None)
+                    self.store.put_locked(db, state)
         self.reconcile(product_id)
         return public_state(self.store.read([product_id])[product_id])
 
@@ -334,10 +358,18 @@ class WorkflowService:
                 if not state or state.get("status") != "routing":
                     return False
                 move = state.get("pendingMove") or {}
+                report_context = move.get("reporting")
                 if not product:
                     state.update(status="conflict", routingError="商品已不存在", updatedAt=timestamp())
+                    if isinstance(report_context, dict):
+                        self.store.enqueue_locked(db, routing_event(report_context, move.get("targetGroupId"),
+                                                                    "failed", "product_missing"), force=True)
                 elif product["group_id"] == move.get("targetGroupId"):
                     kind = move.get("kind")
+                    if isinstance(report_context, dict):
+                        # The target was read after PostgreSQL committed the move.
+                        self.store.enqueue_locked(db, routing_event(report_context, move.get("targetGroupId"),
+                                                                    "completed"), force=True)
                     if kind == "manual":
                         state.update(status="manual", manualGroupId=product["group_id"], pendingMove=None,
                                      routingError=None, updatedAt=timestamp())
@@ -347,6 +379,9 @@ class WorkflowService:
                 elif product["group_id"] != move.get("sourceGroupId"):
                     state.update(status="conflict", conflictGroupId=product["group_id"],
                                  routingError="商品分组已变更，未自动覆盖", updatedAt=timestamp())
+                    if isinstance(report_context, dict):
+                        self.store.enqueue_locked(db, routing_event(report_context, move.get("targetGroupId"),
+                                                                    "failed", "group_changed"), force=True)
                 else:
                     try:
                         self._destination(conn, move.get("targetGroupId"))

@@ -72,6 +72,8 @@ Remove-Item Env:GIT_LFS_SKIP_SMUDGE
 
 AI 使用商品库的请求格式见 [AI 接口说明](docs/ai-integration-guide.md)；商品处理状态、按环节失败计数和统一转人工规则见 [AI 商品处理说明](docs/ai-product-workflow.md)。此功能不接管待上架商品池或上架软件的多店随机选择。
 
+商品处理事件向统一汇总服务回传的配置、事务边界和隔离验证见 [商品处理汇总回传](docs/ai-workflow-reporting-20261202.md)。
+
 ```sh
 python scripts/verify-source-baseline.py
 # 在 backend 目录
