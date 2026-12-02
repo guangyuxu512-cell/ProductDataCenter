@@ -65,6 +65,12 @@ class Settings(BaseSettings):
     direct_worker_precheck_enabled: bool = False
     # Stop new direct claims while allowing leased work to finish and report.
     direct_worker_precheck_drain: bool = False
+    # Explicit per-device migration; an empty list keeps existing routing.
+    # This is a comma-separated set of device UUIDs, not credentials.
+    direct_workstation_precheck_devices: str = ""
+    # Set only after the former central precheck queue is confirmed drained.
+    # Then workstation claims do not depend on the retired queue endpoint.
+    direct_workstation_legacy_queue_drained: bool = False
     # Existing private persistent cache; direct prechecks temporarily retain
     # task metadata here. It never stores cookies or full Sessions.
     category_cache_file: Path | None = None

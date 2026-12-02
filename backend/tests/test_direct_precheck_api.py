@@ -1,3 +1,4 @@
+import hashlib
 import json
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -9,7 +10,7 @@ from fastapi.testclient import TestClient
 from app.core.config import Settings
 from app.main import create_application
 from app.modules.category_lookup.cache import CategoryCache
-from app.modules.central.client import CentralConnectionError, CentralDeviceShop
+from app.modules.central.client import CentralConnectionError, CentralDeviceShop, CentralPrecheckExecutorShop
 from app.modules.prechecks.direct_store import DirectTaskStore
 from app.modules.prechecks.runner import PrecheckRunner
 from app.modules.prechecks import direct_api
@@ -27,6 +28,8 @@ def setup(tmp_path, monkeypatch, *, requested_shop=False, operation="schema", pa
         def authenticate_worker(self, identity, value):
             assert identity == device and value == token
             calls.append("identity")
+        def authenticate_workstation(self, identity, value):
+            self.authenticate_worker(identity, value)
         def legacy_prechecks_inflight(self):
             calls.append("legacy")
             return 0
@@ -106,6 +109,84 @@ def test_direct_claim_rejects_missing_or_unapproved_device_credential(tmp_path, 
     assert response.status_code == 403
     assert headers["Authorization"] not in response.text
     assert calls == []
+
+
+def test_workstation_claim_requires_explicit_cutover_and_current_authorized_instance(tmp_path, monkeypatch):
+    client, task_id, headers, _, _, device = setup(tmp_path, monkeypatch)
+    settings = direct_api.get_settings()
+    central = direct_api.CentralApplicationClient
+    instance = uuid4()
+    old = central.list_device_shops(None)[0].model_dump(mode="json")
+    old.pop("worker_version")
+    row = CentralPrecheckExecutorShop(**old, executor_kind="workstation", executor_version="0.6.0-dev.109",
+                                      instance_id=instance, generation=4)
+    monkeypatch.setattr(central, "list_precheck_executor_shops", lambda _, scope, kind: [row], raising=False)
+    native_headers = {**headers, "X-Precheck-Instance": str(instance), "X-Precheck-Generation": "4"}
+    path = "/api/v1/direct-precheck-workstation/claim"
+    assert client.post(path, headers=native_headers).status_code == 204
+    monkeypatch.setattr(direct_api, "get_settings", lambda: settings.model_copy(
+        update={"direct_workstation_precheck_devices": str(device)}))
+    assert client.post("/api/v1/direct-precheck-worker/claim", headers=headers).status_code == 204
+    assert client.post(path, headers={**native_headers, "X-Precheck-Generation": "3"}).status_code == 204
+    assert client.post(path, headers={**native_headers, "X-Precheck-Instance": str(uuid4())}).status_code == 204
+    assert client.post(path, headers={**native_headers, "X-Precheck-Generation": "0"}).status_code == 422
+    claim = client.post(path, headers=native_headers)
+    assert claim.status_code == 200 and claim.json()["task_id"] == task_id
+    assert claim.json()["input"]["session_revision"] == "a" * 64
+    attempt = claim.json()["direct_attempt"]
+    stored = DirectTaskStore(settings.category_cache_file).current(task_id, device_id=str(device),
+              credential_hash=hashlib.sha256(headers["Authorization"][7:].encode()).hexdigest(),
+              attempt=attempt)
+    assert stored["executor_kind"] == "workstation" and stored["instance_id"] == str(instance)
+    assert stored["generation"] == 4
+    native_headers["X-Precheck-Attempt"] = str(attempt)
+    assert client.post(f"/api/v1/direct-precheck-workstation/{task_id}/renew", headers=native_headers).status_code == 200
+    terminal = {"status": "success", "result": {"kind": "douyin.category_schema", "category_id": "123",
+        "device_id": str(device), "local_shop_id": "local", "platform_shop_id": "123", "items": [],
+        "http_status": 200, "platform_code": 0}, "error_code": None, "error_message": None}
+    path = f"/api/v1/direct-precheck-workstation/{task_id}/result"
+    assert client.post(path, headers=native_headers, json=terminal).status_code == 200
+
+
+def test_cutover_does_not_drop_old_lease_or_receipt(tmp_path, monkeypatch):
+    client, task_id, headers, _, received, device = setup(tmp_path, monkeypatch)
+    settings = direct_api.get_settings()
+    claim = client.post("/api/v1/direct-precheck-worker/claim", headers=headers).json()
+    monkeypatch.setattr(direct_api, "get_settings", lambda: settings.model_copy(
+        update={"direct_workstation_precheck_devices": str(device)}))
+    headers["X-Precheck-Attempt"] = str(claim["direct_attempt"])
+    assert client.post(f"/api/v1/direct-precheck-worker/{task_id}/renew", headers=headers).status_code == 200
+    terminal = {"status": "success", "result": {"kind": "douyin.category_schema", "category_id": "123",
+        "device_id": str(device), "local_shop_id": "local", "platform_shop_id": "123", "items": [],
+        "http_status": 200, "platform_code": 0}, "error_code": None, "error_message": None}
+    path = f"/api/v1/direct-precheck-worker/{task_id}/result"
+    assert client.post(path, headers=headers, json=terminal).status_code == 200
+    assert client.post(path, headers=headers, json=terminal).status_code == 200
+    assert len(received) == 1
+
+
+def test_drained_workstation_claim_does_not_depend_on_retired_central_queue(tmp_path, monkeypatch):
+    client, task_id, headers, _, _, device = setup(tmp_path, monkeypatch)
+    settings = direct_api.get_settings()
+    central = direct_api.CentralApplicationClient
+    instance = uuid4()
+    row = central.list_device_shops(None)[0].model_dump(mode="json")
+    row.pop("worker_version")
+    row = CentralPrecheckExecutorShop(**row, executor_kind="workstation", executor_version="0.6.0-dev.109",
+                                     instance_id=instance, generation=1)
+    monkeypatch.setattr(central, "list_precheck_executor_shops", lambda _, scope, kind: [row], raising=False)
+    def unavailable(_):
+        raise CentralConnectionError("upstream_unavailable")
+    monkeypatch.setattr(central, "legacy_prechecks_inflight", unavailable)
+    configured = settings.model_copy(update={"direct_workstation_precheck_devices": str(device)})
+    monkeypatch.setattr(direct_api, "get_settings", lambda: configured)
+    native = {**headers, "X-Precheck-Instance": str(instance), "X-Precheck-Generation": "1"}
+    path = "/api/v1/direct-precheck-workstation/claim"
+    assert client.post(path, headers=native).status_code == 503
+    monkeypatch.setattr(direct_api, "get_settings", lambda: configured.model_copy(
+        update={"direct_workstation_legacy_queue_drained": True}))
+    claim = client.post(path, headers=native)
+    assert claim.status_code == 200 and claim.json()["task_id"] == task_id
 
 
 def test_existing_assignment_rejects_a_different_device_credential(tmp_path, monkeypatch):

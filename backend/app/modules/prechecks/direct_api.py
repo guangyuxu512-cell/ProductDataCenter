@@ -25,6 +25,7 @@ from .worker_delivery import MAX_BODY, WorkerDelivery
 
 
 router = APIRouter(prefix="/api/v1/direct-precheck-worker", tags=["direct-precheck-worker"])
+workstation_router = APIRouter(prefix="/api/v1/direct-precheck-workstation", tags=["direct-precheck-workstation"])
 _LOOKUP = re.compile(r"^lookup:[0-9a-f]{32}$")
 _prune_lock = threading.Lock()
 _next_prune = 0.0
@@ -68,25 +69,49 @@ def _attempt(value: str | None) -> int:
     return int(value)
 
 
-def _claim(device: UUID, token: str, digest: str):
+def _workstation_devices(settings) -> set[UUID]:
+    try:
+        return {UUID(item.strip()) for item in settings.direct_workstation_precheck_devices.split(",") if item.strip()}
+    except (AttributeError, ValueError):
+        raise HTTPException(503, "设备预检配置无效") from None
+
+
+def _claim(device: UUID, token: str, digest: str, *, executor_kind: str = "worker",
+           instance_id: UUID | None = None, generation: int | None = None):
     settings = _enabled(require_claim=True)
     if settings.direct_worker_precheck_drain:
         return None
     central = CentralApplicationClient(settings)
     try:
-        central.authenticate_worker(device, token)
+        if executor_kind == "workstation":
+            central.authenticate_workstation(device, token)
+        else:
+            central.authenticate_worker(device, token)
+        # A single device is assigned to one executor for new work. Existing
+        # leases and exact-byte receipts stay valid throughout the transition.
+        switched = device in _workstation_devices(settings)
+        if switched != (executor_kind == "workstation"):
+            return None
         # Old tasks can still be in flight while a new image is rolled out.
         # Leave new product-owned jobs queued until those tasks are settled.
-        if central.legacy_prechecks_inflight():
+        if (executor_kind != "workstation" or not settings.direct_workstation_legacy_queue_drained) and central.legacy_prechecks_inflight():
             return None
-        shops = [item.model_dump(mode="json") for item in central.list_device_shops()]
+        if executor_kind == "workstation":
+            shops = [item.model_dump(mode="json") for item in central.list_precheck_executor_shops(device, "workstation")
+                     if item.executor_kind == "workstation" and item.device_id == device
+                     and item.instance_id == instance_id and item.generation == generation
+                     and item.session_revision is not None]
+        else:
+            shops = [item.model_dump(mode="json") for item in central.list_device_shops()]
     except CentralConnectionError as error:
         raise HTTPException(403 if error.reason == "worker_denied" else 503,
                             "设备未授权" if error.reason == "worker_denied" else "设备状态暂不可用") from None
     store = DirectTaskStore(settings.category_cache_file)
     _prune_if_due(store)
     for _ in range(10):
-        task = store.claim(device_id=str(device), credential_hash=digest, shops=shops)
+        assignment = ({"executor_kind": "workstation", "instance_id": str(instance_id), "generation": generation}
+                      if executor_kind == "workstation" else {})
+        task = store.claim(device_id=str(device), credential_hash=digest, shops=shops, **assignment)
         if task is None:
             return None
         if not _LOOKUP.fullmatch(task["product_id"]):
@@ -106,6 +131,8 @@ def _claim(device: UUID, token: str, digest: str):
         values.pop("require_schema_hints", None)
         values.pop("require_schema_unit_rules", None)
         values.update({"local_shop_id": task["local_shop_id"], "platform_shop_id": task["platform_shop_id"]})
+        if executor_kind == "workstation":
+            values["session_revision"] = task["session_revision"]
         if task["operation"] != "schema":
             values["operation"] = task["operation"]
         return {"task_id": task["task_id"], "skill_id": "douyin.category_schema", "input": values,
@@ -129,7 +156,30 @@ async def claim(response: Response, authorization: str | None = Header(default=N
     return task if task else Response(status_code=204, headers={"Cache-Control": "no-store"})
 
 
+@workstation_router.post("/claim")
+async def workstation_claim(response: Response, authorization: str | None = Header(default=None),
+                            device: str | None = Header(default=None, alias="X-Device-ID"),
+                            instance: str | None = Header(default=None, alias="X-Precheck-Instance"),
+                            generation: str | None = Header(default=None, alias="X-Precheck-Generation")):
+    _enabled(require_claim=True)
+    device_id, token, digest = _identity(authorization, device)
+    try:
+        instance_id = UUID(instance or "")
+    except ValueError:
+        raise HTTPException(422, "设备预检实例无效") from None
+    if not generation or not re.fullmatch(r"[1-9][0-9]{0,15}", generation) or int(generation) > 9007199254740991:
+        raise HTTPException(422, "设备预检代次无效")
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        task = await run_in_threadpool(_claim, device_id, token, digest, executor_kind="workstation",
+                                       instance_id=instance_id, generation=int(generation))
+    except DirectTaskUnavailable:
+        raise HTTPException(503, "预检队列暂不可用") from None
+    return task if task else Response(status_code=204, headers={"Cache-Control": "no-store"})
+
+
 @router.post("/{task_id}/renew")
+@workstation_router.post("/{task_id}/renew")
 async def renew(task_id: UUID, response: Response, authorization: str | None = Header(default=None),
                 device: str | None = Header(default=None, alias="X-Device-ID"),
                 attempt: str | None = Header(default=None, alias="X-Precheck-Attempt")):
@@ -229,6 +279,7 @@ def _receive(task_id: UUID, device: UUID, credential_hash: str, attempt: int, bo
 
 
 @router.post("/{task_id}/result")
+@workstation_router.post("/{task_id}/result")
 async def result(task_id: UUID, request: Request, response: Response, authorization: str | None = Header(default=None),
                  device: str | None = Header(default=None, alias="X-Device-ID"),
                  attempt: str | None = Header(default=None, alias="X-Precheck-Attempt")):
