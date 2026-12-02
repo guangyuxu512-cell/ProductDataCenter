@@ -222,7 +222,8 @@ def _seed_snapshot(store, sequence=1, statuses=("sent", "pending")):
     with store.transaction() as db:
         db.execute("INSERT INTO workflow_reporting_snapshots VALUES(?,?,?,?)",
                    (snapshot, sequence, occurred, len(statuses)))
-        db.execute("INSERT INTO workflow_reporting_snapshot_meta(collection,sequence,last_sample_at) VALUES(?,?,?)",
+        db.execute("INSERT INTO workflow_reporting_snapshot_meta(collection,sequence,last_sample_at) VALUES(?,?,?) "
+                   "ON CONFLICT(collection) DO UPDATE SET sequence=excluded.sequence",
                    ("product-groups", sequence, 0))
         for index, status in enumerate(statuses):
             _, _, event = make_work_event()
@@ -303,19 +304,57 @@ def test_snapshot_reconcile_fails_closed_on_conflicts(tmp_path, monkeypatch, kin
         db.close()
 
 
-def test_snapshot_reconcile_aligns_remote_high_water_without_discarding_pending(tmp_path, monkeypatch):
+def test_snapshot_reconcile_rejects_remote_ahead_of_older_local_backup(tmp_path, monkeypatch):
     monkeypatch.setattr("app.modules.ai_workflow.group_snapshot._check_scope", lambda conn: None)
     store = WorkflowStore(tmp_path / "snapshot.sqlite3", reporting_enabled=True)
     _, _, parts = _seed_snapshot(store, statuses=("pending", "pending"))
     remote_id = str(uuid4())
-    assert SnapshotReconciler(_ScopeEngine(), store, _SnapshotClient(5, remote_id)).reconcile() == 5
+    _, _, regular = make_work_event()
+    with store.transaction() as db:
+        store.enqueue_locked(db, regular)
+    with pytest.raises(SnapshotUnavailable, match="local_history_missing"):
+        SnapshotReconciler(_ScopeEngine(), store, _SnapshotClient(5, remote_id)).reconcile()
     db = store._open(False)
     try:
-        assert db.execute("SELECT sequence FROM workflow_reporting_snapshot_meta WHERE collection='product-groups'").fetchone()[0] == 5
-        assert db.execute("SELECT count(*) FROM workflow_reporting_outbox WHERE status='pending'").fetchone()[0] == 2
+        assert db.execute("SELECT sequence,blocked_reason FROM workflow_reporting_snapshot_meta "
+                          "WHERE collection='product-groups'").fetchone() == (1, "conflict")
+        assert db.execute("SELECT count(*) FROM workflow_reporting_outbox WHERE status='pending'").fetchone()[0] == 3
     finally:
         db.close()
-    assert ReportingOutbox(store).reserve(0, allow_snapshots=True)["eventId"] == parts[0]["eventId"]
+    assert ReportingOutbox(store).reserve(0, allow_snapshots=True)["eventId"] == regular["eventId"]
+    assert all(part["eventId"] in {event["eventId"] for event in events(store)} for part in parts)
+
+
+def test_snapshot_reconcile_rejects_empty_local_store_with_remote_history(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.modules.ai_workflow.group_snapshot._check_scope", lambda conn: None)
+    store = WorkflowStore(tmp_path / "empty-local.sqlite3", reporting_enabled=True)
+    _, _, regular = make_work_event()
+    with store.transaction() as db:
+        store.enqueue_locked(db, regular)
+    with pytest.raises(SnapshotUnavailable, match="local_history_missing"):
+        SnapshotReconciler(_ScopeEngine(), store, _SnapshotClient(1, str(uuid4()))).reconcile()
+    with store.transaction() as db:
+        assert db.execute("SELECT sequence,blocked_reason FROM workflow_reporting_snapshot_meta "
+                          "WHERE collection='product-groups'").fetchone() == (0, "conflict")
+    assert ReportingOutbox(store).reserve(0, allow_snapshots=True)["eventId"] == regular["eventId"]
+
+
+def test_snapshot_reconcile_rejects_gap_in_local_history(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.modules.ai_workflow.group_snapshot._check_scope", lambda conn: None)
+    store = WorkflowStore(tmp_path / "missing-local.sqlite3", reporting_enabled=True)
+    snapshot, _, _ = _seed_snapshot(store, sequence=2, statuses=("pending", "pending"))
+    with pytest.raises(SnapshotUnavailable, match="local_history_missing"):
+        SnapshotReconciler(_ScopeEngine(), store, _SnapshotClient(2, snapshot)).reconcile()
+
+
+def test_snapshot_reconcile_accepts_newer_locally_pending_snapshot(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.modules.ai_workflow.group_snapshot._check_scope", lambda conn: None)
+    store = WorkflowStore(tmp_path / "local-ahead.sqlite3", reporting_enabled=True)
+    first_id, occurred, first_parts = _seed_snapshot(store, statuses=("sent", "sent"))
+    _, _, pending = _seed_snapshot(store, sequence=2, statuses=("pending", "pending"))
+    client = _SnapshotClient(1, first_id, {1: _remote_snapshot(1, first_id, occurred, first_parts)})
+    assert SnapshotReconciler(_ScopeEngine(), store, client).reconcile() == 1
+    assert ReportingOutbox(store).reserve(0, allow_snapshots=True)["eventId"] == pending[0]["eventId"]
 
 
 def test_snapshot_reconcile_rejects_missing_watermark_snapshot(tmp_path, monkeypatch):
@@ -331,11 +370,12 @@ def test_snapshot_reconcile_rejects_different_current_snapshot_id(tmp_path, monk
     monkeypatch.setattr("app.modules.ai_workflow.group_snapshot._check_scope", lambda conn: None)
     store = WorkflowStore(tmp_path / "snapshot.sqlite3", reporting_enabled=True)
     snapshot, occurred, parts = _seed_snapshot(store)
+    newest, _, _ = _seed_snapshot(store, sequence=2, statuses=("pending", "pending"))
     class Client(_SnapshotClient):
         def lookup(self, path, *, missing_ok=False):
             if path.endswith("/watermark"):
                 return {"source": "product-library", "collection": "product-groups",
-                        "maxSnapshotSequence": 2, "maxSnapshotId": str(uuid4()),
+                        "maxSnapshotSequence": 2, "maxSnapshotId": newest,
                         "currentSnapshotSequence": 1, "currentSnapshotId": str(uuid4())}
             return _remote_snapshot(1, snapshot, occurred, parts[:1])
     with pytest.raises(SnapshotUnavailable, match="snapshot_identity_conflict"):
@@ -343,12 +383,12 @@ def test_snapshot_reconcile_rejects_different_current_snapshot_id(tmp_path, monk
     assert ReportingOutbox(store).reserve(100, allow_snapshots=True) is None
 
 
-def test_snapshot_reconcile_audits_sent_history_when_remote_is_ahead(tmp_path, monkeypatch):
+def test_snapshot_reconcile_audits_sent_history_when_remote_id_differs(tmp_path, monkeypatch):
     monkeypatch.setattr("app.modules.ai_workflow.group_snapshot._check_scope", lambda conn: None)
     store = WorkflowStore(tmp_path / "snapshot.sqlite3", reporting_enabled=True)
-    _, occurred, parts = _seed_snapshot(store, statuses=("sent", "sent"))
+    snapshot, occurred, parts = _seed_snapshot(store, statuses=("sent", "sent"))
     different_id = str(uuid4())
-    client = _SnapshotClient(5, str(uuid4()), {1: _remote_snapshot(1, different_id, occurred, parts)})
+    client = _SnapshotClient(1, snapshot, {1: _remote_snapshot(1, different_id, occurred, parts)})
     with pytest.raises(SnapshotUnavailable, match="snapshot_identity_conflict"):
         SnapshotReconciler(_ScopeEngine(), store, client).reconcile()
     db = store._open(False)

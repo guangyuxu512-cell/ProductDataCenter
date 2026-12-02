@@ -27,7 +27,7 @@ class SnapshotUnavailable(Exception):
 
 def _block(store, reason: str) -> None:
     hard = {"unresolved_conflict", "snapshot_identity_conflict", "snapshot_part_conflict",
-            "receiver_behind", "local_snapshot_incomplete"}
+            "receiver_behind", "local_snapshot_incomplete", "local_history_missing"}
     try:
         ReportingOutbox(store).block_snapshots("conflict" if reason in hard else
             "scope_unverified" if reason == "scope_unverified" else "reconcile_required")
@@ -235,19 +235,34 @@ class SnapshotReconciler:
             _check_scope(conn)
         maximum, max_id, current, current_id = _watermark(
             self.client.lookup("/api/v1/reporting/group-collections/watermark"))
-        with self.store.transaction() as db:
+        # Initialize the private tables first; take a consistent, read-only
+        # SQLite snapshot and release it before any network request.
+        with self.store.transaction():
+            pass
+        db = self.store._open(False)
+        try:
+            db.execute("BEGIN")
             block = db.execute("SELECT blocked_reason,sequence FROM workflow_reporting_snapshot_meta WHERE collection=?",
                                (_COLLECTION,)).fetchone()
             if block and block[0] == "conflict":
                 raise SnapshotUnavailable("unresolved_conflict")
-            audit_all = maximum > (block[1] if block else 0)
-        db = self.store._open(False)
-        try:
+            count, first, local_max = db.execute("SELECT count(*),min(snapshot_sequence), "
+                "coalesce(max(snapshot_sequence),0) FROM workflow_reporting_snapshots").fetchone()
+            local_sequence = block[1] if block else 0
+            # A fresh installation and an older restored backup are
+            # indistinguishable if the receiver knows a newer snapshot. Never
+            # move the local watermark over data that is no longer present.
+            if (local_sequence != local_max or count != local_max or (count and first != 1)
+                    or maximum > local_max):
+                raise SnapshotUnavailable("local_history_missing")
             selected = db.execute("SELECT s.snapshot_sequence,s.snapshot_id,s.occurred_at,s.part_count "
-                "FROM workflow_reporting_snapshots s WHERE ? OR s.snapshot_sequence>=? OR s.snapshot_sequence=? OR EXISTS ("
+                "FROM workflow_reporting_snapshots s WHERE s.snapshot_sequence>=? OR s.snapshot_sequence=? OR EXISTS ("
                 "SELECT 1 FROM workflow_reporting_snapshot_parts p JOIN workflow_reporting_outbox o "
                 "ON o.event_id=p.event_id WHERE p.snapshot_sequence=s.snapshot_sequence AND o.status='pending') "
-                "ORDER BY s.snapshot_sequence", (audit_all, maximum, current or 0)).fetchall()
+                "ORDER BY s.snapshot_sequence", (maximum, current or 0)).fetchall()
+            selected_sequences = {row[0] for row in selected}
+            if any(sequence not in selected_sequences for sequence in (maximum, current) if sequence):
+                raise SnapshotUnavailable("local_history_missing")
             local = []
             for sequence, snapshot_id, occurred, count in selected:
                 parts = db.execute("SELECT p.part_index,p.event_id,o.status,o.last_error "
