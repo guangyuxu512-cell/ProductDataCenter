@@ -153,6 +153,13 @@ def detail(product_id: str, service: Service, principal: Actor):
     return service.detail(product_id) if principal.groups is None else service.detail(product_id, allowed_groups=principal.groups)
 
 
+@router.get("/products/{product_id}/sku-identities", dependencies=[Depends(require_permission("product.read"))])
+def sku_identities(product_id: str, response: Response, service: Service, principal: Actor):
+    response.headers["Cache-Control"] = "no-store"
+    return (service.sku_identities(product_id) if principal.groups is None else
+            service.sku_identities(product_id, allowed_groups=principal.groups))
+
+
 @router.get("/products/{product_id}/edit", dependencies=[Depends(require_permission("product.update")), Depends(require_product_writes)])
 def edit_snapshot(product_id: str, response: Response, service: Service, principal: Actor):
     response.headers["Cache-Control"] = "no-store"

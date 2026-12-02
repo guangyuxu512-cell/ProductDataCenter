@@ -51,6 +51,14 @@ class ProductService:
         return canonical_image_values(snapshot, self.settings.image_public_base_url,
                                       self.settings.image_legacy_base_urls)
 
+    def sku_identities(self, product_id: str, allowed_groups=None):
+        """Expose only current SKU identity fields under existing read scope."""
+        snapshot = (self.repository.edit_snapshot(product_id) if allowed_groups is None else
+                    self.repository.edit_snapshot(product_id, allowed_groups=allowed_groups))
+        return {"productId": product_id, "version": snapshot["version"], "skus": [
+            {"skuId": item["skuId"], "merchantCode": item["merchantCode"]}
+            for item in snapshot["skus"]]}
+
     def _normalize_edit_images(self, edit):
         if edit is None or not hasattr(edit, "model_dump"):
             return edit

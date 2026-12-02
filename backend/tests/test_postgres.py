@@ -265,7 +265,7 @@ def test_operations_sourcing_import_keeps_price_and_supplier_link(engine):
 
 
 def test_operations_import_keeps_sku_code_without_supplier_data(engine):
-    from app.modules.products.schemas import ManualProductCreate
+    from app.modules.products.schemas import ManualProductCreate, ProductEdit
     from app.modules.products.repository import ProductRepository
     body = ManualProductCreate.model_validate({
         'title':'测试商品', 'draftSeed':'a'*32, 'sourcePlatform':'douyin', 'sourceProductId':'1234567899999999998',
@@ -281,6 +281,15 @@ def test_operations_import_keeps_sku_code_without_supplier_data(engine):
         assert detail['sourcing'] is None and detail['transferRef']['draftHash'] == 'b'*64
         snapshot = repo.edit_snapshot(product_id)
         assert snapshot['skus'][0]['merchantCode'] == 'SY123'
+        service = ProductService(repo, Settings(_env_file=None))
+        identities = service.sku_identities(product_id)
+        assert identities['version'] == snapshot['version']
+        assert identities['skus'] == [{'skuId':snapshot['skus'][0]['skuId'], 'merchantCode':'SY123'}]
+        repo.save_edit(product_id, ProductEdit(expectedVersion=snapshot['version'],
+            skus=[{'specIds':snapshot['skus'][0]['specIds'], 'merchantCode':'SY456'}]))
+        updated = service.sku_identities(product_id)
+        assert updated['version'] != identities['version']
+        assert updated['skus'][0]['merchantCode'] == 'SY456'
         assert str(detail['skus'][0]['current_price']) == '20.00'
     finally:
         with engine.begin() as conn:
