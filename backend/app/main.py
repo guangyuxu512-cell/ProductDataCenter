@@ -15,6 +15,7 @@ from app.modules.prechecks.listing_readiness_api import router as listing_readin
 from app.modules.prechecks.sku_rules_api import router as sku_rules_router
 from app.modules.prechecks.worker_delivery import router as worker_precheck_results_router
 from app.modules.prechecks.direct_api import router as direct_precheck_worker_router
+from app.modules.prechecks.direct_api import workstation_router as direct_precheck_workstation_router
 from app.modules.access_tokens.api import router as access_tokens_router
 from app.modules.ai_workflow.api import router as ai_workflow_router
 
@@ -85,6 +86,7 @@ def create_application() -> FastAPI:
     app.include_router(sku_rules_router)
     app.include_router(worker_precheck_results_router)
     app.include_router(direct_precheck_worker_router)
+    app.include_router(direct_precheck_workstation_router)
     app.include_router(access_tokens_router)
     app.include_router(ai_workflow_router)
     # 现有库的 schema_migrations 由手机采集项目唯一管理，本服务不执行 DDL。

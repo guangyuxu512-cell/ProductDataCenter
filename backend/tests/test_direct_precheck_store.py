@@ -1,5 +1,6 @@
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import sqlite3
 from uuid import UUID, uuid4
@@ -21,6 +22,11 @@ def shop(device, platform):
 def enqueue(store, number, **kwargs):
     return store.enqueue(product_id=str(number), revision=1, operation="schema",
                          params={"category_id": "123", "title": "fixture"}, **kwargs)
+
+
+def executor(kind):
+    return ({"executor_kind": kind, "instance_id": "22222222-2222-4222-8222-222222222222", "generation": 1}
+            if kind == "workstation" else {"executor_kind": kind})
 
 
 def test_enqueue_is_revision_idempotent_and_rejects_credentials(tmp_path):
@@ -54,6 +60,59 @@ def test_five_shops_per_device_and_three_per_shop_across_devices(tmp_path):
     assert all(len(rows) <= 15 for rows in per_device.values())
     assert max(Counter(task["platform_shop_id"] for task in claimed).values()) <= 3
     assert len({task["task_id"] for task in claimed}) == len(claimed)
+
+
+@pytest.mark.parametrize("first,second", [("worker", "workstation"), ("workstation", "worker")])
+def test_skip_is_scoped_to_executor_on_same_device(tmp_path, first, second):
+    now = [1000.0]
+    store = DirectTaskStore(tmp_path / "cache.sqlite3", clock=lambda: now[0])
+    device = str(uuid4())
+    entry = shop(device, "123")
+    task_id = store.enqueue(product_id="1", revision=1, operation="schema", params={
+        "category_id": "123", "title": "fixture", "require_schema_unit_rules": True})
+    assert store.claim(device_id=device, credential_hash="a" * 64, **executor(first),
+                       shops=[{**entry, "capability_version": "2.0.0"}]) is None
+    claimed = store.claim(device_id=device, credential_hash="a" * 64, **executor(second), shops=[entry])
+    assert claimed["task_id"] == task_id
+    assert claimed["executor_kind"] == second
+
+
+@pytest.mark.parametrize("first,second", [("worker", "workstation"), ("workstation", "worker")])
+def test_executor_specific_unavailability_does_not_block_other_executor(tmp_path, first, second):
+    now = [1000.0]
+    store = DirectTaskStore(tmp_path / "cache.sqlite3", clock=lambda: now[0])
+    device = str(uuid4())
+    entry = shop(device, "123")
+    task_id = enqueue(store, 1)
+    original = store.claim(device_id=device, credential_hash="a" * 64, **executor(first), shops=[entry])
+    receipt = dict(device_id=device, credential_hash="a" * 64, attempt=original["attempt"], digest="b" * 64)
+    assert store.finish(task_id, **receipt, retry_kind="unavailable", apply_result=lambda _: False)
+    resumed = store.claim(device_id=device, credential_hash="a" * 64, **executor(second), shops=[entry])
+    assert resumed["task_id"] == task_id
+    assert resumed["attempt"] == original["attempt"] + 1
+    assert store.finish(task_id, **receipt, apply_result=lambda _: pytest.fail("receipt applied twice"))
+
+
+def test_mixed_executors_share_existing_device_and_shop_limits(tmp_path):
+    store = DirectTaskStore(tmp_path / "cache.sqlite3")
+    device = str(uuid4())
+    directory = [shop(device, str(number)) for number in range(7)]
+    for number in range(30):
+        enqueue(store, number)
+    with ThreadPoolExecutor(max_workers=20) as pool:
+        futures = [pool.submit(store.claim, device_id=device, credential_hash="a" * 64, shops=directory,
+                               **executor("worker" if index % 2 else "workstation")) for index in range(30)]
+        claimed = [value for future in futures if (value := future.result()) is not None]
+    assert len(claimed) == 15
+    assert len({item["task_id"] for item in claimed}) == 15
+    assert len({item["platform_shop_id"] for item in claimed}) == 5
+    assert max(Counter(item["platform_shop_id"] for item in claimed).values()) == 3
+
+
+def test_unknown_executor_is_not_allowed(tmp_path):
+    store = DirectTaskStore(tmp_path / "cache.sqlite3")
+    with pytest.raises(ValueError):
+        store.claim(device_id=str(uuid4()), credential_hash="a" * 64, shops=[], executor_kind="other")
 
 
 def test_expired_claim_cannot_finish_or_renew_after_reassignment(tmp_path):
@@ -283,6 +342,74 @@ def test_concurrent_claims_never_duplicate_a_task_or_exceed_capacity(tmp_path):
     assert max(Counter(item["platform_shop_id"] for item in claimed).values()) <= 3
     for device in devices:
         assert len({item["platform_shop_id"] for item in claimed if item["device_id"] == device}) <= 5
+
+
+def test_one_hundred_thousand_tasks_survive_mixed_claims_retries_and_restart(tmp_path):
+    """Synthetic load plus interrupted receipts; no production data is involved."""
+    now = [1000.0]
+    path = tmp_path / "large-queue.sqlite3"
+    store = DirectTaskStore(path, clock=lambda: now[0], lease_seconds=30)
+    with store._transaction() as db:
+        for batch in range(100):
+            rows = []
+            for offset in range(1000):
+                number = batch * 1000 + offset
+                task_id = str(UUID(int=number + 1))
+                task = {"product_id": str(number), "revision": 1, "operation": "schema",
+                        "params": {"category_id": "123", "title": "synthetic"}, "requested_shop": None,
+                        "task_id": task_id, "attempt": 0, "created_at": number / 1000}
+                key = _queue_key(task)
+                rows.extend(((PENDING, "*", key, json.dumps(task)),
+                             (INDEX, QUEUE, task_id, json.dumps({"kind": PENDING, "shop": "*", "key": key})),
+                             (IDENTITY, str(number), "1", json.dumps({"task_id": task_id, "request_hash": "a" * 64}))))
+            db.executemany("INSERT INTO category_cache(kind,shop_id,cache_key,payload) VALUES(?,?,?,?)", rows)
+    devices = [str(uuid4()) for _ in range(10)]
+    directory = [shop(device, f"{index}-{number}") for index, device in enumerate(devices) for number in range(8)]
+    with ThreadPoolExecutor(max_workers=15) as pool:
+        jobs = [pool.submit(store.claim, device_id=devices[index % 10], credential_hash="a" * 64, shops=directory,
+                            **executor("worker" if (index // 10) % 2 else "workstation")) for index in range(150)]
+        claimed = [future.result() for future in jobs]
+    assert all(claimed) and len({row["task_id"] for row in claimed}) == 150
+    assert max(Counter(row["platform_shop_id"] for row in claimed).values()) <= 3
+    assert all(len({row["platform_shop_id"] for row in claimed if row["device_id"] == device}) <= 5
+               for device in devices)
+    originals = {row["task_id"]: row for row in claimed}
+    applied = []
+    for row in claimed[:25]:
+        args = dict(device_id=row["device_id"], credential_hash="a" * 64, attempt=row["attempt"],
+                    digest=hashlib.sha256(row["task_id"].encode()).hexdigest())
+        assert store.finish(row["task_id"], **args, apply_result=lambda task: applied.append(task["task_id"]) or True)
+        assert store.finish(row["task_id"], **args, apply_result=lambda _: pytest.fail("duplicate applied"))
+        with pytest.raises(DirectTaskConflict):
+            store.finish(row["task_id"], **{**args, "digest": "b" * 64}, apply_result=lambda _: True)
+    assert len(applied) == len(set(applied)) == 25
+    for row in claimed[25:35]:
+        assert store.finish(row["task_id"], device_id=row["device_id"], credential_hash="a" * 64,
+                            attempt=row["attempt"], digest="c" * 64, retry_kind="unavailable",
+                            apply_result=lambda _: pytest.fail("temporary failure finalized"))
+    interrupted = claimed[35]
+    interrupted_args = dict(device_id=interrupted["device_id"], credential_hash="a" * 64,
+                            attempt=interrupted["attempt"], digest="d" * 64)
+    def network_lost(_):
+        raise OSError("synthetic interrupted delivery")
+    with pytest.raises(OSError):
+        store.finish(interrupted["task_id"], **interrupted_args, apply_result=network_lost)
+    # A new service process reopens the same store after leases expire.
+    now[0] += 31
+    restarted = DirectTaskStore(path, clock=lambda: now[0], lease_seconds=30)
+    replacement = restarted.claim(device_id=devices[0], credential_hash="a" * 64, shops=directory,
+                                  **executor("workstation"))
+    assert replacement and replacement["task_id"] in originals
+    previous = originals[replacement["task_id"]]
+    assert replacement["attempt"] == previous["attempt"] + 1
+    with pytest.raises(DirectTaskConflict):
+        restarted.renew(previous["task_id"], device_id=previous["device_id"], credential_hash="a" * 64,
+                        attempt=previous["attempt"])
+    assert restarted.finish(interrupted["task_id"], **interrupted_args, apply_result=lambda _: True)
+    assert restarted.finish(interrupted["task_id"], **interrupted_args, apply_result=lambda _: pytest.fail("replayed twice"))
+    with restarted._transaction() as db:
+        count = db.execute("SELECT count(*) FROM category_cache WHERE kind IN (?,?,?)", (PENDING, "direct_precheck_running_v1", "direct_precheck_done_v1")).fetchone()[0]
+    assert count == 100000
 
 
 def test_one_hundred_thousand_queued_tasks_fill_seventy_five_slots_in_order():

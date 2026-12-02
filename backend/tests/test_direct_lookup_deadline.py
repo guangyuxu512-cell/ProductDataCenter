@@ -143,6 +143,22 @@ def test_lookup_sets_deadline_only_for_direct_transport(monkeypatch, direct):
         assert before <= calls[0]["expires_at"] <= time.time()
 
 
+def test_native_only_lookup_uses_product_queue_not_retired_worker(monkeypatch):
+    calls = []
+    class DirectClient:
+        def __init__(self, _): pass
+        def submit_worker_precheck(self, *args, **kwargs):
+            calls.append(kwargs)
+            return SimpleNamespace(task_id=uuid4())
+    monkeypatch.setattr("app.modules.prechecks.direct_client.DirectPrecheckClient", DirectClient)
+    settings = SimpleNamespace(worker_precheck_enabled=False, direct_worker_precheck_enabled=False,
+                               native_workstation_precheck_enabled=True, sku_rule_precheck_enabled=False,
+                               category_cache_file=None)
+    with pytest.raises(worker_lookup.LookupError, match="worker_timeout"):
+        worker_lookup.lookup(settings, operation="schema", category_id="123", title="fixture", shop_id=None, timeout=0)
+    assert calls and "expires_at" in calls[0]
+
+
 def test_timed_out_lookup_cannot_be_claimed_through_the_real_direct_client(memory_store, monkeypatch):
     from app.modules.prechecks.direct_client import DirectPrecheckClient
 

@@ -1,8 +1,29 @@
 from functools import lru_cache
 from pathlib import Path
+from uuid import UUID
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def precheck_execution_enabled(settings) -> bool:
+    return bool(getattr(settings, "worker_precheck_enabled", False) or
+                getattr(settings, "native_workstation_precheck_enabled", False))
+
+
+def direct_precheck_execution_enabled(settings) -> bool:
+    return bool(getattr(settings, "direct_worker_precheck_enabled", False) or
+                getattr(settings, "native_workstation_precheck_enabled", False))
+
+
+def workstation_device_ids(settings) -> set[UUID]:
+    value = getattr(settings, "direct_workstation_precheck_devices", "")
+    if not isinstance(value, str) or len(value) > 20000:
+        raise ValueError("invalid workstation devices")
+    parts = [part.strip() for part in value.split(",") if part.strip()]
+    if len(parts) > 500:
+        raise ValueError("too many workstation devices")
+    return {UUID(part) for part in parts}
 
 
 class Settings(BaseSettings):
@@ -65,6 +86,14 @@ class Settings(BaseSettings):
     direct_worker_precheck_enabled: bool = False
     # Stop new direct claims while allowing leased work to finish and report.
     direct_worker_precheck_drain: bool = False
+    # Explicit per-device migration; an empty list keeps existing routing.
+    # This is a comma-separated set of device UUIDs, not credentials.
+    direct_workstation_precheck_devices: str = ""
+    # Native RPA can run independently after the legacy executor is retired.
+    native_workstation_precheck_enabled: bool = False
+    # Set only after the former central precheck queue is confirmed drained.
+    # Then workstation claims do not depend on the retired queue endpoint.
+    direct_workstation_legacy_queue_drained: bool = False
     # Existing private persistent cache; direct prechecks temporarily retain
     # task metadata here. It never stores cookies or full Sessions.
     category_cache_file: Path | None = None

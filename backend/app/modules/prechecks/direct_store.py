@@ -216,7 +216,8 @@ class DirectTaskStore:
                 self._expire_lookup(db, task, kind=RUNNING, shop=device, key=task_id, now=now)
                 continue
             for key in ("device_id", "local_shop_id", "platform_shop_id", "session_revision", "credential_hash",
-                        "lease_until", "completion_digest", "completion_until", "completion_nonce"):
+                        "executor_kind", "instance_id", "generation", "lease_until", "completion_digest",
+                        "completion_until", "completion_nonce"):
                 task.pop(key, None)
             queue_shop = task.get("requested_shop") or "*"
             self._delete(db, RUNNING, device, task_id)
@@ -225,8 +226,18 @@ class DirectTaskStore:
             self._put(db, INDEX, QUEUE, task_id, {"kind": PENDING, "shop": queue_shop, "key": key})
         return active
 
-    def claim(self, *, device_id: str, credential_hash: str, shops: list[dict]) -> dict | None:
+    def claim(self, *, device_id: str, credential_hash: str, shops: list[dict],
+              executor_kind: str = "worker", instance_id: str | None = None,
+              generation: int | None = None) -> dict | None:
         device_id = str(UUID(device_id))
+        if executor_kind not in {"worker", "workstation"}:
+            raise ValueError("invalid executor kind")
+        if executor_kind == "workstation":
+            if not isinstance(instance_id, str) or type(generation) is not int or not 1 <= generation <= 9007199254740991:
+                raise ValueError("invalid workstation instance")
+            instance_id = str(UUID(instance_id))
+        elif instance_id is not None or generation is not None:
+            raise ValueError("invalid worker instance")
         if len(credential_hash) != 64 or any(c not in "0123456789abcdef" for c in credential_hash):
             raise ValueError("invalid credential digest")
         with self._transaction() as db:
@@ -252,7 +263,10 @@ class DirectTaskStore:
             # Read the head of each authorized shop using the existing primary
             # key, then merge by queue time. A busy unscoped queue must not
             # starve explicitly selected shops (or vice versa).
-            skip_path = f'$.device_skip_until."{device_id}"'
+            # Preserve existing Worker skips but avoid delaying a workstation on
+            # the same device when only the Worker's capabilities are missing.
+            skip_key = device_id if executor_kind == "worker" else f"{device_id}:{executor_kind}"
+            skip_path = f'$.device_skip_until."{skip_key}"'
             rows = []
             for queue_shop in choices:
                 rows.extend(db.execute(_PENDING_QUERY, (PENDING, queue_shop, now, skip_path, now,
@@ -268,7 +282,7 @@ class DirectTaskStore:
                 avoid = set(task.get("avoid_platform_shops", []))
                 blocked = {tuple(value) for value in task.get("avoid_snapshots", [])}
                 unavailable = {(value[0], value[1], value[2]) for value in task.get("unavailable_until", [])
-                               if value[3] > now}
+                               if value[3] > now and (value[4] if len(value) > 4 else "worker") == executor_kind}
                 eligible = [entry for entry in candidates if (queue_shop == "*" or str(entry[2]["shop_id"]) == queue_shop)
                             and entry[2]["platform_shop_id"] not in avoid
                             and _supports(task, entry[2])
@@ -280,7 +294,7 @@ class DirectTaskStore:
                 # This device may lack a usable session while another device
                 # can run the same task immediately. Defer only this device.
                 skips = {key: value for key, value in task.get("device_skip_until", {}).items() if value > now}
-                skips[device_id] = now + 30
+                skips[skip_key] = now + 30
                 task["device_skip_until"] = skips
                 self._put(db, PENDING, queue_shop, queue_key, task)
             if not eligible:
@@ -289,7 +303,9 @@ class DirectTaskStore:
             task.update({"attempt": task["attempt"] + 1, "device_id": device_id,
                          "local_shop_id": selected["local_shop_id"], "platform_shop_id": selected["platform_shop_id"],
                          "session_revision": selected.get("session_revision"), "credential_hash": credential_hash,
-                         "lease_until": now + self.lease_seconds})
+                         "executor_kind": executor_kind, "lease_until": now + self.lease_seconds})
+            if executor_kind == "workstation":
+                task.update({"instance_id": instance_id, "generation": generation})
             self._delete(db, PENDING, queue_shop, queue_key)
             self._put(db, RUNNING, device_id, task_id, task)
             self._put(db, INDEX, QUEUE, task_id, {"kind": RUNNING, "shop": device_id})
@@ -381,7 +397,10 @@ class DirectTaskStore:
                         snapshots.append(snapshot)
                 elif retry_kind == "unavailable":
                     recent = [value for value in task.get("unavailable_until", []) if value[3] > self.clock()]
-                    recent.append([device_id, task["local_shop_id"], task["platform_shop_id"], self.clock() + 60])
+                    snapshot = [device_id, task["local_shop_id"], task["platform_shop_id"], self.clock() + 60]
+                    if task.get("executor_kind", "worker") != "worker":
+                        snapshot.append(task["executor_kind"])
+                    recent.append(snapshot)
                     task["unavailable_until"] = recent
                 else:
                     # Signing failed before any platform call. Retry the same
@@ -389,7 +408,8 @@ class DirectTaskStore:
                     task["not_before"] = self.clock() + 15
                 self._put(db, RECEIPT, task_id, str(attempt), {"device_id": device_id,
                           "credential_hash": credential_hash, "digest": digest, "accepted": True})
-                for key in ("device_id", "local_shop_id", "platform_shop_id", "session_revision", "credential_hash", "lease_until"):
+                for key in ("device_id", "local_shop_id", "platform_shop_id", "session_revision", "credential_hash",
+                            "executor_kind", "instance_id", "generation", "lease_until"):
                     task.pop(key, None)
                 queue_shop = task.get("requested_shop") or "*"
                 self._delete(db, RUNNING, device_id, task_id)

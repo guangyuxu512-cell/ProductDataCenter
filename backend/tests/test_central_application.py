@@ -65,6 +65,83 @@ def test_device_shop_directory_preserves_device_identity(configured):
     assert not hasattr(mapping, "cookies")
 
 
+def test_native_executor_directory_is_versioned_strict_and_no_store(configured):
+    device, shop_id, instance = uuid4(), uuid4(), uuid4()
+    entry = {"device_id": str(device), "local_shop_id": "local", "platform_shop_id": "123",
+             "shop_id": str(shop_id), "display_name": "测试店铺", "platform": "douyin",
+             "session_status": "captured", "session_revision": "a" * 64,
+             "executor_kind": "workstation", "executor_version": "0.6.0-dev.109",
+             "capability_version": "2.0.3", "instance_id": str(instance), "generation": 1}
+    def response(body, cache="no-store"):
+        def handler(request):
+            assert request.url.path == "/internal/applications/v1/workstations/precheck-device-shops"
+            assert dict(request.url.params) == {"device_id": str(device), "executor_kind": "workstation"}
+            assert request.headers["Authorization"] == "Bearer " + APPLICATION_TOKEN
+            return httpx.Response(200, headers={"Cache-Control": cache}, json=body)
+        return mock_client(configured, handler)
+    row = response([entry]).list_precheck_executor_shops(device, "workstation")[0]
+    assert row.device_id == device and row.instance_id == instance and row.generation == 1
+    legacy = {**entry, "executor_kind": "worker", "instance_id": None, "generation": None}
+    assert response([legacy]).list_precheck_executor_shops(device, "workstation")[0].executor_kind == "worker"
+    for invalid in ({**entry, "generation": True}, {**entry, "instance_id": None},
+                    {**legacy, "generation": 1}, {**entry, "cookie": "must-not-be-accepted"}):
+        with pytest.raises(CentralConnectionError, match="invalid_response"):
+            response([invalid]).list_precheck_executor_shops(device, "workstation")
+    with pytest.raises(CentralConnectionError, match="invalid_response"):
+        response([entry], cache="private").list_precheck_executor_shops(device, "workstation")
+
+
+def test_native_executor_directory_accepts_five_hundred_full_unicode_shop_rows(configured):
+    import json
+    device, shop_id, instance = uuid4(), uuid4(), uuid4()
+    entry = {"device_id": str(device), "local_shop_id": "店" * 160, "platform_shop_id": "货" * 160,
+             "shop_id": str(shop_id), "display_name": "🛍" * 200, "platform": "douyin",
+             "session_status": "captured", "session_revision": "a" * 64,
+             "executor_kind": "workstation", "executor_version": "0.6.0-dev.109",
+             "capability_version": "2.0.3", "instance_id": str(instance), "generation": 1}
+    body = json.dumps([entry] * 500, ensure_ascii=False).encode("utf-8")
+    assert 1024 * 1024 < len(body) < 2 * 1024 * 1024
+    client = mock_client(configured, lambda _: httpx.Response(200, headers={"Cache-Control": "no-store"}, content=body))
+    assert len(client.list_precheck_executor_shops(device, "workstation")) == 500
+
+
+def test_native_only_shop_list_never_uses_worker_directory(configured):
+    device, shop_id, instance = uuid4(), uuid4(), uuid4()
+    native = {"device_id": str(device), "local_shop_id": "local", "platform_shop_id": "123",
+              "shop_id": str(shop_id), "display_name": "测试店铺", "platform": "douyin",
+              "session_status": "captured", "session_revision": "a" * 64,
+              "executor_kind": "workstation", "executor_version": "0.6.0-dev.109",
+              "capability_version": "2.0.3", "instance_id": str(instance), "generation": 1}
+    settings = configured.model_copy(update={"worker_precheck_enabled": False,
+        "native_workstation_precheck_enabled": True, "direct_workstation_precheck_devices": str(device)})
+    calls = []
+    def handler(request):
+        calls.append(request.url.path)
+        assert request.url.path == "/internal/applications/v1/workstations/precheck-device-shops"
+        return httpx.Response(200, headers={"Cache-Control": "no-store"}, json=[native])
+    shops = mock_client(settings, handler).list_shops()
+    assert len(shops) == 1 and shops[0].shop_id == shop_id
+    assert calls == ["/internal/applications/v1/workstations/precheck-device-shops"]
+
+
+def test_mixed_shop_list_excludes_worker_rows_for_switched_devices(configured):
+    migrated, other, instance = uuid4(), uuid4(), uuid4()
+    old_shop, new_shop, other_shop = uuid4(), uuid4(), uuid4()
+    base = {"local_shop_id": "local", "platform_shop_id": "123", "display_name": "测试店铺",
+            "platform": "douyin", "session_status": "captured", "session_revision": "a" * 64,
+            "capability_version": "2.0.3"}
+    legacy = [{**base, "device_id": str(device), "shop_id": str(shop_id), "worker_version": "0.5.27"}
+              for device, shop_id in ((migrated, old_shop), (other, other_shop))]
+    native = {**base, "device_id": str(migrated), "shop_id": str(new_shop), "executor_kind": "workstation",
+              "executor_version": "0.6.0-dev.109", "instance_id": str(instance), "generation": 1}
+    settings = configured.model_copy(update={"worker_precheck_enabled": True,
+        "native_workstation_precheck_enabled": True, "direct_workstation_precheck_devices": str(migrated)})
+    def handler(request):
+        rows = legacy if request.url.path.endswith('/worker-prechecks/device-shops') else [native]
+        return httpx.Response(200, headers={"Cache-Control": "no-store"}, json=rows)
+    assert {row.shop_id for row in mock_client(settings, handler).list_shops()} == {new_shop, other_shop}
+
+
 def test_direct_worker_authentication_checks_device_without_task_data(configured):
     device = uuid4()
     worker_token = "ccw_" + "x" * 64
@@ -79,6 +156,24 @@ def test_direct_worker_authentication_checks_device_without_task_data(configured
     client.authenticate_worker(device, worker_token)
     with pytest.raises(CentralConnectionError, match="worker_denied"):
         client.authenticate_worker(uuid4(), worker_token)
+
+
+def test_native_executor_authenticates_without_worker_provisioning(configured):
+    device = uuid4()
+    token = "ccw_" + "x" * 64
+    def handler(request):
+        assert request.url.path == "/api/v1/workstations/identity"
+        assert request.headers["Authorization"] == "Bearer " + token
+        assert request.headers["X-Device-ID"] == str(device)
+        assert not request.content
+        return httpx.Response(200, headers={"Cache-Control": "no-store"},
+                              json={"device_id": str(device), "device_enabled": True})
+    client = mock_client(configured, handler)
+    client.authenticate_workstation(device, token)
+    for status in (401, 403, 404):
+        denied = mock_client(configured, lambda _: httpx.Response(status))
+        with pytest.raises(CentralConnectionError, match="worker_denied"):
+            denied.authenticate_workstation(device, token)
 
 
 def test_legacy_precheck_status_is_strict_and_noncaching(configured):

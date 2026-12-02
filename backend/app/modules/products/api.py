@@ -5,7 +5,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 
-from app.core.config import get_settings
+from app.core.config import get_settings, precheck_execution_enabled
 from app.core.database.session import get_database_engine
 from app.core.security.access import require_api_access, require_group_writes, require_product_writes, require_permission
 from app.core.security.scoped_tokens import Principal
@@ -43,7 +43,7 @@ def capabilities(principal: Annotated[Principal, Depends(require_api_access)]):
                         and settings.configured_precheck_group_rules() is not None
                         and all(can(p) for p in ("group.read", "group.assign", "precheck.run", "precheck.group_rules")),
                         productEdit=settings.enable_product_writes and all(can(p) for p in ("product.read", "product.create", "product.update", "product.delete", "image.upload")),
-                        export=can("product.export"), categoryLookup=settings.douyin_category_lookup_enabled and settings.worker_precheck_enabled and can("category.read"),
+                        export=can("product.export"), categoryLookup=settings.douyin_category_lookup_enabled and precheck_execution_enabled(settings) and can("category.read"),
                         autoPrecheck=settings.auto_precheck_enabled and can("precheck.read") and can("precheck.run"),
                         skuRulePrecheck=settings.auto_precheck_enabled and settings.sku_rule_precheck_enabled
                         and can("precheck.read") and can("precheck.run"),

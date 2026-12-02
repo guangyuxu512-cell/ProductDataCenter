@@ -8,13 +8,14 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
 
-from app.core.config import Settings
+from app.core.config import Settings, workstation_device_ids
 
 
 _PREFIX = "/internal/applications/v1"
 _MAX_RESPONSE_BYTES = 1024 * 1024
+_MAX_EXECUTOR_DIRECTORY_BYTES = 2 * 1024 * 1024
 _MAX_WORKER_RESPONSE_BYTES = 4 * 1024 * 1024 + 16 * 1024
 _WORKER_PRECHECKS = f"{_PREFIX}/worker-prechecks"
 
@@ -50,6 +51,34 @@ class CentralDeviceShop(BaseModel):
     session_revision: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     worker_version: str = Field(min_length=1, max_length=64)
     capability_version: str = Field(min_length=1, max_length=64)
+
+
+class CentralPrecheckExecutorShop(BaseModel):
+    """Versioned non-sensitive directory; does not alter the legacy model."""
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    device_id: UUID
+    local_shop_id: str = Field(min_length=1, max_length=160)
+    platform_shop_id: str = Field(min_length=1, max_length=160)
+    shop_id: UUID
+    display_name: str = Field(min_length=1, max_length=200)
+    platform: Literal["douyin"]
+    session_status: Literal["valid", "captured"]
+    session_revision: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    executor_kind: Literal["worker", "workstation"]
+    executor_version: str = Field(min_length=1, max_length=64)
+    capability_version: str = Field(min_length=1, max_length=64)
+    instance_id: UUID | None = None
+    generation: int | None = Field(default=None, strict=True, ge=1, le=9007199254740991)
+
+    @model_validator(mode="after")
+    def check_instance(self):
+        if self.executor_kind == "workstation":
+            if self.instance_id is None or self.generation is None:
+                raise ValueError("workstation instance is required")
+        elif self.instance_id is not None or self.generation is not None:
+            raise ValueError("legacy executor cannot have a workstation instance")
+        return self
 
 
 class CentralWorkerPrecheckTicket(BaseModel):
@@ -89,16 +118,49 @@ class CentralApplicationClient:
         self._transport = transport
 
     def list_shops(self) -> list[CentralShop]:
-        payload = self._get(f"{_WORKER_PRECHECKS}/shops")
+        if not getattr(self._settings, "native_workstation_precheck_enabled", False):
+            payload = self._get(f"{_WORKER_PRECHECKS}/shops")
+            try:
+                return TypeAdapter(list[CentralShop]).validate_python(payload)
+            except ValidationError:
+                raise CentralConnectionError("invalid_response") from None
         try:
-            return TypeAdapter(list[CentralShop]).validate_python(payload)
-        except ValidationError:
-            raise CentralConnectionError("invalid_response") from None
+            devices = workstation_device_ids(self._settings)
+        except ValueError:
+            raise CentralConnectionError("invalid_configuration") from None
+        found: dict[UUID, CentralShop] = {}
+        def add(row):
+            item = CentralShop(shop_id=row.shop_id, display_name=row.display_name,
+                               platform=row.platform, session_status=row.session_status)
+            previous = found.get(item.shop_id)
+            if previous is None or item.session_status == "valid":
+                found[item.shop_id] = item
+        if getattr(self._settings, "worker_precheck_enabled", False):
+            for row in self.list_device_shops():
+                if row.device_id not in devices:
+                    add(row)
+        for device_id in sorted(devices, key=str):
+            for row in self.list_precheck_executor_shops(device_id, "workstation"):
+                if row.device_id != device_id or row.executor_kind != "workstation":
+                    raise CentralConnectionError("invalid_response")
+                add(row)
+        return sorted(found.values(), key=lambda item: str(item.shop_id))
 
     def list_device_shops(self) -> list[CentralDeviceShop]:
         payload = self._request("GET", f"{_WORKER_PRECHECKS}/device-shops", require_no_store=True)
         try:
             return TypeAdapter(list[CentralDeviceShop]).validate_python(payload)
+        except ValidationError:
+            raise CentralConnectionError("invalid_response") from None
+
+    def list_precheck_executor_shops(self, device_id: UUID, executor_kind: Literal["worker", "workstation"]) -> list[CentralPrecheckExecutorShop]:
+        if not isinstance(device_id, UUID) or executor_kind not in {"worker", "workstation"}:
+            raise ValueError("invalid executor scope")
+        payload = self._request("GET", f"{_PREFIX}/workstations/precheck-device-shops?device_id={device_id}"
+                                f"&executor_kind={executor_kind}", require_no_store=True,
+                                max_response_bytes=_MAX_EXECUTOR_DIRECTORY_BYTES)
+        try:
+            return TypeAdapter(list[CentralPrecheckExecutorShop]).validate_python(payload)
         except ValidationError:
             raise CentralConnectionError("invalid_response") from None
 
@@ -112,14 +174,24 @@ class CentralApplicationClient:
 
     def authenticate_worker(self, device_id: UUID, token: str) -> None:
         """Confirm only the existing device identity; no task data goes to center."""
+        self._authenticate_device(device_id, token, workstation=False)
+
+    def authenticate_workstation(self, device_id: UUID, token: str) -> None:
+        """Authenticate the native executor without the retired Worker route."""
+        self._authenticate_device(device_id, token, workstation=True)
+
+    def _authenticate_device(self, device_id: UUID, token: str, *, workstation: bool) -> None:
         if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32,256}", token):
             raise CentralConnectionError("worker_denied")
         base_url, _, _ = self._connection()
         try:
             with httpx.Client(base_url=base_url, timeout=8.0, verify=True, follow_redirects=False,
                               trust_env=False, transport=self._transport) as client:
-                response = client.get("/api/v1/worker/provisioning", headers={
-                    "Authorization": f"Bearer {token}", "Cache-Control": "no-store"})
+                headers = {"Authorization": f"Bearer {token}", "Cache-Control": "no-store"}
+                if workstation:
+                    headers["X-Device-ID"] = str(device_id)
+                path = "/api/v1/workstations/identity" if workstation else "/api/v1/worker/provisioning"
+                response = client.get(path, headers=headers)
             if response.status_code in (401, 403, 404):
                 raise CentralConnectionError("worker_denied")
             if response.status_code != 200:
