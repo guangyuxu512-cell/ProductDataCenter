@@ -2,8 +2,8 @@
 
 ## 已核实的发布和验证状态
 
-- 2026-12-02 商品库正式 API 运行镜像 `product-data-center-api:65563f4b6bb67b6462376c1d87805602bc4d90d0-reporting-off`；“按组上报 AI 状态”的接口已部署，线上只读检查返回预期结果，写入和回传仅完成隔离验证。向中控汇总的回传开关仍关闭，不能当成跨系统闭环已启用。
-- 2026-11-30 曾核实自动化 2 号加载抖店预检能力 `2.0.5`；SKU 数值／单位模板当时仍在验证，未证明所有设备和类目均已更新。
+- 2026-12-02 商品库正式 API 运行镜像 `product-data-center-api:a3911bd466a16a4a7ece6b4f7d89a349fd0d5f88-native-off`；`native-off` 是构建标签，当前配置已对自动化 2 号启用 RPA 工作站预检，商品库旧 Worker 预检开关均关闭。商品库按组上报 AI 状态接口已部署，中控汇总回传仍关闭，不能当成跨系统闭环已启用。
+- 2026-12-02 自动化 2 号运行店群 RPA `0.6.0-dev.110`。正式环境对 `893538702761-2`、`1090394860907`、`711306783047` 完成 RPA 工作站预检，SKU 状态均为 `verified`；关闭商品库旧 Worker 预检后又复测 `1090394860907` 成功。商品包和分组未变。结果不代表其他店铺、全部类目及动态条件均已验证。
 - 两家店 52 个已有类目完成实时规格规则核对，其中一次 502 单独重试成功；40 件历史误报已重检，商品、SKU、RPA 包和分组未改。此结果不能代表所有店铺和类目。
 - 已发现部分平台 SKU 表单声明依赖品牌等条件；当前规则缓存只按店铺和类目区分，尚不能证明其他品牌或销售条件下使用同一规则是正确的。遇到此类条件需核对实际平台结果，不能把当前 `verified` 当成所有条件均已校验。
 - `POST /api/v1/listing-readiness/query` 需要 `product.read`，反馈写入 `/reports` 需要 `product.update`；均受商品分组范围限制。凭据只能通过安全方式提供，不写入手册或日志。
@@ -160,6 +160,8 @@ AI 处理状态不是随意 PATCH 一个 `status` 字段，而是通过领取和
 `POST /api/v1/sku-rules/douyin/category` 需要 `category.read`，传真实字符串 `categoryId`，推荐同时传已授权的店铺 UUID `shopId`。成功响应的 `rule` 保留收到的规格定义，`guidance` 将自定义规格类型、各已列出类型的真实选项、是否允许自定义值和平台限制分别列出。特别注意：`customTypeAllowed: true` 表示允许按商品实际情况使用自定义类型，不意味着平台会给每一种颜色或款式提供固定列表；已经列出的类型仍以其自身规则为准。`optionsComplete` 为 `null` 或 `false` 时不能断定未列出的选项一定无效；`customTypeCheckable: false` 或规则缺失时不能断言通过。显式 `refresh: true` 没有取得新的 SKU 规则时返回 `rule_missing`，不会把旧缓存冒充最新。修改需要先读当前编辑快照、保留 SKU 与图片价格的对应关系，并在保存后重新预检。
 
 先用商品编辑快照读取已保存类目的最后一级 ID、版本、`specGroups` 和 `skus`；通过 `POST /api/v1/category-lookup/tree`、请求 `{"parentId":"0"}`，可从 `shops[].id` 选择授权店铺；属性表自动查询返回的 `shopId` 也标明实际店铺。查询 SKU 规则时将实际字符串类目 ID、授权店铺 UUID 和可选的 `refresh: true` 传给上述接口。返回 `available` 时，`guidance.dimensions[].options` 中每项 `{id,name}` 是平台返回的选项，`allowCustomValues` 表示该类型的自定义能力；不要将候选规格、其他店铺规则或原商品包中的值冒充当前店铺的平台选项。
+
+示例：`POST /api/v1/sku-rules/douyin/category`，JSON 请求体 `{"categoryId":"1000003461","refresh":false}`。2026-12-02 实测此类目从缓存读出 6 个规格类型、12 个带 ID 和名称的选项。实际处理时请使用商品已保存类目与目标店返回的规则，并以当次接口响应为准。
 
 对平台明确返回且受支持的数值单位控件，`guidance.dimensions[].measureTemplates[].modules[]` 包含模板与模块 ID、`dataType`、`minimum`、`maximum`、`precision` 和 `units`（每项有平台单位 `label`、`value`）。`dataType` 为空时按平台原值保留，不能自行改成整数或小数。字段缺失、模板不受支持、设备尚未回传或规则不完整时必须保持未确认，不能编造范围或单位。商品已有 `skuCheck.dimensions[].values[].status: "measure"` 只表示该商品的值已按当前明确模板核对，并不是可选值全集。
 
