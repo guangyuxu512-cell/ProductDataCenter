@@ -1,9 +1,9 @@
 # 商品库 AI 接口说明
 
-## 已核实的发布和验证状态（2026-11-30）
+## 已核实的发布和验证状态
 
-- 商品库正式 API 运行镜像 `product-data-center-api:ae94467-sku-measure-validated`，后端源代码为 `ae94467c043a200802326d33105ac3bb03bbe66e`；网页保持原已部署版本。该后端已通过主分支 CI、正式数据的隔离恢复和公网接口核验。
-- 自动化 2 号当前已核实加载抖店预检能力 `2.0.5`；SKU 数值／单位模板的设备回传仍在验证，尚不能把模板端到端识别当成已完成。未上报能力版本的设备不计为已更新。
+- 2026-12-02 只读核对时，商品库正式 API 运行镜像 `product-data-center-api:818c2d9795b31c821e731b228fd83ad5cb899b92-verified`。下文新增的“按组上报 AI 状态”仍是候选，实际部署前不能当作正式接口使用。
+- 2026-11-30 曾核实自动化 2 号加载抖店预检能力 `2.0.5`；SKU 数值／单位模板当时仍在验证，未证明所有设备和类目均已更新。
 - 两家店 52 个已有类目完成实时规格规则核对，其中一次 502 单独重试成功；40 件历史误报已重检，商品、SKU、RPA 包和分组未改。此结果不能代表所有店铺和类目。
 - 已发现部分平台 SKU 表单声明依赖品牌等条件；当前规则缓存只按店铺和类目区分，尚不能证明其他品牌或销售条件下使用同一规则是正确的。遇到此类条件需核对实际平台结果，不能把当前 `verified` 当成所有条件均已校验。
 - `POST /api/v1/listing-readiness/query` 需要 `product.read`，反馈写入 `/reports` 需要 `product.update`；均受商品分组范围限制。凭据只能通过安全方式提供，不写入手册或日志。
@@ -17,6 +17,7 @@
 - `GET /api/v1/capabilities` 可查看当前 Token 的 `permissions`、`groupIds` 和功能开关。`productEdit` 是多个商品权限的综合结果，不能单凭它判断单个权限是否存在。
 - 读取商品需要 `product.read`，读取分组需要 `group.read`；编辑商品需要 `product.update`；调整商品分组需要 `group.assign`；上传需要 `image.upload`；读取和发起预检分别需要 `precheck.read`、`precheck.run`；查类目和属性表需要 `category.read`。写入还受服务器开关及 Token 分组范围限制。
 - AI 工作流的领取、心跳、结果上报和人工恢复需要 `product.update`、`group.assign`，以及商品和分组写入开关。若 Token 限定分组，启用自动转人工时需覆盖**当前组和人工目标组**；完成时指定下一组还需覆盖下一组。
+- 按组上报 AI 自身状态的候选接口需要 `group.read` 和 `ai.group_status.write`，并受 Token 的分组范围限制；不要求商品编辑、调整分组或商品／分组写入开关。已有 Token 需显式授予新增权限。
 - 列表的 `product_id` 是商品库内部 ID，后续路径和请求中的 `productId` 必须用它。`source_product_id` 是来源商品 ID，两者可能不同；都按字符串处理，不要转为数字。
 
 ## 状态怎么修改
@@ -34,6 +35,20 @@ AI 处理状态不是随意 PATCH 一个 `status` 字段，而是通过领取和
 | 人工处理后恢复 | `POST /api/v1/ai-workflow/resume` | 从待人工恢复至原组或指定组，重置该环节次数 |
 
 当前规则由商品库网页设置；达到阈值时由商品库自动转入规则中的人工组，AI 不需要另行移动。只有真正调用上述接口，系统才知道 AI 在处理什么，也才能计次。
+
+## 按组上报 AI 状态（候选，尚未部署）
+
+一个 AI 开始、续期、暂停或结束某个组的工作时，向 `POST /api/v1/ai-workflow/group-status` 显式上报。`actorId` 是该 AI 稳定、非机密的实例标识；它是调用方自报，不代表系统已验证实际身份。`actorName` 可省略。不能把 Token、Cookie、Session 或其他凭据放入这些字段。
+
+```json
+{"eventId":"00000000-0000-4000-8000-000000000099","groupId":"00000000-0000-4000-8000-000000000011","actorId":"muse-instance-1","status":"working","ttlSeconds":120}
+```
+
+`status` 可为 `working`、`waiting`、`paused`、`idle`、`offline`、`unknown`、`completed`、`failed`。`ttlSeconds` 可省略，默认 120 秒，允许 30–3600 秒。服务器分配 `stateSequence` 并返回 `occurredAt` 和 `leaseUntil`；状态变化或续期使用新 UUID `eventId`。请求超时后，必须用同一个 `eventId` 和完全相同的业务字段重试；同编号不同内容返回 409。
+
+`GET /api/v1/ai-workflow/group-status?groupId=<分组UUID>&actorId=<实例ID>` 返回该组该 AI 的本地最新状态、`stateSequence`、`deliveredSequence`、`delivery` 和 `leaseState`。`delivery=pending` 是已在商品库保存、尚未确认送达汇总端；`delivered` 表示汇总端已确认，`conflict` 表示需要对账。`leaseState=unconfirmed` 表示租期已过，不能当成已完成或失败；未上报返回 404。读取不创建状态记录。
+
+同一组多个 AI 分别上报；单个 AI 的 `completed` 只表示该 AI 的本次组工作结束，不代表整组处理完。该接口不领取或修改商品、不自动转组，也不触发预检。服务器可暂存并补发上报，汇总是否收到应看 `delivery` 或汇总端查询；遇到 409 不要通过更换实例 ID 绕过，应保留事件并对账。
 
 ## 一次处理的完整顺序
 

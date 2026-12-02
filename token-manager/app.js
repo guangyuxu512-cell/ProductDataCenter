@@ -4,7 +4,7 @@ const titles = {
   'product.read': '查看商品', 'product.create': '新建商品', 'product.update': '编辑商品',
   'product.delete': '删除商品', 'product.export': '导出商品', 'group.read': '查看分组',
   'group.create': '创建分组', 'group.update': '修改分组', 'group.delete': '删除分组',
-  'group.assign': '调整商品分组', 'image.upload': '上传图片', 'precheck.read': '查看预检',
+  'group.assign': '调整商品分组', 'ai.group_status.write': '上报 AI 分组状态', 'image.upload': '上传图片', 'precheck.read': '查看预检',
   'precheck.run': '发起预检', 'precheck.group_rules': '管理预检自动分组', 'category.read': '查看类目和属性',
   'category.rules_write': '更新规格规则', 'central.read': '查看中控连接',
   'rpa.read': 'RPA 读取', 'token.read': '查看下级 Token', 'token.create': '发放 Token',
@@ -262,10 +262,11 @@ function openEditor(item = null) {
 
 function setPreset(kind) {
   const read = new Set(['product.read', 'product.export', 'group.read', 'precheck.read', 'category.read', 'central.read'])
+  const explicit = new Set(['category.rules_write', 'ai.group_status.write'])
   for (const checkbox of $('#permissions').querySelectorAll('input')) {
     if (checkbox.disabled) continue
     checkbox.checked = kind === 'all' || (kind === 'product' && !checkbox.value.startsWith('token.') &&
-      checkbox.value !== 'category.rules_write') || (kind === 'read' && read.has(checkbox.value))
+      !explicit.has(checkbox.value)) || (kind === 'read' && read.has(checkbox.value))
   }
 }
 

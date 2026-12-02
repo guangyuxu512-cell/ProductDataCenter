@@ -110,13 +110,22 @@ class ReportingOutbox:
         current = time.time() if current is None else current
         with self.store.transaction() as db:
             row = db.execute("SELECT o.sequence,o.event_id,o.payload,o.attempts, "
-                             "EXISTS(SELECT 1 FROM workflow_reporting_snapshot_parts p WHERE p.event_id=o.event_id) "
+                             "json_extract(o.payload,'$.eventType') "
                              "FROM workflow_reporting_outbox AS o INDEXED BY workflow_reporting_order "
                              "WHERE o.status='pending' AND o.available_at<=? "
                              "AND (o.lease_until IS NULL OR o.lease_until<=?) "
-                             "AND ((? AND NOT EXISTS(SELECT 1 FROM workflow_reporting_snapshot_meta m "
-                             "WHERE m.collection='product-groups' AND m.blocked_reason IS NOT NULL)) "
-                             "OR NOT EXISTS(SELECT 1 FROM workflow_reporting_snapshot_parts p WHERE p.event_id=o.event_id)) "
+                             "AND (COALESCE(json_extract(o.payload,'$.eventType'),'')!='group.snapshot' OR ("
+                             "? AND EXISTS(SELECT 1 FROM workflow_reporting_snapshot_parts p WHERE p.event_id=o.event_id) "
+                             "AND NOT EXISTS(SELECT 1 FROM workflow_reporting_snapshot_meta m "
+                             "WHERE m.collection='product-groups' AND m.blocked_reason IS NOT NULL))) "
+                             "AND (COALESCE(json_extract(o.payload,'$.eventType'),'')!='group.status' OR EXISTS ("
+                             "SELECT 1 FROM workflow_reporting_group_events e JOIN workflow_reporting_group_state s "
+                             "ON s.group_id=e.group_id AND s.actor_id=e.actor_id "
+                             "WHERE e.event_id=o.event_id AND s.blocked_reason IS NULL "
+                             "AND e.group_id=json_extract(o.payload,'$.group.id') "
+                             "AND e.actor_id=json_extract(o.payload,'$.actor.id') "
+                             "AND e.state_sequence=json_extract(o.payload,'$.detail.stateSequence') "
+                             "AND s.state_sequence>=e.state_sequence AND e.state_sequence=s.delivered_sequence+1)) "
                              "ORDER BY o.sequence LIMIT 1", (current, current, allow_snapshots)).fetchone()
             if row is None:
                 return None
@@ -124,7 +133,7 @@ class ReportingOutbox:
             db.execute("UPDATE workflow_reporting_outbox SET lease_id=?,lease_until=? WHERE sequence=?",
                        (lease, current + 30, row[0]))
             return {"sequence": row[0], "eventId": row[1], "payload": row[2], "attempts": row[3],
-                    "snapshot": bool(row[4]), "lease": lease}
+                    "snapshot": row[4] == "group.snapshot", "group_status": row[4] == "group.status", "lease": lease}
 
     def finish(self, entry: dict, *, accepted_at: str | None = None, error: str | None = None,
                current: float | None = None) -> bool:
@@ -134,6 +143,15 @@ class ReportingOutbox:
                 changed = db.execute("UPDATE workflow_reporting_outbox SET status='sent',accepted_at=?, "
                     "lease_id=NULL,lease_until=NULL,last_error=NULL WHERE sequence=? AND status='pending' AND lease_id=?",
                     (accepted_at, entry["sequence"], entry["lease"]))
+                if changed.rowcount and entry.get("group_status"):
+                    cursor = db.execute("UPDATE workflow_reporting_group_state SET delivered_sequence=("
+                        "SELECT state_sequence FROM workflow_reporting_group_events WHERE event_id=?) "
+                        "WHERE (group_id,actor_id)=(SELECT group_id,actor_id FROM workflow_reporting_group_events "
+                        "WHERE event_id=?) AND blocked_reason IS NULL AND delivered_sequence=("
+                        "SELECT state_sequence-1 FROM workflow_reporting_group_events WHERE event_id=?)",
+                        (entry["eventId"], entry["eventId"], entry["eventId"]))
+                    if cursor.rowcount != 1:
+                        raise WorkflowStoreUnavailable()
             else:
                 delay = min(300, 2 ** min(entry["attempts"] + 1, 8))
                 changed = db.execute("UPDATE workflow_reporting_outbox SET attempts=attempts+1,available_at=?, "
@@ -143,6 +161,10 @@ class ReportingOutbox:
                     db.execute("INSERT INTO workflow_reporting_snapshot_meta "
                                "(collection,sequence,last_sample_at,blocked_reason) VALUES('product-groups',0,0,'conflict') "
                                "ON CONFLICT(collection) DO UPDATE SET blocked_reason='conflict'")
+                if changed.rowcount and entry.get("group_status") and error == "conflict":
+                    db.execute("UPDATE workflow_reporting_group_state SET blocked_reason='conflict' "
+                               "WHERE (group_id,actor_id)=(SELECT group_id,actor_id FROM "
+                               "workflow_reporting_group_events WHERE event_id=?)", (entry["eventId"],))
             return changed.rowcount == 1
 
     def block_snapshots(self, reason: str) -> None:

@@ -1174,6 +1174,46 @@ def test_workflow_reporting_1000_products_20_concurrent_ais(engine, tmp_path):
                          {"ids": [source, target]})
 
 
+def test_ai_group_status_uses_real_group_scope_and_keeps_retry_after_deletion(engine, tmp_path):
+    from uuid import uuid4
+    from app.core.security.scoped_tokens import Principal
+    from app.modules.ai_workflow.group_status import GroupStatusService
+    from app.modules.ai_workflow.reporting import ReportingOutbox
+    from app.modules.ai_workflow.service import WorkflowError
+    from app.modules.ai_workflow.store import WorkflowStore
+
+    group, event_id = str(uuid4()), str(uuid4())
+    store = WorkflowStore(tmp_path / "group-status.sqlite3", reporting_enabled=True)
+    service = GroupStatusService(engine, store)
+    principal = Principal("group-only", frozenset({"group.read", "ai.group_status.write"}), frozenset({group}))
+    params = dict(event_id=event_id, group_id=group, actor_id="muse-isolated", actor_name=None,
+                  status="working", ttl_seconds=120, principal=principal)
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("INSERT INTO product_groups(group_id,group_name) VALUES(CAST(:id AS uuid),:name)"),
+                         {"id": group, "name": "隔离组状态" + uuid4().hex})
+        first = service.accept(**params)
+        assert first["stateSequence"] == 1
+        assert service.read(group_id=group, actor_id="muse-isolated", principal=principal)["delivery"] == "pending"
+        with pytest.raises(WorkflowError) as forbidden:
+            service.accept(**{**params, "event_id": str(uuid4()), "group_id": str(uuid4())})
+        assert forbidden.value.status == 403
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM product_groups WHERE group_id=CAST(:id AS uuid)"), {"id": group})
+        assert service.accept(**params) == first
+        with pytest.raises(WorkflowError) as missing:
+            service.accept(**{**params, "event_id": str(uuid4())})
+        assert missing.value.status == 404
+        queue = ReportingOutbox(store)
+        entry = queue.reserve(0)
+        assert entry["eventId"] == event_id
+        assert queue.finish(entry, accepted_at="2026-12-02T04:00:00Z", current=0)
+        assert service.read(group_id=group, actor_id="muse-isolated", principal=principal)["delivery"] == "delivered"
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM product_groups WHERE group_id=CAST(:id AS uuid)"), {"id": group})
+
+
 def test_workflow_group_snapshot_atomic_complete_and_single_sampler(engine, tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from uuid import uuid4
