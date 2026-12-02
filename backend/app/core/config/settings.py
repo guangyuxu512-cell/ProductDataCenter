@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     reporting_enabled: bool | None = False
     reporting_base_url: str | None = Field(default=None, repr=False)
     reporting_token_file: Path | None = Field(default=None, repr=False)
+    reporting_group_snapshot_enabled: bool | None = False
     data_root: Path = Path("/data")
     # User-uploaded product images live on a persistent NAS mount.  A public
     # URL is configured explicitly; the incoming Host header is never trusted.
@@ -87,6 +88,11 @@ class Settings(BaseSettings):
     def parse_optional_reporting_switch(cls, value):
         # Bad optional reporting configuration must not prevent the product API
         # from starting.  The sender remains disabled until configuration is fixed.
+        return cls.parse_optional_central_switch(value)
+
+    @field_validator("reporting_group_snapshot_enabled", mode="before")
+    @classmethod
+    def parse_optional_snapshot_switch(cls, value):
         return cls.parse_optional_central_switch(value)
 
     @model_validator(mode="after")

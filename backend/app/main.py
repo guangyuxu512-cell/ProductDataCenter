@@ -28,8 +28,11 @@ async def lifespan(app: FastAPI):
     runner = None
     workflow_recovery = None
     workflow_reporting = None
+    workflow_snapshot = None
     if settings.reporting_enabled is None:
         log.warning("商品处理汇总开关配置无效，汇总暂未启用")
+    if settings.reporting_group_snapshot_enabled is None:
+        log.warning("商品分组快照开关配置无效，快照暂未启用")
     if settings.auto_precheck_enabled:
         from app.core.database.session import get_database_engine
         from app.modules.prechecks.runner import PrecheckRunner
@@ -48,6 +51,12 @@ async def lifespan(app: FastAPI):
         from app.modules.ai_workflow.store import WorkflowStore
         workflow_reporting = ReportingDispatcher(WorkflowStore(settings.configured_ai_workflow(), reporting_enabled=True), settings)
         workflow_reporting.start()
+        if settings.reporting_group_snapshot_enabled and settings.database_url:
+            from app.core.database.session import get_database_engine
+            from app.modules.ai_workflow.group_snapshot import SnapshotCoordinator
+            workflow_snapshot = SnapshotCoordinator(get_database_engine(), workflow_reporting.outbox.store,
+                                                    workflow_reporting.client, workflow_reporting.snapshot_ready)
+            workflow_snapshot.start()
     try:
         yield
     finally:
@@ -55,6 +64,8 @@ async def lifespan(app: FastAPI):
             runner.stop()
         if workflow_recovery:
             workflow_recovery.stop()
+        if workflow_snapshot:
+            workflow_snapshot.stop()
         if workflow_reporting:
             workflow_reporting.stop()
 

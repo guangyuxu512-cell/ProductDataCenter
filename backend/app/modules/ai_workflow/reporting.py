@@ -26,6 +26,10 @@ _LONG_OPAQUE = re.compile(r"[A-Za-z0-9_-]{40,}")
 _ENDPOINT = "/api/v1/reporting/events"
 
 
+class ReportingLookupError(Exception):
+    pass
+
+
 def _safe_text(value, *, limit: int = 128) -> str | None:
     if not isinstance(value, str) or not value or len(value) > limit:
         return None
@@ -102,20 +106,25 @@ class ReportingOutbox:
     def __init__(self, store):
         self.store = store
 
-    def reserve(self, current: float | None = None) -> dict | None:
+    def reserve(self, current: float | None = None, *, allow_snapshots: bool = False) -> dict | None:
         current = time.time() if current is None else current
         with self.store.transaction() as db:
-            row = db.execute("SELECT sequence,event_id,payload,attempts FROM workflow_reporting_outbox "
-                             "INDEXED BY workflow_reporting_order "
-                             "WHERE status='pending' AND available_at<=? "
-                             "AND (lease_until IS NULL OR lease_until<=?) ORDER BY sequence LIMIT 1",
-                             (current, current)).fetchone()
+            row = db.execute("SELECT o.sequence,o.event_id,o.payload,o.attempts, "
+                             "EXISTS(SELECT 1 FROM workflow_reporting_snapshot_parts p WHERE p.event_id=o.event_id) "
+                             "FROM workflow_reporting_outbox AS o INDEXED BY workflow_reporting_order "
+                             "WHERE o.status='pending' AND o.available_at<=? "
+                             "AND (o.lease_until IS NULL OR o.lease_until<=?) "
+                             "AND ((? AND NOT EXISTS(SELECT 1 FROM workflow_reporting_snapshot_meta m "
+                             "WHERE m.collection='product-groups' AND m.blocked_reason IS NOT NULL)) "
+                             "OR NOT EXISTS(SELECT 1 FROM workflow_reporting_snapshot_parts p WHERE p.event_id=o.event_id)) "
+                             "ORDER BY o.sequence LIMIT 1", (current, current, allow_snapshots)).fetchone()
             if row is None:
                 return None
             lease = str(uuid4())
             db.execute("UPDATE workflow_reporting_outbox SET lease_id=?,lease_until=? WHERE sequence=?",
                        (lease, current + 30, row[0]))
-            return {"sequence": row[0], "eventId": row[1], "payload": row[2], "attempts": row[3], "lease": lease}
+            return {"sequence": row[0], "eventId": row[1], "payload": row[2], "attempts": row[3],
+                    "snapshot": bool(row[4]), "lease": lease}
 
     def finish(self, entry: dict, *, accepted_at: str | None = None, error: str | None = None,
                current: float | None = None) -> bool:
@@ -130,7 +139,20 @@ class ReportingOutbox:
                 changed = db.execute("UPDATE workflow_reporting_outbox SET attempts=attempts+1,available_at=?, "
                     "lease_id=NULL,lease_until=NULL,last_error=? WHERE sequence=? AND status='pending' AND lease_id=?",
                     (current + delay, error or "unavailable", entry["sequence"], entry["lease"]))
+                if changed.rowcount and entry.get("snapshot") and error == "conflict":
+                    db.execute("INSERT INTO workflow_reporting_snapshot_meta "
+                               "(collection,sequence,last_sample_at,blocked_reason) VALUES('product-groups',0,0,'conflict') "
+                               "ON CONFLICT(collection) DO UPDATE SET blocked_reason='conflict'")
             return changed.rowcount == 1
+
+    def block_snapshots(self, reason: str) -> None:
+        if reason not in {"conflict", "reconcile_required", "scope_unverified"}:
+            raise ValueError("invalid snapshot block")
+        with self.store.transaction() as db:
+            db.execute("INSERT INTO workflow_reporting_snapshot_meta "
+                       "(collection,sequence,last_sample_at,blocked_reason) VALUES('product-groups',0,0,?) "
+                       "ON CONFLICT(collection) DO UPDATE SET blocked_reason=CASE "
+                       "WHEN blocked_reason='conflict' THEN 'conflict' ELSE excluded.blocked_reason END", (reason,))
 
 
 class ReportingClient:
@@ -186,6 +208,29 @@ class ReportingClient:
         except (OSError, UnicodeError, ValueError, TypeError, httpx.HTTPError):
             return None, "receiver_unavailable"
 
+    def lookup(self, path: str, *, missing_ok: bool = False) -> dict | None:
+        """Read reporting metadata without exposing response bodies or credentials."""
+        try:
+            base, token = self._connection()
+            with self.client.stream("GET", base + path,
+                                    params={"source": "product-library", "collection": "product-groups"},
+                                    headers={"Authorization": f"Bearer {token}"}) as response:
+                if response.status_code == 404 and missing_ok:
+                    return None
+                if response.status_code != 200:
+                    raise ReportingLookupError("receiver_unavailable")
+                chunks = bytearray()
+                for chunk in response.iter_bytes():
+                    chunks.extend(chunk)
+                    if len(chunks) > 2 * 1024 * 1024:
+                        raise ReportingLookupError("invalid_receipt")
+                payload = json.loads(chunks)
+                if not isinstance(payload, dict):
+                    raise ReportingLookupError("invalid_receipt")
+                return payload
+        except (OSError, UnicodeError, ValueError, TypeError, httpx.HTTPError):
+            raise ReportingLookupError("receiver_unavailable") from None
+
 
 class ReportingDispatcher:
     """Small in-process sender; it never performs network IO in a workflow transaction."""
@@ -194,6 +239,7 @@ class ReportingDispatcher:
         self.outbox = ReportingOutbox(store)
         self.client = ReportingClient(settings, transport=transport)
         self.stop_event = Event()
+        self.snapshot_ready = Event()
         self.thread = Thread(target=self.run, name="product-workflow-reporting", daemon=True)
         self.consecutive_errors = 0
 
@@ -206,12 +252,14 @@ class ReportingDispatcher:
         self.client.close()
 
     def deliver_once(self) -> bool:
-        entry = self.outbox.reserve()
+        entry = self.outbox.reserve(allow_snapshots=self.snapshot_ready.is_set())
         if entry is None:
             return False
         accepted, error = self.client.send(entry)
         self.outbox.finish(entry, accepted_at=accepted, error=error)
         if error:
+            if entry["snapshot"] and error == "conflict":
+                self.snapshot_ready.clear()
             log.warning("商品处理汇总暂未送达，将自动重试（%s）", error)
             self.consecutive_errors += 1
         else:

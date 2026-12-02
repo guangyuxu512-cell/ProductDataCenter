@@ -1174,6 +1174,146 @@ def test_workflow_reporting_1000_products_20_concurrent_ais(engine, tmp_path):
                          {"ids": [source, target]})
 
 
+def test_workflow_group_snapshot_atomic_complete_and_single_sampler(engine, tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from uuid import uuid4
+    from app.modules.ai_workflow.group_snapshot import GroupSnapshot, _detail_size
+    from app.modules.ai_workflow.store import WorkflowStore
+
+    label = uuid4().hex[:8]
+    group_ids = [str(uuid4()) for _ in range(103)]
+    product_ids = ["manual:" + str(uuid4().int) for _ in range(9)]
+    store = WorkflowStore(tmp_path / "group-snapshot.sqlite3", reporting_enabled=True)
+    sampler = GroupSnapshot(engine, store)
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("INSERT INTO product_groups(group_id,group_name) VALUES(CAST(:id AS uuid),:name)"),
+                         [{"id": group_id, "name": f"快照{label}{i:03}" + "长" * 65}
+                          for i, group_id in enumerate(group_ids)])
+            conn.execute(text("INSERT INTO products(product_id,source_platform,title,uu_json,group_id) "
+                              "VALUES (:id,'douyin','快照隔离商品','{}'::jsonb,CAST(:group AS uuid))"),
+                         [{"id": pid, "group": group_ids[i % 3]} for i, pid in enumerate(product_ids)])
+        first = sampler.capture(interval=0, current=100)
+        assert first["snapshotSequence"] == 1
+        records = [row for row in _workflow_reporting_events(store) if row["eventType"] == "group.snapshot"]
+        assert len(records) == first["partCount"] and len(records) >= 3
+        assert {row["occurredAt"] for row in records} == {first["occurredAt"]}
+        assert [row["detail"]["partIndex"] for row in records] == list(range(len(records)))
+        assert all(row["detail"]["partCount"] == len(records) and len(row["detail"]["groups"]) <= 50
+                   and _detail_size(row["detail"]) <= 16 * 1024 for row in records)
+        counts = {group["id"]: group["productCount"] for row in records for group in row["detail"]["groups"]}
+        assert all(counts[group_id] == (3 if i < 3 else 0) for i, group_id in enumerate(group_ids))
+
+        # A partial SQLite write is rolled back, including the sequence.
+        original_enqueue = store.enqueue_locked
+        seen = 0
+        def fail_second(db, payload, **kwargs):
+            nonlocal seen
+            if payload["eventType"] == "group.snapshot":
+                seen += 1
+                if seen == 2:
+                    raise RuntimeError("injected snapshot failure")
+            return original_enqueue(db, payload, **kwargs)
+        monkeypatch.setattr(store, "enqueue_locked", fail_second)
+        with pytest.raises(RuntimeError, match="snapshot failure"):
+            sampler.capture(interval=0, current=101)
+        monkeypatch.setattr(store, "enqueue_locked", original_enqueue)
+        assert len(_workflow_reporting_events(store)) == len(records)
+        second = sampler.capture(interval=0, current=102)
+        assert second["snapshotSequence"] == 2
+
+        # Concurrent schedulers share one collection lock and one due time.
+        def concurrent(_):
+            return sampler.capture(interval=300, current=1000)
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            attempts = list(pool.map(concurrent, range(10)))
+        created = [value for value in attempts if value is not None]
+        assert len(created) == 1 and created[0]["snapshotSequence"] == 3
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM products WHERE product_id=ANY(CAST(:ids AS text[]))"), {"ids": product_ids})
+            conn.execute(text("DELETE FROM product_groups WHERE group_id::text=ANY(CAST(:ids AS text[]))"),
+                         {"ids": group_ids})
+
+
+def test_workflow_group_snapshot_rejects_changed_rls_scope(engine, tmp_path):
+    from app.modules.ai_workflow.group_snapshot import GroupSnapshot, SnapshotUnavailable
+    from app.modules.ai_workflow.store import WorkflowStore
+
+    store = WorkflowStore(tmp_path / "group-rls.sqlite3", reporting_enabled=True)
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE products ENABLE ROW LEVEL SECURITY"))
+        with pytest.raises(SnapshotUnavailable, match="scope_unverified"):
+            GroupSnapshot(engine, store).capture(interval=0, current=100)
+        db = store._open(False)
+        if db is not None:
+            try:
+                assert db.execute("SELECT count(*) FROM workflow_reporting_outbox").fetchone()[0] == 0
+            finally:
+                db.close()
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE products DISABLE ROW LEVEL SECURITY"))
+
+
+@pytest.mark.skipif(os.environ.get("PDC_RUN_REPORTING_STRESS") != "1", reason="explicit isolated stress run only")
+def test_workflow_group_snapshot_100k_products_does_not_block_claims(engine, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    import time
+    from uuid import uuid4
+    from app.core.security.scoped_tokens import Principal
+    from app.modules.ai_workflow.group_snapshot import GroupSnapshot, _detail_size
+    from app.modules.ai_workflow.service import WorkflowService
+    from app.modules.ai_workflow.store import WorkflowStore
+
+    started = time.perf_counter()
+    label = uuid4().hex[:8]
+    group_ids = [str(uuid4()) for _ in range(201)]
+    number_base = int.from_bytes(uuid4().bytes[:8], "big") * 1_000_000
+    store = WorkflowStore(tmp_path / "snapshot-100k.sqlite3", reporting_enabled=True)
+    sampler = GroupSnapshot(engine, store)
+    service = WorkflowService(engine, store)
+    actors = [Principal(f"snapshot-ai-{i}", frozenset({"product.update", "group.assign"})) for i in range(20)]
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("INSERT INTO product_groups(group_id,group_name) VALUES(CAST(:id AS uuid),:name)"),
+                         [{"id": group_id, "name": f"大样本{label}{i:03}"} for i, group_id in enumerate(group_ids)])
+            conn.execute(text("INSERT INTO products(product_id,source_platform,title,uu_json,group_id) "
+                "SELECT 'manual:' || (CAST(:base AS numeric)+n)::text,'douyin','快照压力隔离商品','{}'::jsonb, "
+                "(CAST(:groups AS uuid[]))[1+(n % 200)] FROM generate_series(1,100000) AS t(n)"),
+                {"base": number_base, "groups": group_ids[:200]})
+        inserted_at = time.perf_counter()
+
+        def claim(n):
+            before = time.perf_counter()
+            result = service.claim("manual:" + str(number_base + n), group_ids[n % 200], str(uuid4()), actors[n % 20])
+            return result["status"], time.perf_counter() - before
+        with ThreadPoolExecutor(max_workers=21) as pool:
+            snapshot_future = pool.submit(sampler.capture, interval=0, current=100)
+            claims = list(pool.map(claim, range(1, 101)))
+            captured = snapshot_future.result()
+        sampled_at = time.perf_counter()
+        assert all(status == "running" for status, _ in claims)
+        records = [row for row in _workflow_reporting_events(store) if row["eventType"] == "group.snapshot"]
+        assert len(records) == captured["partCount"] and len(records) >= 5
+        counts = {group["id"]: group["productCount"] for row in records for group in row["detail"]["groups"]}
+        assert all(counts[group_id] == 500 for group_id in group_ids[:200])
+        assert counts[group_ids[-1]] == 0
+        assert all(_detail_size(row["detail"]) <= 16 * 1024 for row in records)
+        latencies = sorted(latency for _, latency in claims)
+        print(f"REPORTING_SNAPSHOT_STRESS products=100000 groups=201 parts={len(records)} "
+              f"concurrent_claims=100 claim_errors=0 claim_p95_seconds={latencies[94]:.3f} "
+              f"insert_seconds={inserted_at-started:.2f} sample_and_claim_seconds={sampled_at-inserted_at:.2f}")
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM products WHERE product_id IN (SELECT 'manual:' || "
+                              "(CAST(:base AS numeric)+n)::text FROM generate_series(1,100000) AS t(n))"),
+                         {"base": number_base})
+            conn.execute(text("DELETE FROM product_groups WHERE group_id::text=ANY(CAST(:ids AS text[]))"),
+                         {"ids": group_ids})
+
+
 def test_product_deletion_cascades_records_and_preserves_shared_image(engine, tmp_path):
     from unittest.mock import patch
     from fastapi.testclient import TestClient

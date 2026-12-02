@@ -83,6 +83,15 @@ class WorkflowStore:
                                "lease_id TEXT, lease_until REAL, last_error TEXT, accepted_at TEXT)")
                     db.execute("CREATE INDEX IF NOT EXISTS workflow_reporting_order "
                                "ON workflow_reporting_outbox(status,sequence)")
+                    db.execute("CREATE TABLE IF NOT EXISTS workflow_reporting_snapshot_meta ("
+                               "collection TEXT PRIMARY KEY, sequence INTEGER NOT NULL, last_sample_at REAL NOT NULL, "
+                               "blocked_reason TEXT)")
+                    db.execute("CREATE TABLE IF NOT EXISTS workflow_reporting_snapshots ("
+                               "snapshot_id TEXT PRIMARY KEY, snapshot_sequence INTEGER NOT NULL UNIQUE, "
+                               "occurred_at TEXT NOT NULL, part_count INTEGER NOT NULL)")
+                    db.execute("CREATE TABLE IF NOT EXISTS workflow_reporting_snapshot_parts ("
+                               "event_id TEXT PRIMARY KEY, snapshot_sequence INTEGER NOT NULL, "
+                               "part_index INTEGER NOT NULL, UNIQUE(snapshot_sequence,part_index))")
                 db.commit()
             return db
         except (OSError, sqlite3.Error):
