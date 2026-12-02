@@ -10,7 +10,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field, field_validator
 
-from app.core.config import Settings, get_settings
+from app.core.config import Settings, get_settings, precheck_execution_enabled
 from app.core.security.access import require_api_access, require_permission
 from app.core.security.scoped_tokens import Principal
 from app.modules.central.client import CentralApplicationClient, CentralConnectionError, eligible_douyin_shops
@@ -294,7 +294,7 @@ def _cache_call(operation, *args, **kwargs):
 
 
 def _available(central, lookup):
-    if not lookup.settings.douyin_category_lookup_enabled or not lookup.settings.worker_precheck_enabled:
+    if not lookup.settings.douyin_category_lookup_enabled or not precheck_execution_enabled(lookup.settings):
         _fail(LookupError("not_configured"))
     shops = _shops(central)
     if not shops:
@@ -485,7 +485,7 @@ def schema(body: SchemaBody, response: Response,
            central: Annotated[CentralApplicationClient, Depends(get_central)],
            lookup: Annotated[DouyinCategoryClient, Depends(get_lookup)]):
     response.headers["Cache-Control"] = "no-store"
-    if not lookup.settings.douyin_category_lookup_enabled or not lookup.settings.worker_precheck_enabled:
+    if not lookup.settings.douyin_category_lookup_enabled or not precheck_execution_enabled(lookup.settings):
         _fail(LookupError("not_configured"))
     if not any(shop.shop_id == body.shopId for shop in _shops(central)):
         raise HTTPException(403, "店铺未授权或登录状态不可用")

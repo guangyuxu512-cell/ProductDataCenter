@@ -10,7 +10,7 @@ from uuid import UUID
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
 
-from app.core.config import Settings
+from app.core.config import Settings, workstation_device_ids
 
 
 _PREFIX = "/internal/applications/v1"
@@ -118,11 +118,33 @@ class CentralApplicationClient:
         self._transport = transport
 
     def list_shops(self) -> list[CentralShop]:
-        payload = self._get(f"{_WORKER_PRECHECKS}/shops")
+        if not getattr(self._settings, "native_workstation_precheck_enabled", False):
+            payload = self._get(f"{_WORKER_PRECHECKS}/shops")
+            try:
+                return TypeAdapter(list[CentralShop]).validate_python(payload)
+            except ValidationError:
+                raise CentralConnectionError("invalid_response") from None
         try:
-            return TypeAdapter(list[CentralShop]).validate_python(payload)
-        except ValidationError:
-            raise CentralConnectionError("invalid_response") from None
+            devices = workstation_device_ids(self._settings)
+        except ValueError:
+            raise CentralConnectionError("invalid_configuration") from None
+        found: dict[UUID, CentralShop] = {}
+        def add(row):
+            item = CentralShop(shop_id=row.shop_id, display_name=row.display_name,
+                               platform=row.platform, session_status=row.session_status)
+            previous = found.get(item.shop_id)
+            if previous is None or item.session_status == "valid":
+                found[item.shop_id] = item
+        if getattr(self._settings, "worker_precheck_enabled", False):
+            for row in self.list_device_shops():
+                if row.device_id not in devices:
+                    add(row)
+        for device_id in sorted(devices, key=str):
+            for row in self.list_precheck_executor_shops(device_id, "workstation"):
+                if row.device_id != device_id or row.executor_kind != "workstation":
+                    raise CentralConnectionError("invalid_response")
+                add(row)
+        return sorted(found.values(), key=lambda item: str(item.shop_id))
 
     def list_device_shops(self) -> list[CentralDeviceShop]:
         payload = self._request("GET", f"{_WORKER_PRECHECKS}/device-shops", require_no_store=True)

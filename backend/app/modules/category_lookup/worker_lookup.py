@@ -6,6 +6,7 @@ import re
 import time
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
+from app.core.config import direct_precheck_execution_enabled, precheck_execution_enabled
 from app.modules.central.client import CentralApplicationClient, CentralConnectionError
 from .cache import CacheUnavailable, CategoryCache
 
@@ -106,10 +107,10 @@ def receive_lookup_result(settings, context, terminal, digest: str) -> None:
 def lookup(settings, *, operation: str, category_id: str, title: str,
            shop_id: UUID | None, image_url: str | None = None, timeout: float = 20.0):
     """Wait for the direct Worker response within the existing browser timeout."""
-    if not settings.worker_precheck_enabled:
+    if not precheck_execution_enabled(settings):
         raise LookupError("not_configured")
     deadline = time.monotonic() + timeout
-    if settings.direct_worker_precheck_enabled:
+    if direct_precheck_execution_enabled(settings):
         from app.modules.prechecks.direct_client import DirectPrecheckClient
         central = DirectPrecheckClient(settings)
     else:
@@ -132,7 +133,7 @@ def lookup(settings, *, operation: str, category_id: str, title: str,
             pass
     try:
         direct_deadline = ({"expires_at": time.time() + max(0, deadline - time.monotonic())}
-                           if settings.direct_worker_precheck_enabled else {})
+                           if direct_precheck_execution_enabled(settings) else {})
         ticket = central.submit_worker_precheck(claim, category_id, title, delivery="product",
                                                 operation=operation, image_url=image_url, shop_id=shop_id,
                                                 **direct_deadline,

@@ -105,6 +105,43 @@ def test_native_executor_directory_accepts_five_hundred_full_unicode_shop_rows(c
     assert len(client.list_precheck_executor_shops(device, "workstation")) == 500
 
 
+def test_native_only_shop_list_never_uses_worker_directory(configured):
+    device, shop_id, instance = uuid4(), uuid4(), uuid4()
+    native = {"device_id": str(device), "local_shop_id": "local", "platform_shop_id": "123",
+              "shop_id": str(shop_id), "display_name": "测试店铺", "platform": "douyin",
+              "session_status": "captured", "session_revision": "a" * 64,
+              "executor_kind": "workstation", "executor_version": "0.6.0-dev.109",
+              "capability_version": "2.0.3", "instance_id": str(instance), "generation": 1}
+    settings = configured.model_copy(update={"worker_precheck_enabled": False,
+        "native_workstation_precheck_enabled": True, "direct_workstation_precheck_devices": str(device)})
+    calls = []
+    def handler(request):
+        calls.append(request.url.path)
+        assert request.url.path == "/internal/applications/v1/workstations/precheck-device-shops"
+        return httpx.Response(200, headers={"Cache-Control": "no-store"}, json=[native])
+    shops = mock_client(settings, handler).list_shops()
+    assert len(shops) == 1 and shops[0].shop_id == shop_id
+    assert calls == ["/internal/applications/v1/workstations/precheck-device-shops"]
+
+
+def test_mixed_shop_list_excludes_worker_rows_for_switched_devices(configured):
+    migrated, other, instance = uuid4(), uuid4(), uuid4()
+    old_shop, new_shop, other_shop = uuid4(), uuid4(), uuid4()
+    base = {"local_shop_id": "local", "platform_shop_id": "123", "display_name": "测试店铺",
+            "platform": "douyin", "session_status": "captured", "session_revision": "a" * 64,
+            "capability_version": "2.0.3"}
+    legacy = [{**base, "device_id": str(device), "shop_id": str(shop_id), "worker_version": "0.5.27"}
+              for device, shop_id in ((migrated, old_shop), (other, other_shop))]
+    native = {**base, "device_id": str(migrated), "shop_id": str(new_shop), "executor_kind": "workstation",
+              "executor_version": "0.6.0-dev.109", "instance_id": str(instance), "generation": 1}
+    settings = configured.model_copy(update={"worker_precheck_enabled": True,
+        "native_workstation_precheck_enabled": True, "direct_workstation_precheck_devices": str(migrated)})
+    def handler(request):
+        rows = legacy if request.url.path.endswith('/worker-prechecks/device-shops') else [native]
+        return httpx.Response(200, headers={"Cache-Control": "no-store"}, json=rows)
+    assert {row.shop_id for row in mock_client(settings, handler).list_shops()} == {new_shop, other_shop}
+
+
 def test_direct_worker_authentication_checks_device_without_task_data(configured):
     device = uuid4()
     worker_token = "ccw_" + "x" * 64

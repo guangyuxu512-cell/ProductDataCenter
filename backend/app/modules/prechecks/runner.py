@@ -10,6 +10,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from fastapi import Response
 
+from app.core.config import direct_precheck_execution_enabled, precheck_execution_enabled
 from app.modules.category_lookup.api import AutoSchemaBody, PredictResponse, _usable_image_url, prediction_input, schema_auto
 from app.modules.category_lookup.cache import CategoryCache
 from app.modules.category_lookup.client import DouyinCategoryClient, LookupError, normalize_predictions
@@ -65,15 +66,15 @@ class PrecheckRunner:
         self.queue = PrecheckQueue(engine, GroupRuleStore(rules_path) if rules_path else None,
                                    WorkflowStore(workflow_path) if workflow_path else None)
         self.service = ProductService(ProductRepository(engine), settings)
-        if settings.direct_worker_precheck_enabled:
+        if direct_precheck_execution_enabled(settings):
             from .direct_client import DirectPrecheckClient
             self.central = DirectPrecheckClient(settings)
         else:
             self.central = CentralApplicationClient(settings)
         self.lookup = DouyinCategoryClient(settings)
-        self.worker_precheck_enabled = settings.worker_precheck_enabled
+        self.worker_precheck_enabled = precheck_execution_enabled(settings)
         self.direct_dispatch_fence = None
-        if (settings.worker_precheck_enabled and not settings.direct_worker_precheck_enabled
+        if (precheck_execution_enabled(settings) and not direct_precheck_execution_enabled(settings)
                 and settings.category_cache_file is not None):
             from .direct_store import DirectTaskStore
             self.direct_dispatch_fence = DirectTaskStore(settings.category_cache_file)

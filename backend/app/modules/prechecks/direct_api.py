@@ -14,7 +14,7 @@ from fastapi import APIRouter, Header, HTTPException, Request, Response
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 
-from app.core.config import get_settings
+from app.core.config import get_settings, precheck_execution_enabled, workstation_device_ids
 from app.core.database.session import get_database_engine
 from app.modules.central.client import CentralApplicationClient, CentralConnectionError
 from app.modules.category_lookup.worker_lookup import receive_lookup_result
@@ -54,11 +54,12 @@ def _identity(authorization: str | None, device: str | None) -> tuple[UUID, str,
     return device_id, token, hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-def _enabled(*, require_claim: bool = False):
+def _enabled(*, require_claim: bool = False, workstation: bool = False):
     settings = get_settings()
-    if require_claim and not settings.direct_worker_precheck_enabled:
+    claim_enabled = (settings.native_workstation_precheck_enabled if workstation else settings.direct_worker_precheck_enabled)
+    if require_claim and not claim_enabled:
         raise HTTPException(404, "接口不存在")
-    if not settings.worker_precheck_enabled or settings.category_cache_file is None:
+    if not precheck_execution_enabled(settings) or settings.category_cache_file is None:
         raise HTTPException(503, "预检服务暂不可用")
     return settings
 
@@ -71,14 +72,14 @@ def _attempt(value: str | None) -> int:
 
 def _workstation_devices(settings) -> set[UUID]:
     try:
-        return {UUID(item.strip()) for item in settings.direct_workstation_precheck_devices.split(",") if item.strip()}
-    except (AttributeError, ValueError):
+        return workstation_device_ids(settings)
+    except ValueError:
         raise HTTPException(503, "设备预检配置无效") from None
 
 
 def _claim(device: UUID, token: str, digest: str, *, executor_kind: str = "worker",
            instance_id: UUID | None = None, generation: int | None = None):
-    settings = _enabled(require_claim=True)
+    settings = _enabled(require_claim=True, workstation=executor_kind == "workstation")
     if settings.direct_worker_precheck_drain:
         return None
     central = CentralApplicationClient(settings)
@@ -161,7 +162,7 @@ async def workstation_claim(response: Response, authorization: str | None = Head
                             device: str | None = Header(default=None, alias="X-Device-ID"),
                             instance: str | None = Header(default=None, alias="X-Precheck-Instance"),
                             generation: str | None = Header(default=None, alias="X-Precheck-Generation")):
-    _enabled(require_claim=True)
+    _enabled(require_claim=True, workstation=True)
     device_id, token, digest = _identity(authorization, device)
     try:
         instance_id = UUID(instance or "")

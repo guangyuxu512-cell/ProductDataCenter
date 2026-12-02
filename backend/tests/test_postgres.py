@@ -2669,21 +2669,24 @@ def test_direct_worker_result_uses_real_queue_and_preserves_new_revision(engine,
             conn.execute(text("DELETE FROM products WHERE product_id=:id"), {"id": product_id})
 
 
-def test_product_owned_precheck_uses_real_queue_and_fences_revision(engine, monkeypatch, tmp_path):
+@pytest.mark.parametrize("native", [False, True])
+def test_product_owned_precheck_uses_real_queue_and_fences_revision(engine, monkeypatch, tmp_path, native):
     """Direct claim and delivery use real PostgreSQL, with only the center simulated."""
     from uuid import uuid4
     from fastapi.testclient import TestClient
     from app.main import create_application
-    from app.modules.central.client import CentralDeviceShop
+    from app.modules.central.client import CentralDeviceShop, CentralPrecheckExecutorShop
     from app.modules.prechecks import direct_api
     from app.modules.prechecks.direct_client import DirectPrecheckClient
     from app.modules.prechecks.queue import PrecheckQueue
 
     product_id = "32345678"
-    device_id, shop_id = uuid4(), uuid4()
+    device_id, shop_id, instance_id = uuid4(), uuid4(), uuid4()
     token = "ccw_" + "x" * 64
-    settings = Settings(_env_file=None, auto_precheck_enabled=True, worker_precheck_enabled=True,
-                        direct_worker_precheck_enabled=True, category_cache_file=tmp_path / "cache.sqlite3")
+    settings = Settings(_env_file=None, auto_precheck_enabled=True, worker_precheck_enabled=not native,
+                        direct_worker_precheck_enabled=not native, native_workstation_precheck_enabled=native,
+                        direct_workstation_precheck_devices=str(device_id) if native else "",
+                        direct_workstation_legacy_queue_drained=native, category_cache_file=tmp_path / "cache.sqlite3")
     with engine.begin() as conn:
         conn.execute(text("""INSERT INTO products(product_id,source_platform,source_product_id,title,
             shop_name,category_path,current_price_min,current_price_max,captured_at,title_status,uu_json)
@@ -2709,23 +2712,39 @@ def test_product_owned_precheck_uses_real_queue_and_fences_revision(engine, monk
         class Central:
             def __init__(self, _): pass
             def authenticate_worker(self, actual, credential):
+                assert not native
                 assert (actual, credential) == (device_id, token)
                 calls.append("authenticate")
+            def authenticate_workstation(self, actual, credential):
+                assert native and (actual, credential) == (device_id, token)
+                calls.append("authenticate")
             def legacy_prechecks_inflight(self):
+                assert not native
                 calls.append("legacy")
                 return 0
             def list_device_shops(self):
+                assert not native
                 calls.append("directory")
                 return [CentralDeviceShop(device_id=device_id, local_shop_id="local", platform_shop_id="shop",
                     shop_id=shop_id, display_name="fixture", platform="douyin", session_status="valid",
                     session_revision="a" * 64, worker_version="0.5.27", capability_version="2.0.3")]
+            def list_precheck_executor_shops(self, actual, kind):
+                assert native and (actual, kind) == (device_id, "workstation")
+                calls.append("directory")
+                return [CentralPrecheckExecutorShop(device_id=device_id, local_shop_id="local", platform_shop_id="shop",
+                    shop_id=shop_id, display_name="fixture", platform="douyin", session_status="valid",
+                    session_revision="a" * 64, executor_kind="workstation", executor_version="0.6.0-dev.109",
+                    capability_version="2.0.3", instance_id=instance_id, generation=1)]
 
         monkeypatch.setattr(direct_api, "get_settings", lambda: settings)
         monkeypatch.setattr(direct_api, "get_database_engine", lambda: engine)
         monkeypatch.setattr(direct_api, "CentralApplicationClient", Central)
         client = TestClient(create_application())
         headers = {"Authorization": "Bearer " + token, "X-Device-ID": str(device_id)}
-        claim = client.post("/api/v1/direct-precheck-worker/claim", headers=headers)
+        if native:
+            headers.update({"X-Precheck-Instance": str(instance_id), "X-Precheck-Generation": "1"})
+        prefix = "/api/v1/direct-precheck-workstation" if native else "/api/v1/direct-precheck-worker"
+        claim = client.post(prefix + "/claim", headers=headers)
         assert claim.status_code == 200 and claim.json()["task_id"] == str(ticket.task_id)
         headers["X-Precheck-Attempt"] = str(claim.json()["direct_attempt"])
         calls.clear()
@@ -2734,7 +2753,7 @@ def test_product_owned_precheck_uses_real_queue_and_fences_revision(engine, monk
                                "device_id": str(device_id), "local_shop_id": "local", "platform_shop_id": "shop",
                                "http_status": 200, "platform_code": 0, "items": []}}
         wire = json.dumps(terminal, separators=(",", ":")).encode()
-        path = f"/api/v1/direct-precheck-worker/{ticket.task_id}/result"
+        path = f"{prefix}/{ticket.task_id}/result"
         first = client.post(path, headers=headers, content=wire)
         assert first.status_code == 200 and first.json()["accepted"] is True
         saved = queue.results([product_id])[0]

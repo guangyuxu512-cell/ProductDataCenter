@@ -607,3 +607,12 @@ def test_capability_exposes_sku_check_only_when_enabled_and_precheck_authorized(
         assert capabilities(Principal("test", frozenset({"precheck.read"}))).skuRulePrecheck is False
         settings.sku_rule_precheck_enabled = False
         assert capabilities(Principal("test", frozenset({"precheck.read", "precheck.run"}))).skuRulePrecheck is False
+
+
+def test_category_lookup_capability_stays_available_with_native_precheck_only():
+    from app.core.config import Settings
+    from app.modules.products.api import capabilities
+    settings = Settings(_env_file=None, douyin_category_lookup_enabled=True, worker_precheck_enabled=False,
+                        direct_worker_precheck_enabled=False, native_workstation_precheck_enabled=True)
+    with patch("app.modules.products.api.get_settings", return_value=settings):
+        assert capabilities(Principal("test", frozenset({"category.read"}))).categoryLookup is True

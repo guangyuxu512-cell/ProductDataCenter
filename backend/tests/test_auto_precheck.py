@@ -8,6 +8,18 @@ from app.modules.category_lookup.attribute_values import UNVERIFIED
 from app.modules.prechecks.service import _attribute_problems, _missing_required, check_product
 
 
+def test_native_only_automatic_precheck_uses_product_owned_queue(tmp_path):
+    from app.core.config import Settings
+    from app.modules.prechecks.direct_client import DirectPrecheckClient
+    from app.modules.prechecks.runner import PrecheckRunner
+    settings = Settings(_env_file=None, worker_precheck_enabled=False, direct_worker_precheck_enabled=False,
+                        native_workstation_precheck_enabled=True, category_cache_file=tmp_path / "precheck.sqlite3")
+    runner = PrecheckRunner(object(), settings)
+    assert isinstance(runner.central, DirectPrecheckClient)
+    assert runner.worker_precheck_enabled is True
+    assert runner.direct_dispatch_fence is None
+
+
 @pytest.mark.parametrize(("title", "units"), [
     ("中" * 30, 60), ("中" * 31, 62), ("中" * 29 + "，!", 60),
     ("中" * 29 + "，!A", 61), ("A" * 60, 60), ("字😀，", 4),
