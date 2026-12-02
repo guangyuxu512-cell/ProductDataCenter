@@ -18,7 +18,7 @@
 
 使用现有商品库 Base URL 和 Bearer Token。读取需要 `product.read`；领取、心跳、上报和恢复需要 `product.update`、`group.assign`，且商品写入和分组写入开关已启用。限定分组的 Token 必须同时有当前分组、人工目标分组和所选下一分组的权限。管理规则需要无限定分组的 `group.read`、`group.assign` 和 `precheck.group_rules` 权限。
 
-按组上报“哪个 AI 正在处理哪个组”的独立接口正在候选验证，和下面逐商品的领取、计次、转组不同；协议和实际发布状态见 [AI 接口说明](ai-integration-guide.md)。
+按组上报“哪个 AI 正在处理哪个组”的独立接口已部署，和下面逐商品的领取、计次、转组不同；跨系统汇总回传尚未启用，协议和验证范围见 [AI 接口说明](ai-integration-guide.md)。
 
 所有商品 ID 都是字符串。AI 每次真实尝试生成一个新的 UUID `attemptId`；请求失败或网络中断时，重发同一个编号，不得生成新编号重复计数。领取有效期 30 分钟，长任务应在到期前调用心跳；过期后需用新的编号重新领取。读取和扫描不增加次数。
 
