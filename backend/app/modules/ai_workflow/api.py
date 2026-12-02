@@ -2,9 +2,10 @@
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.config import get_settings
 from app.core.database.session import get_database_engine
@@ -12,6 +13,8 @@ from app.core.security.access import require_api_access, require_group_writes, r
 from app.core.security.scoped_tokens import Principal
 from app.modules.products.schemas import ProductIds
 from .service import WorkflowError, WorkflowService, _listing_group
+from .group_status import GroupStatusService, validate_actor
+from .reporting import _safe_text
 from .store import WorkflowConfig, WorkflowConfigConflict, WorkflowStore, WorkflowStoreUnavailable
 
 router = APIRouter(prefix="/api/v1/ai-workflow", tags=["ai-product-workflow"],
@@ -41,6 +44,23 @@ class Resume(BaseModel):
     destination: str = Field(default="origin", max_length=36)
 
 
+class GroupStatus(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    eventId: UUID
+    groupId: UUID
+    actorId: str = Field(min_length=1, max_length=128)
+    actorName: str | None = Field(default=None, min_length=1, max_length=80)
+    status: Literal["working", "waiting", "paused", "idle", "offline", "unknown", "completed", "failed"]
+    ttlSeconds: int = Field(default=120, strict=True, ge=30, le=3600)
+
+    @field_validator("actorId", "actorName")
+    @classmethod
+    def valid_actor(cls, value: str | None, info: ValidationInfo) -> str | None:
+        if info.field_name == "actorName" and value is not None and _safe_text(value, limit=80) is None:
+            raise ValueError("AI 名称无效")
+        return validate_actor(value)
+
+
 def _store() -> WorkflowStore:
     settings = get_settings()
     return WorkflowStore(settings.configured_ai_workflow(), reporting_enabled=settings.reporting_enabled)
@@ -61,9 +81,9 @@ def _manage_authority(principal: Principal) -> None:
         raise HTTPException(403, "当前 Token 无权管理 AI 处理规则")
 
 
-def _call(fn, *args):
+def _call(fn, *args, **kwargs):
     try:
-        return fn(*args)
+        return fn(*args, **kwargs)
     except WorkflowError as error:
         raise HTTPException(error.status, str(error)) from None
     except WorkflowConfigConflict:
@@ -99,6 +119,32 @@ def save_config(body: WorkflowConfig, principal: Actor):
 @router.post("/query", dependencies=[Depends(require_permission("product.read"))])
 def query(body: ProductIds, principal: Actor):
     return {"items": _call(_service().query, body.productIds, principal)}
+
+
+@router.post("/group-status", dependencies=[Depends(require_permission("group.read")),
+                                             Depends(require_permission("ai.group_status.write"))])
+def report_group_status(body: GroupStatus, principal: Actor):
+    # Explicitly accepting a status always initializes its durable outbox;
+    # network reporting may be disabled or temporarily unavailable.
+    store = WorkflowStore(get_settings().configured_ai_workflow(), reporting_enabled=True)
+    service = GroupStatusService(get_database_engine(), store)
+    try:
+        return _call(service.accept, event_id=str(body.eventId), group_id=str(body.groupId), actor_id=body.actorId,
+                     actor_name=body.actorName, status=body.status, ttl_seconds=body.ttlSeconds, principal=principal)
+    except SQLAlchemyError:
+        raise HTTPException(503, "商品分组暂不可用") from None
+
+
+@router.get("/group-status", dependencies=[Depends(require_permission("group.read")),
+                                            Depends(require_permission("ai.group_status.write"))])
+def read_group_status(principal: Actor, groupId: UUID, actorId: str = Query(min_length=1, max_length=128)):
+    try:
+        validate_actor(actorId)
+    except ValueError:
+        raise HTTPException(422, "AI 标识无效") from None
+    store = WorkflowStore(get_settings().configured_ai_workflow(), reporting_enabled=True)
+    return _call(GroupStatusService(None, store).read,
+                 group_id=str(groupId), actor_id=actorId, principal=principal)
 
 
 @router.post("/claim", dependencies=[Depends(require_group_writes), Depends(require_product_writes)])

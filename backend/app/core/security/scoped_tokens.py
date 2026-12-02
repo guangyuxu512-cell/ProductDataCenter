@@ -27,6 +27,7 @@ PERMISSIONS = {
     "group.update": "修改分组名称",
     "group.delete": "删除分组",
     "group.assign": "调整商品分组",
+    "ai.group_status.write": "上报 AI 分组处理状态",
     "image.upload": "上传图片",
     "precheck.read": "读取预检结果",
     "precheck.run": "发起预检",

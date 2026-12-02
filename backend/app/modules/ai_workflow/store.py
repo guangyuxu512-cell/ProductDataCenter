@@ -92,6 +92,14 @@ class WorkflowStore:
                     db.execute("CREATE TABLE IF NOT EXISTS workflow_reporting_snapshot_parts ("
                                "event_id TEXT PRIMARY KEY, snapshot_sequence INTEGER NOT NULL, "
                                "part_index INTEGER NOT NULL, UNIQUE(snapshot_sequence,part_index))")
+                    db.execute("CREATE TABLE IF NOT EXISTS workflow_reporting_group_state ("
+                               "group_id TEXT NOT NULL, actor_id TEXT NOT NULL, state_sequence INTEGER NOT NULL, "
+                               "delivered_sequence INTEGER NOT NULL DEFAULT 0, blocked_reason TEXT, "
+                               "PRIMARY KEY(group_id,actor_id))")
+                    db.execute("CREATE TABLE IF NOT EXISTS workflow_reporting_group_events ("
+                               "event_id TEXT PRIMARY KEY, group_id TEXT NOT NULL, actor_id TEXT NOT NULL, "
+                               "state_sequence INTEGER NOT NULL, request_digest TEXT NOT NULL, receipt TEXT NOT NULL, "
+                               "UNIQUE(group_id,actor_id,state_sequence))")
                 db.commit()
             return db
         except (OSError, sqlite3.Error):

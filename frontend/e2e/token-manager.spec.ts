@@ -6,7 +6,7 @@ const manager = 'synthetic-manager-credential'
 const oneTime = 'synthetic-one-time-token'
 const groupA = '482f31fa-bb52-495e-b479-05eb10ebe532'
 const groupB = 'd25215ae-0271-4d07-963a-8c8647d60471'
-const ids = ['product.read', 'product.update', 'product.delete', 'group.read', 'precheck.read',
+const ids = ['product.read', 'product.update', 'product.delete', 'group.read', 'ai.group_status.write', 'precheck.read',
   'image.upload', 'category.rules_write', 'token.read', 'token.create', 'token.update', 'token.revoke']
 
 type TokenRecord = {
@@ -156,6 +156,22 @@ test('共享规格规则更新权限需明确授予，商品管理预设不自�
   await expect(permission).not.toBeChecked()
   await permission.check()
   await expect(permission).toBeChecked()
+})
+
+test('分组状态上报权限可单独授予，预设不自动勾选', async ({ page }) => {
+  const { calls } = await fixtures(page)
+  await login(page)
+  await page.getByRole('button', { name: '创建 Token', exact: false }).click()
+  const dialog = page.getByRole('dialog', { name: '创建 Token' })
+  const permission = dialog.getByRole('checkbox', { name: /上报 AI 分组状态/ })
+  await expect(permission).not.toBeChecked()
+  await dialog.getByRole('button', { name: '商品管理' }).click()
+  await expect(permission).not.toBeChecked()
+  await dialog.getByLabel('名称', { exact: true }).fill('Group AI')
+  await permission.check()
+  await dialog.getByRole('button', { name: '创建并显示 Token' }).click()
+  expect(calls.find((call) => call.method === 'POST' && call.path === '/api/v1/tokens')?.body?.permissions)
+    .toContain('ai.group_status.write')
 })
 
 test('历史中已撤销的凭据不显示，过期但未撤销的凭据仍可管理', async ({ page }) => {
