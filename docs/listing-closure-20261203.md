@@ -1,6 +1,8 @@
-# 逐店上架闭环（隔离候选）
+# 逐店上架闭环
 
-本说明描述候选代码，不表示已经部署。商品库记录每批每个商品的完整目标店、每次尝试和平台回执；上架软件负责执行并提供独立的抖店在售证据。商品库的状态和转组不依赖中控汇总。商品包仍由共享 PostgreSQL 保存；新状态放在商品库现有私有持久目录的独立 SQLite 文件中，不对采集库做 DDL。
+2026-12-04：商品库正式 API 和 Web 均运行 `e74081dea166cf680eb7bb129215992042a5db1b` 对应代码，逐店回执接收已启用、连接正常。上架自动转组规则按用户选择暂未启用；需在商品库「上架分组规则」中选择目标并开启。上架软件临时资料包已在 0.3.35 中提供。15 号窗口仍未配对，9 条历史回执保留本机；已配对窗口的真实多店上架回执和自动转组尚待业务验收。
+
+商品库记录每批每个商品的完整目标店、每次尝试和平台回执；上架软件负责执行并提供独立的抖店在售证据。商品库的状态和转组不依赖中控汇总。商品包仍由共享 PostgreSQL 保存；新状态放在商品库现有私有持久目录的独立 SQLite 文件中，不对采集库做 DDL。
 
 ## 权限与配置
 
@@ -9,6 +11,8 @@
 独立 Token 管理页提供相应中文权限。只读预设可包含 `listing.read`；`listing.plan` 和 `listing.manage` 必须单独勾选，商品管理预设不会自动授予它们。
 
 配置默认关闭。`BACKEND_LISTING_CLOSURE_ENABLED=true` 才启用接收；设置 `BACKEND_LISTING_CLOSURE_LIBRARY_BASE_URL` 为商品库规范 HTTPS Base、`BACKEND_LISTING_CLOSURE_RELAY_BASE_URL` 为上架中转 HTTPS Base、`BACKEND_LISTING_CLOSURE_READER_TOKEN_FILE` 为独立的限定来源/窗口/店铺的读取凭据文件。凭据不写入源码、日志或接口响应。`BACKEND_LISTING_CLOSURE_FILE` 可指定记录文件，否则使用现有类目缓存所在私有目录的 `listing-closure.sqlite3`。中转证书正常校验，不跟随重定向。仅启用接收并不自动转组，还需在商品库“上架分组规则”明确选择并启用已上架、属性待修正两个不同分组。
+
+正式地址为 `https://pdc.mysiyuai.top`。AI 使用具备对应权限的商品库 Token 访问 `/api/v1/`；上架中转使用各配对窗口独立的上架 AI Token，不能混用。已有 AI Token 不会自动获得新增的 `listing.read`、`listing.plan` 或 `listing.manage` 权限，按实际职责在独立 Token 管理页授权。
 
 ## 登记与派发
 
@@ -25,6 +29,8 @@ Content-Type: application/json
 ```
 
 `batchId` 由调用者生成 UUID，同编号同内容可重放；不同内容返回冲突。`saleType` 为 0（直接上架）、1（草稿）或 2（仓库）。返回的 `libraryBase`、每个商品每个店的 `current.attemptId`、`groupId` 和 `productVersion` 用于调用上架中转 `POST /listing-api/v1/tasks/batch`。不同窗口可共享商品库批次、各自使用不同请求编号。**先登记完整目标集合，再分别向各窗口派发**；商品库登记本身不触发上架。
+
+使用临时资料包时，AI 用对应窗口的上架 Token 调用 `POST /listing-api/v1/packages`，为每店提供商品库 ID、版本、原分组和 3 至 5 张按顺序排列的公网 HTTPS 主图，取得 `packageId`。随后在该窗口的 `POST /listing-api/v1/tasks/batch` 中传入同一 `batchId`、`libraryBase`、对应店铺的 `packageId` 和商品库登记结果中的 `attemptId`。每店可使用不同图片顺序；资料包不改写原商品。详细字段和重试约束以上架软件的 AI 资料包手册为准。
 
 上架中转保存的 `taskId` 会随回执显示。派发前和上架软件写平台前分别核对版本和分组；任何一边发现变化都应停止处理并重新读取。
 
@@ -46,6 +52,6 @@ Content-Type: application/json
 
 ## 当前验证范围
 
-本候选已用上架工具候选 `be0fcce548bada66f3f5a9d7cf49cc64155039e1` 的真实 HTTP 中转代码、模拟窗口和独立 PostgreSQL 测试库跑通三店成功／属性失败／待确认，修正后只重试失败店，三店确认后转组。另有合成内存 SQLite 的 10 万条回执消费与空闲轮询检查。上述均为隔离验证，不代表生产平台上架或已部署；CI、正式配置和真实店铺验收须单独记录。
+隔离环境使用真实上架中转代码、模拟窗口和独立 PostgreSQL 跑通三店成功／属性失败／待确认，修正后只重试失败店，三店确认后转组。另有合成内存 SQLite 的 10 万条回执消费与空闲轮询检查；这些不代表生产容量或真实平台上架。
 
 2026-12-04 补充验证：使用与上架软件正式版 `0.3.35` 一致的中转代码及独立 PostgreSQL，分别运行原商品派单和 AI 临时资料包派单。临时包验证三家店各自的主图顺序、属性失败店单独重试、回执消费以及全部确认在售后的转组。店铺结果与平台在售证据为模拟，不代表真实店铺已上架。
