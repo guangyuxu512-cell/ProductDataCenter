@@ -21,12 +21,15 @@ from app.modules.listing_closure.store import ClosureStore
 pytestmark = pytest.mark.integration
 
 
-def test_real_candidate_relay_and_product_consumer_end_to_end(tmp_path):
+@pytest.mark.parametrize("package_mode", [False, True], ids=["direct", "temporary-package"])
+def test_real_candidate_relay_and_product_consumer_end_to_end(tmp_path, package_mode):
     candidate = os.environ.get("LISTING_CLOSURE_CANDIDATE")
     if not candidate:
         pytest.skip("需要显式指定上架工具候选仓库")
     remote_control = Path(candidate) / "remote-control"
     assert (remote_control / "test_closure.py").is_file()
+    if package_mode and not (remote_control / "listing_packages.py").is_file():
+        pytest.skip("上架工具候选不支持临时资料包")
     sys.path.insert(0, str(remote_control))
     from test_closure import ClosureTests
     from test_receipts import GROUP, LIBRARY, entry
@@ -64,8 +67,50 @@ def test_real_candidate_relay_and_product_consumer_end_to_end(tmp_path):
         initial = {shop["shopId"]: shop["current"] for shop in plan["products"][0]["shops"]}
         picks = [(shop, [{"productId": product, "productVersion": version, "attemptId": initial[shop]["attemptId"]}])
                  for shop in ("11", "12", "13")]
-        relay.send(relay.request(picks, batch=str(batch.batchId)))
-        tasks = {row["payload"]["targets"][0]["shopId"]: row for row in [relay.claim(),relay.claim(),relay.claim()]}
+        original_images = ["https://original.example/one.jpg", "https://original.example/two.jpg",
+                           "https://original.example/three.jpg"]
+
+        def images_for(shop):
+            offset = int(shop) - 11
+            return original_images[offset:] + original_images[:offset]
+
+        def dispatch(choices, *, group):
+            if package_mode:
+                samples = [{"shopId": shop, "groupId": group, "productId": item["productId"],
+                            "productVersion": item["productVersion"], "sourcePlatform": "jushuitan",
+                            "sourceProductId": "fixture", "mainImageUrls": images_for(shop)}
+                           for shop, items in choices for item in items]
+                status, prepared = relay.http("POST", "/packages", relay.workers[0]["aiToken"], {
+                    "batchId": str(batch.batchId), "libraryBase": LIBRARY, "packages": samples})
+                assert status == 200, prepared
+                by_target = {(row["shopId"], row["productId"]): row for row in prepared["packages"]}
+                choices = [(shop, [{"packageId": by_target[(shop, item["productId"])]["packageId"],
+                                    "attemptId": item["attemptId"],
+                                    **({"retryOfAttemptId": item["retryOfAttemptId"]}
+                                       if "retryOfAttemptId" in item else {})} for item in items])
+                           for shop, items in choices]
+            payload = relay.request(choices, batch=str(batch.batchId))
+            for target in payload["targets"]:
+                target["groupId"] = group
+            return relay.send(payload)
+
+        def claim():
+            if not package_mode:
+                return relay.claim()
+            owner = relay.workers[0]
+            status, result = relay.http("POST", "/worker/claim", owner["workerToken"], {
+                "profileId": owner["profileId"], "parallel": True, "closureVersion": 1,
+                "listingPackageVersion": 1})
+            assert status == 200, result
+            task = result["task"]
+            item = task["payload"]["targets"][0]["products"][0]
+            assert item["listingPackage"]["productId"] == product
+            assert item["listingPackage"]["productVersion"] == item["productVersion"]
+            assert item["listingPackage"]["mainImageUrls"] == images_for(task["payload"]["targets"][0]["shopId"])
+            return task
+
+        dispatch(picks, group=GROUP)
+        tasks = {row["payload"]["targets"][0]["shopId"]: row for row in [claim(),claim(),claim()]}
         ok, _ = relay.observe(tasks["11"], version=version, product=product)
         relay.observe(tasks["12"], status="failed", reason="missing_attribute", version=version, product=product)
         uncertain, _ = relay.observe(tasks["13"], status="unconfirmed", version=version, product=product)
@@ -114,11 +159,9 @@ def test_real_candidate_relay_and_product_consumer_end_to_end(tmp_path):
         request = Retry.model_validate({"batchId": str(batch.batchId), "productId": product, "shopId": "12",
             "previousAttemptId": initial["12"]["attemptId"], "attemptId": str(uuid4()), "groupId": repair, "productVersion": updated})
         service.retry(request, MASTER)
-        retry_payload = relay.request([("12", [{"productId": product, "productVersion": updated,
-            "attemptId": str(request.attemptId), "retryOfAttemptId": initial["12"]["attemptId"]}])], batch=str(batch.batchId))
-        retry_payload["targets"][0]["groupId"] = repair
-        relay.send(retry_payload)
-        task = relay.claim()
+        dispatch([("12", [{"productId": product, "productVersion": updated,
+            "attemptId": str(request.attemptId), "retryOfAttemptId": initial["12"]["attemptId"]}])], group=repair)
+        task = claim()
         row = entry(shop="12", product=product, base=LIBRARY, task_id=task["taskId"], version=updated)
         row["groupId"] = repair
         assert relay.push([row])[0] == 200
