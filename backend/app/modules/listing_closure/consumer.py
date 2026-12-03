@@ -88,7 +88,8 @@ class ClosureConsumer:
                 self.service.store.set_health("ok")
             except ClosureError as error:
                 try:
-                    self.service.store.set_health("receipt_conflict" if error.status == 409 else "relay_unavailable")
+                    status = {409: "receipt_conflict", 502: "invalid_receipt"}.get(error.status, "relay_unavailable")
+                    self.service.store.set_health(status)
                 except Exception:
                     pass
                 log.warning("上架回执读取失败，稍后重试")

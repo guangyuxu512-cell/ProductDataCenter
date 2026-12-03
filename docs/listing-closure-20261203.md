@@ -32,7 +32,7 @@ Content-Type: application/json
 
 - `GET /api/v1/listing-closure/batches/{batchId}`：查看批次完整目标、每店当前尝试和历史、平台证据及转组结果；调用者必须能访问批次内所有商品当前分组。
 - `POST /api/v1/listing-closure/query`，请求体 `{"productIds":["manual:12345678"]}`：返回有权访问商品最近一批逐店状态。网页复用商品列表的状态区域，不新增列。
-- `GET /api/v1/listing-closure/health`：全分组管理 Token 可检查读取状态、未匹配／异常回执和待处理／冲突转组数量；不返回凭据或回执正文。
+- `GET /api/v1/listing-closure/health`：全分组管理 Token 可检查读取状态、未匹配／异常回执和待处理／冲突转组数量；`invalid_receipt` 表示中转回执格式或游标异常，`receipt_conflict` 表示回执内容冲突或游标并发变化，`relay_unavailable` 表示连接或凭据不可用。接口不返回凭据或回执正文。
 - `POST /api/v1/listing-closure/retries`：显式登记单店下一次尝试，请求体包含 `batchId`、`productId`、`shopId`、`previousAttemptId`、新的 `attemptId`、当前 `groupId` 和保存后的 `productVersion`。将新旧尝试编号传给上架中转；其它成功店不重派。调用前先通过中转的 `taskId` 检查原店任务已结束且无 hold，最终仍由中转独立校验；网络不明确时重用原请求编号查询，不要创造第二次派发。
 - 明确失败或 `not_submitted` 且原因是 `preparation_not_started` 可按上述方式重试。`cancelled_before_claim`、`stopped_before_submit` 不允许原批次重派；如果所有历史均已明确结束且没有成功、未知、草稿或仓库记录，可由用户或 AI **显式新建批次**。未确认、执行中和已成功不得重试。
 
