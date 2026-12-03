@@ -10,16 +10,19 @@ import { ContextSwitchBar, DataTable, FilterBar, FilterField, FormDialog,
 import { AppButton, AppInput, AppSelect } from '@/shared/ui'
 import { useProductLibrary } from '../model/useProductLibrary'
 import { capturedTime, platformCode, priceRange } from '../model/format'
-import { deleteProducts, exportProducts, fetchAiWorkflow, fetchAutoPrechecks, fetchListingReadiness, moveProducts, queuePrechecks, resolveProductCategories } from '../api/products'
+import { deleteProducts, exportProducts, fetchAiWorkflow, fetchAutoPrechecks, fetchListingReadiness, fetchListingClosureProducts, moveProducts, queuePrechecks, resolveProductCategories } from '../api/products'
 import type { LibraryProduct } from '../model/contracts'
 import type { ProductRow } from '../model/nas-contracts'
 import { mergePrecheck, precheckIssueCount, type AutoPrecheck, type PrecheckIssue } from '../model/precheck'
 import { currentListingIssues, listingCheckView, listingFocus, type ListingCheckView, type ListingReport } from '../model/listing-readiness'
+import { listingSummary } from '../model/listing-closure'
 import ProductPreviewDialog from './ProductPreviewDialog.vue'
 import ProductGroupManager from './ProductGroupManager.vue'
 import PrecheckGroupRulesDialog from './PrecheckGroupRulesDialog.vue'
 import AiWorkflowRulesDialog from './AiWorkflowRulesDialog.vue'
 import AiWorkflowDetailDialog from './AiWorkflowDetailDialog.vue'
+import ListingClosureRulesDialog from './ListingClosureRulesDialog.vue'
+import ListingClosureDetailDialog from './ListingClosureDetailDialog.vue'
 
 const { filters, selected, detailId, list, groups, capabilities, detail, total, refresh, refreshAfterAutoGroup, backgroundRefreshing, reset } = useProductLibrary()
 const route = useRoute()
@@ -30,6 +33,8 @@ const message = useMessage()
 const keyword = ref(''), capturedFrom = ref<string | null>(null), capturedTo = ref<string | null>(null)
 const managerOpen = ref(false), rulesOpen = ref(false), moveOpen = ref(false), moveTarget = ref('ungrouped'), moveIds = ref<string[]>([]), busy = ref(false)
 const aiRulesOpen = ref(false), aiDetailId = ref<string | null>(null)
+const listingRulesOpen = ref(false)
+const listingClosureId = ref<string | null>(null)
 const manualOpen = ref(false), manualSeed = ref('')
 const manualProduct = ref<LibraryProduct | null>(null)
 const precheckRunning = ref(false)
@@ -73,6 +78,13 @@ const autoChecks = useQuery({
   refetchInterval: 5_000, retry: false,
 })
 const listingIds = computed(() => [...new Set([...(detailId.value ? [detailId.value] : []), ...rows.value.map((row) => row.product_id)])].slice(0, 200))
+const listingClosure = useQuery({
+  queryKey: computed(() => ['listing-closure', listingIds.value] as const),
+  enabled: computed(() => capabilities.data.value?.listingClosureRead === true && listingIds.value.length > 0),
+  queryFn: ({ signal, queryKey }) => fetchListingClosureProducts([...queryKey[1]], signal),
+  refetchInterval: 15_000, retry: false,
+})
+const closureById = computed(() => new Map((listingClosure.data.value ?? []).map((item) => [item.productId, item])))
 const listingChecks = useQuery({
   queryKey: computed(() => ['listing-readiness', listingIds.value] as const),
   enabled: computed(() => !!capabilities.data.value && listingIds.value.length > 0),
@@ -376,6 +388,14 @@ function renderListingStatus(id: string) {
     default: () => issues.map(({ report, issue }) => `${report.shopName}：${issue.message}`).join('；') })
 }
 
+function renderClosureStatus(id: string) {
+  const item = closureById.value.get(id)
+  if (!item) return null
+  const summary = listingSummary(item)
+  return h('button', { type: 'button', class: ['product-library-precheck', `product-library-precheck--${summary.tone}`],
+    'aria-label': `${id} ${summary.label} 查看逐店结果`, onClick: () => { listingClosureId.value = id } }, [h('span', summary.label)])
+}
+
 function listingState(id: string): ListingCheckView {
   if (listingChecks.isError.value) return { label: '聚水潭状态读取失败', tone: 'failed' }
   if (!listingChecks.data.value) return { label: '聚水潭状态读取中', tone: 'running' }
@@ -431,7 +451,7 @@ const columns = computed<DataTableColumns<ProductRow>>(() => [
     return h(ProductInfoCell, {
       title: row.title, productId: row.source_product_id || row.product_id, imageUrl: row.main_image_url, density: 'compact',
     }, { 'id-after': () => [...(auto ? [auto, ' · '] : []), renderListingCheck(row.product_id),
-      ...(feedback ? [' · ', feedback] : [])] })
+      ...(feedback ? [' · ', feedback] : []), ...(closureById.value.has(row.product_id) ? [' · ', renderClosureStatus(row.product_id)] : [])] })
   } },
   { title: '来源平台', key: 'source_platform', width: 82, align: 'center', render: (row) => {
     const code = platformCode(row.source_platform)
@@ -489,6 +509,7 @@ const columns = computed<DataTableColumns<ProductRow>>(() => [
           <AppButton size="small" :disabled="!selected.length || precheckRunning || !capabilities.data.value?.autoPrecheck" @click="startPrecheck">批量预检</AppButton>
           <AppButton size="small" :disabled="!capabilities.data.value?.autoGroupRules || !capabilities.data.value?.autoPrecheck" @click="rulesOpen = true">自动分组</AppButton>
           <AppButton size="small" :disabled="!capabilities.data.value?.aiWorkflowManage" @click="aiRulesOpen = true">AI 处理规则</AppButton>
+          <AppButton v-if="capabilities.data.value?.listingClosureManage" size="small" @click="listingRulesOpen = true">上架分组规则</AppButton>
           <span v-if="precheckIds.length" class="product-library-precheck-progress">{{ precheckCompleted }}/{{ precheckIds.length }}</span>
           <AppButton size="small" :disabled="!selected.length || busy || !canWriteGroups" @click="openMove(selected)">移动分组</AppButton>
           <AppButton size="small" :disabled="busy" @click="refresh">刷新</AppButton>
@@ -524,6 +545,9 @@ const columns = computed<DataTableColumns<ProductRow>>(() => [
     <ProductGroupManager v-model:show="managerOpen" :groups="groupItems" :writable="canWriteGroups" @changed="groupsChanged" />
     <PrecheckGroupRulesDialog v-model:show="rulesOpen" :groups="groupItems" />
     <AiWorkflowRulesDialog v-model:show="aiRulesOpen" :groups="groupItems" @changed="aiWorkflow.refetch()" />
+    <ListingClosureRulesDialog v-model:show="listingRulesOpen" :groups="groupItems" />
+    <ListingClosureDetailDialog :show="listingClosureId !== null" :state="listingClosureId ? closureById.get(listingClosureId) ?? null : null"
+      @update:show="!$event && (listingClosureId = null)" />
     <AiWorkflowDetailDialog :show="aiDetailId !== null" :state="aiDetail" :groups="groupItems" :writable="canResumeAi"
       @update:show="!$event && (aiDetailId = null)" @changed="aiWorkflow.refetch(); refreshAfterAutoGroup()" />
     <ProductPreviewDialog :show="manualOpen" :product="manualProduct" :manual-seed="manualSeed"
@@ -557,6 +581,7 @@ const columns = computed<DataTableColumns<ProductRow>>(() => [
 .product-library-table :deep(.product-library-actions) { gap:var(--space-1); }
 .product-library-table :deep(.product-info-cell__id) { flex-wrap:wrap; }
 .product-library-table :deep(.product-info-cell__status:not(:empty)) { min-width:65px; }
+.product-library-table :deep(.product-info-cell__status) { display:flex; flex-wrap:wrap; overflow:visible; column-gap:var(--space-1); }
 :global(.product-library-ai-status) { max-width:100%; overflow:hidden; }
 :global(.product-library-ai-status > span) { overflow:hidden; text-overflow:ellipsis; }
 :global(.product-library-precheck) { display:inline-flex; align-items:center; gap:4px; min-width:0; padding:0; border:0; background:transparent; font:inherit; white-space:nowrap; }

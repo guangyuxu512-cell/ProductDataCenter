@@ -1,0 +1,256 @@
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+from uuid import uuid4
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from app.core.config import Settings
+from app.core.security.access import require_api_access
+from app.core.security.scoped_tokens import Principal
+from app.main import create_application
+from app.modules.listing_closure.consumer import ClosureConsumer
+from app.modules.listing_closure.schemas import Batch, Retry, Rules
+from app.modules.listing_closure.service import ClosureService
+from app.modules.listing_closure.store import ClosureError, ClosureStore
+
+BASE = "https://library.example"
+VERSION = "a" * 64
+PRODUCT = "manual:12345678"
+
+
+def plan(store, shops=("11", "12", "13"), group=None, version=VERSION, product=PRODUCT):
+    group = group or str(uuid4())
+    batch = Batch.model_validate({"batchId": str(uuid4()), "saleType": 0, "products": [{"productId": product,
+        "groupId": group, "productVersion": version, "shopIds": list(shops)}]})
+    with store.transaction() as db:
+        store.register_locked(db, batch, None, BASE)
+    rows = store.batch(str(batch.batchId))["attempts"]
+    return batch, {row["shop_id"]: row for row in rows}
+
+
+def event(batch, row, cursor, outcome, *, revision=1, version=VERSION, submission="not_submitted", reason=None):
+    platform = None
+    if outcome == "published":
+        revision, submission = 3, "submitted"
+        platform = {"platformShopId": "101", "platformProductId": "3800000000000000001", "platformState": "online",
+                    "confirmedAt": "2026-12-03T01:02:00Z", "evidenceRef": "confirmed.1"}
+    identity = json.dumps(["a" * 32, row["shop_id"], row["product_id"], revision], ensure_ascii=False, separators=(",", ":"))
+    return {"eventId": hashlib.sha256(identity.encode()).hexdigest(),
+            "cursor": str(cursor), "schemaVersion": 1, "batchId": str(batch.batchId), "taskId": "a" * 32,
+            "receiptId": None, "attemptId": row["attempt_id"], "attempt": row["attempt_no"], "workerId": "b" * 32,
+            "libraryBase": BASE, "groupId": row["group_id"], "productId": row["product_id"],
+            "expectedProductVersion": row["version"], "productVersion": version, "jstShopId": row["shop_id"],
+            "saleType": 0, "outcome": outcome, "submissionState": submission, "revision": revision,
+            "reasonCode": reason, "observedAt": "2026-12-03T01:02:00Z", "platform": platform}
+
+
+def accept(store, records, after="0", *, source="reader"):
+    return store.accept_page(source, BASE, after, {"items": records, "nextCursor": records[-1]["cursor"] if records else after,
+                                                   "hasMore": False})
+
+
+def current(store, batch, shop):
+    return [r for r in store.batch(str(batch.batchId))["attempts"] if r["shop_id"] == shop][-1]
+
+
+def test_three_shops_require_independent_evidence_and_await_unknown(tmp_path):
+    store = ClosureStore(tmp_path / "closure.db")
+    batch, rows = plan(store)
+    passed = event(batch, rows["11"], 1, "published")
+    failure = event(batch, rows["12"], 2, "attribute_failed", reason="missing_attribute")
+    unknown = event(batch, rows["13"], 3, "pending", submission="unknown", version=None)
+    accept(store, [passed, failure, unknown])
+    completed, repair = str(uuid4()), str(uuid4())
+    store.save_rules(Rules(enabled=True, publishedGroupId=completed, attributeFailedGroupId=repair))
+    service = ClosureService(None, store)
+    service.schedule_moves()
+    assert store.batch(str(batch.batchId))["moves"] == []
+    accept(store, [event(batch, rows["13"], 4, "published")], "3")
+    service.schedule_moves()
+    move = store.batch(str(batch.batchId))["moves"][0]
+    assert (move["kind"], move["target_group"], move["status"]) == ("attribute_failed", repair, "pending")
+
+
+def test_only_explicit_failures_can_be_retried_and_old_attempt_remains(tmp_path):
+    store = ClosureStore(tmp_path / "closure.db")
+    batch, rows = plan(store)
+    accept(store, [event(batch, rows["11"], 1, "published"),
+        event(batch, rows["12"], 2, "not_submitted", reason="preparation_not_started"),
+        event(batch, rows["13"], 3, "not_submitted", reason="cancelled_before_claim")])
+    def retry(shop):
+        return Retry.model_validate({"batchId": str(batch.batchId), "productId": PRODUCT, "shopId": shop,
+            "previousAttemptId": rows[shop]["attempt_id"], "attemptId": str(uuid4()),
+            "groupId": rows[shop]["group_id"], "productVersion": "b" * 64})
+    for shop in ("11", "13"):
+        with pytest.raises(ClosureError):
+            with store.transaction() as db:
+                store.retry_locked(db, retry(shop))
+    request = retry("12")
+    with store.transaction() as db:
+        store.retry_locked(db, request)
+    with store.transaction() as db:  # Same request cannot create a third attempt.
+        store.retry_locked(db, request)
+    assert current(store, batch, "12")["attempt_id"] == str(request.attemptId)
+    assert current(store, batch, "11")["outcome"] == "published"
+    old_late = event(batch, rows["12"], 4, "pending", revision=2, version=None, submission="unknown")
+    accept(store, [old_late], "3")
+    assert current(store, batch, "12")["outcome"] == "waiting"
+    assert len([r for r in store.batch(str(batch.batchId))["attempts"] if r["shop_id"] == "12"]) == 2
+
+
+def test_page_is_atomic_idempotent_and_recovered_after_restart(tmp_path):
+    path = tmp_path / "closure.db"
+    store = ClosureStore(path)
+    batch, rows = plan(store, ("11", "12"))
+    a, b = event(batch, rows["11"], 1, "published"), event(batch, rows["12"], 2, "pending", version=None, submission="unknown")
+    bad = {**b, "libraryBase": "https://other.example"}
+    with pytest.raises(ClosureError):
+        accept(store, [a, bad])
+    assert store.cursor("reader") == "0" and current(store, batch, "11")["outcome"] == "waiting"
+    accept(store, [a, b])
+    reopened = ClosureStore(path)
+    assert reopened.cursor("reader") == "2" and current(reopened, batch, "11")["outcome"] == "published"
+    accept(reopened, [a, b], source="rotated")
+    assert current(reopened, batch, "11")["outcome"] == "published"
+    conflict = {**a, "cursor": "3", "reasonCode": "different"}
+    with pytest.raises(ClosureError):
+        accept(reopened, [conflict], "2")
+    assert reopened.cursor("reader") == "2"
+
+
+def test_invalid_evidence_and_cross_library_are_never_accepted(tmp_path):
+    store = ClosureStore(tmp_path / "closure.db")
+    batch, rows = plan(store, ("11",))
+    fake = event(batch, rows["11"], 1, "published")
+    fake["platform"]["platformState"] = "draft"
+    with pytest.raises(ClosureError):
+        accept(store, [fake])
+    wrong = event(batch, rows["11"], 1, "published")
+    wrong["libraryBase"] = "https://other.example"
+    with pytest.raises(ClosureError):
+        accept(store, [wrong])
+    assert store.cursor("reader") == "0" and current(store, batch, "11")["outcome"] == "waiting"
+
+
+def test_other_library_cannot_apply_same_product_and_attempt_ids(tmp_path):
+    store = ClosureStore(tmp_path / "closure.db")
+    batch, rows = plan(store, ("11",))
+    record = event(batch, rows["11"], 1, "published")
+    record["libraryBase"] = "https://other.example"
+    store.accept_page("other-reader", "https://other.example", "0", {"items": [record], "nextCursor": "1", "hasMore": False})
+    assert current(store, batch, "11")["outcome"] == "waiting"
+    assert store.health()["invalidReceipts"] == 1
+    store.set_health("ok")
+    assert store.health()["status"] == "ok"
+
+
+def test_registration_is_serialized_and_does_not_create_duplicate_targets(tmp_path):
+    store = ClosureStore(tmp_path / "closure.db")
+    batch = Batch.model_validate({"batchId": str(uuid4()), "saleType": 0, "products": [{"productId": PRODUCT,
+        "groupId": str(uuid4()), "productVersion": VERSION, "shopIds": ["11", "12"]}]})
+    def register(_):
+        with store.transaction() as db:
+            store.register_locked(db, batch, None, BASE)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(register, range(8)))
+    assert len(store.batch(str(batch.batchId))["attempts"]) == 2
+    duplicate = batch.model_copy(update={"batchId": uuid4()})
+    with pytest.raises(ClosureError):
+        with store.transaction() as db:
+            store.register_locked(db, duplicate, None, BASE)
+
+
+@pytest.mark.parametrize("reason", ["cancelled_before_claim", "stopped_before_submit"])
+def test_explicit_new_batch_after_confirmed_cancellation_only(tmp_path, reason):
+    store = ClosureStore(tmp_path / "closure.db")
+    batch, rows = plan(store, ("11",))
+    accept(store, [event(batch, rows["11"], 1, "not_submitted", reason=reason)])
+    replacement = batch.model_copy(update={"batchId": uuid4()})
+    with store.transaction() as db:
+        store.register_locked(db, replacement, None, BASE)
+    assert len(store.batch(str(replacement.batchId))["attempts"]) == 1
+
+
+@pytest.mark.parametrize("outcome,submission,reason", [
+    ("published", "submitted", None), ("pending", "unknown", "lease_expired"),
+    ("draft_saved", "submitted", None), ("warehouse_saved", "submitted", None),
+    ("not_submitted", "not_submitted", "preparation_not_started"),
+    ("failed", "not_submitted", "other_error"),
+])
+def test_new_batch_cannot_bypass_existing_success_or_retry(tmp_path, outcome, submission, reason):
+    store = ClosureStore(tmp_path / "closure.db")
+    batch, rows = plan(store, ("11",))
+    accept(store, [event(batch, rows["11"], 1, outcome, submission=submission, reason=reason)])
+    replacement = batch.model_copy(update={"batchId": uuid4()})
+    with pytest.raises(ClosureError):
+        with store.transaction() as db:
+            store.register_locked(db, replacement, None, BASE)
+
+
+def test_orphan_receipts_do_not_starve_later_registered_attempt(tmp_path):
+    store = ClosureStore(tmp_path / "closure.db")
+    batch = Batch.model_validate({"batchId": str(uuid4()), "saleType": 0, "products": [{"productId": PRODUCT,
+        "groupId": str(uuid4()), "productVersion": VERSION, "shopIds": ["11"]}]})
+    def orphan(index, *, product=None, attempt=None):
+        row = {"attempt_id": attempt or str(uuid4()), "attempt_no": 1, "group_id": str(batch.products[0].groupId),
+               "product_id": product or f"manual:{10000000 + index}", "version": VERSION, "shop_id": "11"}
+        return event(batch, row, index + 1, "published")
+    rows = [orphan(i) for i in range(205)]
+    chosen = str(uuid4())
+    last = orphan(205, product=PRODUCT, attempt=chosen)
+    accept(store, rows[:200])
+    accept(store, rows[200:] + [last], "200")
+    with store.transaction() as db:
+        store.register_locked(db, batch, None, BASE)
+        db.execute("UPDATE closure_attempts SET attempt_id=? WHERE batch_id=?", (chosen, str(batch.batchId)))
+    store.replay_unmatched()
+    assert current(store, batch, "11")["outcome"] == "published"
+    with store.transaction() as db:
+        assert db.execute("SELECT COUNT(*) FROM closure_events WHERE applied=0").fetchone()[0] == 205
+
+
+def test_dirty_queue_ignores_large_completed_history_and_idle_poll(tmp_path):
+    store = ClosureStore(tmp_path / "closure.db")
+    batch, rows = plan(store, ("11",))
+    with store.transaction() as db:
+        db.executemany("INSERT INTO closure_events VALUES(?,?,?,?,?,?,?)", [
+            ("old", f"{i:064x}", "0" * 64, i, "{}", 1, str(uuid4())) for i in range(20000)])
+    service = ClosureService(None, store)
+    store.save_rules(Rules(enabled=True, publishedGroupId=uuid4(), attributeFailedGroupId=uuid4()))
+    service.schedule_moves()  # Historical events alone never schedule a move.
+    assert store.batch(str(batch.batchId))["moves"] == []
+    accept(store, [event(batch, rows["11"], 1, "published")])
+    service.schedule_moves()
+    assert store.batch(str(batch.batchId))["moves"][0]["kind"] == "published"
+    service.schedule_moves()
+    with store.transaction() as db:
+        assert db.execute("SELECT COUNT(*) FROM closure_dirty_products").fetchone()[0] == 0
+
+
+def test_consumer_uses_scoped_https_and_secret_never_enters_state(tmp_path):
+    store = ClosureStore(tmp_path / "closure.db")
+    batch, rows = plan(store, ("11",))
+    record = event(batch, rows["11"], 1, "published")
+    calls = []
+    def handler(request):
+        calls.append((request.url.path, request.url.params["libraryBase"]))
+        return httpx.Response(200, json={"items": [record], "nextCursor": "1", "hasMore": False})
+    token_path = tmp_path / "reader"
+    token_path.write_text("test-reader-secret", encoding="utf-8")
+    settings = Settings(_env_file=None, listing_closure_relay_base_url="https://relay.example",
+        listing_closure_library_base_url=BASE, listing_closure_reader_token_file=token_path)
+    consumer = ClosureConsumer(ClosureService(None, store), settings, transport=httpx.MockTransport(handler))
+    assert consumer.poll_once() == (1, False)
+    consumer.client.close()
+    assert calls == [("/listing-api/v1/closure/receipts", BASE)]
+    assert b"test-reader-secret" not in (tmp_path / "closure.db").read_bytes()
+
+
+def test_read_only_token_cannot_manage_rules():
+    app = create_application()
+    app.dependency_overrides[require_api_access] = lambda: Principal("read", frozenset({"product.read"}))
+    with TestClient(app) as client:
+        assert client.get("/api/v1/listing-closure/rules").status_code == 403

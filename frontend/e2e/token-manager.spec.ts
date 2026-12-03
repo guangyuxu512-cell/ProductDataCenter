@@ -7,7 +7,8 @@ const oneTime = 'synthetic-one-time-token'
 const groupA = '482f31fa-bb52-495e-b479-05eb10ebe532'
 const groupB = 'd25215ae-0271-4d07-963a-8c8647d60471'
 const ids = ['product.read', 'product.update', 'product.delete', 'group.read', 'ai.group_status.write', 'precheck.read',
-  'image.upload', 'category.rules_write', 'token.read', 'token.create', 'token.update', 'token.revoke']
+  'image.upload', 'category.rules_write', 'listing.read', 'listing.plan', 'listing.manage',
+  'token.read', 'token.create', 'token.update', 'token.revoke']
 
 type TokenRecord = {
   id: string; name: string; permissions: string[]; groupIds: string[] | null
@@ -156,6 +157,19 @@ test('共享规格规则更新权限需明确授予，商品管理预设不自�
   await expect(permission).not.toBeChecked()
   await permission.check()
   await expect(permission).toBeChecked()
+})
+
+test('逐店上架的派发和规则权限需要明确授予', async ({ page }) => {
+  await fixtures(page)
+  await login(page)
+  await page.getByRole('button', { name: '创建 Token', exact: false }).click()
+  const dialog = page.getByRole('dialog', { name: '创建 Token' })
+  await dialog.getByRole('button', { name: '商品管理' }).click()
+  await expect(dialog.getByRole('checkbox', { name: /查看逐店上架结果/ })).toBeChecked()
+  await expect(dialog.getByRole('checkbox', { name: /登记逐店上架任务/ })).not.toBeChecked()
+  await expect(dialog.getByRole('checkbox', { name: /管理上架分组规则/ })).not.toBeChecked()
+  await dialog.getByRole('checkbox', { name: /登记逐店上架任务/ }).check()
+  await expect(dialog.getByRole('checkbox', { name: /登记逐店上架任务/ })).toBeChecked()
 })
 
 test('分组状态上报权限可单独授予，预设不自动勾选', async ({ page }) => {

@@ -2990,3 +2990,13 @@ def test_one_time_owned_image_migration_is_atomic_and_idempotent(engine):
     finally:
         with engine.begin() as conn:
             conn.execute(text("DELETE FROM products WHERE product_id=:id"), {"id": product_id})
+
+
+def test_listing_closure_guarded_moves(engine, tmp_path):
+    from test_listing_closure_postgres import test_guarded_move_and_recovery_preserve_manual_or_changed_products
+    test_guarded_move_and_recovery_preserve_manual_or_changed_products(engine, tmp_path)
+
+
+def test_listing_closure_committed_move_recovery(engine, tmp_path):
+    from test_listing_closure_postgres import test_committed_move_is_confirmed_after_process_restart
+    test_committed_move_is_confirmed_after_process_restart(engine, tmp_path)
