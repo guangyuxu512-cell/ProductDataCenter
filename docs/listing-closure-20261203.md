@@ -16,7 +16,9 @@
 
 ## 登记与派发
 
-AI 先选定本批每件商品**全部目标店铺**，读取 `/api/v1/products/{id}/edit` 的 `version` 和当前分组，然后调用：
+AI 先选定本批每件商品**全部目标店铺**。用 `product.read` 调用 `GET /api/v1/products/{id}`，从返回的 `product.product_id`、`product.group_id`、`product.source_platform` 和 `product.source_product_id` 读取商品库内部 ID、当前分组与来源；再调用 `GET /api/v1/products/{id}/sku-identities` 取得 `version`，然后调用：
+
+以上读取不需要 `product.update`。`GET /api/v1/products/{id}/edit` 属于编辑快照，需要 `product.update` 和商品写入开关，不应为取得版本而额外授予编辑权限。商品库内部 ID 可能为 `manual:...`，不要用页面显示的来源商品 ID 替代它。
 
 ```http
 POST /api/v1/listing-closure/batches
@@ -46,7 +48,7 @@ Content-Type: application/json
 
 ## 自动转组与冲突
 
-全目标店均独立确认在售，才可按规则转入已上架。明确的属性失败会在其他目标均已有确定终态后转待修正；仍有待确认、未提交、草稿或仓库结果时不自动转组。移动前再次核对商品当前分组、数据包版本和规则版本；发生变化时保留商品原样并记录冲突。中断后按持久意图重试，不覆盖人工变更。
+全目标店均独立确认在售，才可按规则转入已上架。明确的属性失败会在其他目标均已有确定终态后转待修正；仍有待确认、未提交、草稿或仓库结果时不自动转组。启用规则后，先前已登记且结果满足条件的待处理批次也可能被转组；目标分组应包含在登记用 Token 的分组权限中。移动前再次核对商品当前分组、数据包版本和规则版本；发生变化时保留商品原样并记录冲突。中断后按持久意图重试，不覆盖人工变更。
 
 冲突由有权限的人或 AI 先核对。确需重试时调用 `POST /api/v1/listing-closure/moves/retry`，传 `batchId`、`productId`、当前 `groupId` 与已确认上架时的 `productVersion`。此操作再次校验逐店结果、现行规则、分组和权限；如果商品内容已变化，不能用旧上架结果转组，须重新核对。
 
