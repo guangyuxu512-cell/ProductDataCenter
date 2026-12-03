@@ -66,6 +66,8 @@ export interface Capabilities {
   autoGroupRules?: boolean
   aiWorkflow?: boolean
   aiWorkflowManage?: boolean
+  listingClosureManage?: boolean
+  listingClosureRead?: boolean
   groupWrites: boolean
   export: boolean
   productEdit: boolean

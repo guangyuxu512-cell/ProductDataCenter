@@ -18,6 +18,7 @@ from app.modules.prechecks.direct_api import router as direct_precheck_worker_ro
 from app.modules.prechecks.direct_api import workstation_router as direct_precheck_workstation_router
 from app.modules.access_tokens.api import router as access_tokens_router
 from app.modules.ai_workflow.api import router as ai_workflow_router
+from app.modules.listing_closure.api import router as listing_closure_router
 
 log = logging.getLogger(__name__)
 
@@ -30,6 +31,7 @@ async def lifespan(app: FastAPI):
     workflow_recovery = None
     workflow_reporting = None
     workflow_snapshot = None
+    listing_consumer = None
     if settings.reporting_enabled is None:
         log.warning("商品处理汇总开关配置无效，汇总暂未启用")
     if settings.reporting_group_snapshot_enabled is None:
@@ -58,6 +60,14 @@ async def lifespan(app: FastAPI):
             workflow_snapshot = SnapshotCoordinator(get_database_engine(), workflow_reporting.outbox.store,
                                                     workflow_reporting.client, workflow_reporting.snapshot_ready)
             workflow_snapshot.start()
+    if settings.listing_closure_enabled and settings.configured_listing_closure() and settings.database_url:
+        from app.core.database.session import get_database_engine
+        from app.modules.listing_closure.consumer import ClosureConsumer
+        from app.modules.listing_closure.service import ClosureService
+        from app.modules.listing_closure.store import ClosureStore
+        listing_consumer = ClosureConsumer(ClosureService(get_database_engine(), ClosureStore(
+            settings.configured_listing_closure()), settings.listing_closure_library_base_url), settings)
+        listing_consumer.start()
     try:
         yield
     finally:
@@ -69,6 +79,8 @@ async def lifespan(app: FastAPI):
             workflow_snapshot.stop()
         if workflow_reporting:
             workflow_reporting.stop()
+        if listing_consumer:
+            listing_consumer.stop()
 
 
 def create_application() -> FastAPI:
@@ -89,6 +101,7 @@ def create_application() -> FastAPI:
     app.include_router(direct_precheck_workstation_router)
     app.include_router(access_tokens_router)
     app.include_router(ai_workflow_router)
+    app.include_router(listing_closure_router)
     # 现有库的 schema_migrations 由手机采集项目唯一管理，本服务不执行 DDL。
     return app
 

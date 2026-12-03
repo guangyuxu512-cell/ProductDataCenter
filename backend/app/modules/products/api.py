@@ -52,6 +52,11 @@ def capabilities(principal: Annotated[Principal, Depends(require_api_access)]):
                         aiWorkflow=settings.configured_ai_workflow() is not None and can("product.read"),
                         aiWorkflowManage=settings.configured_ai_workflow() is not None and settings.enable_group_writes
                         and principal.groups is None and all(can(p) for p in ("group.read", "group.assign", "precheck.group_rules")),
+                        listingClosureManage=settings.listing_closure_enabled and settings.configured_listing_closure() is not None
+                        and settings.enable_group_writes and principal.groups is None
+                        and all(can(p) for p in ("group.read", "group.assign", "listing.manage")),
+                        listingClosureRead=settings.listing_closure_enabled and settings.configured_listing_closure() is not None
+                        and all(can(p) for p in ("listing.read", "product.read")),
                         permissions=sorted(principal.permissions), groupIds=sorted(principal.groups) if principal.groups is not None else None)
 
 

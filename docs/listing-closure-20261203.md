@@ -1,0 +1,51 @@
+# 逐店上架闭环（隔离候选）
+
+本说明描述候选代码，不表示已经部署。商品库记录每批每个商品的完整目标店、每次尝试和平台回执；上架软件负责执行并提供独立的抖店在售证据。商品库的状态和转组不依赖中控汇总。商品包仍由共享 PostgreSQL 保存；新状态放在商品库现有私有持久目录的独立 SQLite 文件中，不对采集库做 DDL。
+
+## 权限与配置
+
+所有商品库接口使用现有 `Authorization: Bearer <Token>`。查询需要 `product.read` 和 `listing.read`；登记或准备重试需要 `product.read`、`group.assign` 和 `listing.plan`；规则管理需要 `listing.manage`，修改规则或重试转组还需要 `group.assign` 和服务端分组写开关。受分组限制的 Token 只可登记和读取其授权分组；自动转组同时受登记时的目标分组授权限制。管理规则需要全分组权限。旧 RPA 只读凭据保持独立。
+
+独立 Token 管理页提供相应中文权限。只读预设可包含 `listing.read`；`listing.plan` 和 `listing.manage` 必须单独勾选，商品管理预设不会自动授予它们。
+
+配置默认关闭。`BACKEND_LISTING_CLOSURE_ENABLED=true` 才启用接收；设置 `BACKEND_LISTING_CLOSURE_LIBRARY_BASE_URL` 为商品库规范 HTTPS Base、`BACKEND_LISTING_CLOSURE_RELAY_BASE_URL` 为上架中转 HTTPS Base、`BACKEND_LISTING_CLOSURE_READER_TOKEN_FILE` 为独立的限定来源/窗口/店铺的读取凭据文件。凭据不写入源码、日志或接口响应。`BACKEND_LISTING_CLOSURE_FILE` 可指定记录文件，否则使用现有类目缓存所在私有目录的 `listing-closure.sqlite3`。中转证书正常校验，不跟随重定向。仅启用接收并不自动转组，还需在商品库“上架分组规则”明确选择并启用已上架、属性待修正两个不同分组。
+
+## 登记与派发
+
+AI 先选定本批每件商品**全部目标店铺**，读取 `/api/v1/products/{id}/edit` 的 `version` 和当前分组，然后调用：
+
+```http
+POST /api/v1/listing-closure/batches
+Authorization: Bearer <Token>
+Content-Type: application/json
+```
+
+```json
+{"batchId":"11111111-1111-4111-8111-111111111111","saleType":0,"products":[{"productId":"manual:12345678","groupId":"22222222-2222-4222-8222-222222222222","productVersion":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","shopIds":["11","12","13"]}]}
+```
+
+`batchId` 由调用者生成 UUID，同编号同内容可重放；不同内容返回冲突。`saleType` 为 0（直接上架）、1（草稿）或 2（仓库）。返回的 `libraryBase`、每个商品每个店的 `current.attemptId`、`groupId` 和 `productVersion` 用于调用上架中转 `POST /listing-api/v1/tasks/batch`。不同窗口可共享商品库批次、各自使用不同请求编号。**先登记完整目标集合，再分别向各窗口派发**；商品库登记本身不触发上架。
+
+上架中转保存的 `taskId` 会随回执显示。派发前和上架软件写平台前分别核对版本和分组；任何一边发现变化都应停止处理并重新读取。
+
+## 读取与重试
+
+- `GET /api/v1/listing-closure/batches/{batchId}`：查看批次完整目标、每店当前尝试和历史、平台证据及转组结果；调用者必须能访问批次内所有商品当前分组。
+- `POST /api/v1/listing-closure/query`，请求体 `{"productIds":["manual:12345678"]}`：返回有权访问商品最近一批逐店状态。网页复用商品列表的状态区域，不新增列。
+- `GET /api/v1/listing-closure/health`：全分组管理 Token 可检查读取状态、未匹配／异常回执和待处理／冲突转组数量；`invalid_receipt` 表示中转回执格式或游标异常，`receipt_conflict` 表示回执内容冲突或游标并发变化，`relay_unavailable` 表示连接或凭据不可用。接口不返回凭据或回执正文。
+- `POST /api/v1/listing-closure/retries`：显式登记单店下一次尝试，请求体包含 `batchId`、`productId`、`shopId`、`previousAttemptId`、新的 `attemptId`、当前 `groupId` 和保存后的 `productVersion`。将新旧尝试编号传给上架中转；其它成功店不重派。调用前先通过中转的 `taskId` 检查原店任务已结束且无 hold，最终仍由中转独立校验；网络不明确时重用原请求编号查询，不要创造第二次派发。
+- 明确失败或 `not_submitted` 且原因是 `preparation_not_started` 可按上述方式重试。`cancelled_before_claim`、`stopped_before_submit` 不允许原批次重派；如果所有历史均已明确结束且没有成功、未知、草稿或仓库记录，可由用户或 AI **显式新建批次**。未确认、执行中和已成功不得重试。
+
+`published` 仅在直接上架、商品版本一致且中转提供独立 `online` 证据时成立。草稿、仓库、未提交和结果未知均不算在售。结果按当前 `attemptId` 和更高 `revision` 更新；重复回执不会重复处理，旧尝试不会覆盖新尝试。未登记的回执保留待匹配；身份或内容冲突不会写入商品业务状态。
+
+## 自动转组与冲突
+
+全目标店均独立确认在售，才可按规则转入已上架。明确的属性失败会在其他目标均已有确定终态后转待修正；仍有待确认、未提交、草稿或仓库结果时不自动转组。移动前再次核对商品当前分组、数据包版本和规则版本；发生变化时保留商品原样并记录冲突。中断后按持久意图重试，不覆盖人工变更。
+
+冲突由有权限的人或 AI 先核对。确需重试时调用 `POST /api/v1/listing-closure/moves/retry`，传 `batchId`、`productId`、当前 `groupId` 与已确认上架时的 `productVersion`。此操作再次校验逐店结果、现行规则、分组和权限；如果商品内容已变化，不能用旧上架结果转组，须重新核对。
+
+## 当前验证范围
+
+本候选已用上架工具候选 `be0fcce548bada66f3f5a9d7cf49cc64155039e1` 的真实 HTTP 中转代码、模拟窗口和独立 PostgreSQL 测试库跑通三店成功／属性失败／待确认，修正后只重试失败店，三店确认后转组。另有合成内存 SQLite 的 10 万条回执消费与空闲轮询检查。上述均为隔离验证，不代表生产平台上架或已部署；CI、正式配置和真实店铺验收须单独记录。
+
+2026-12-04 补充验证：使用与上架软件正式版 `0.3.35` 一致的中转代码及独立 PostgreSQL，分别运行原商品派单和 AI 临时资料包派单。临时包验证三家店各自的主图顺序、属性失败店单独重试、回执消费以及全部确认在售后的转组。店铺结果与平台在售证据为模拟，不代表真实店铺已上架。

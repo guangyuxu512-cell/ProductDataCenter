@@ -165,6 +165,8 @@ class Capabilities(BaseModel):
     jushuitanSupplierName: bool = False
     aiWorkflow: bool = False
     aiWorkflowManage: bool = False
+    listingClosureManage: bool = False
+    listingClosureRead: bool = False
     permissions: list[str] = Field(default_factory=list)
     groupIds: list[str] | None = None
 

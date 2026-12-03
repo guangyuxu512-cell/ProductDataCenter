@@ -90,3 +90,7 @@ pnpm --dir frontend test:e2e
 
 GitHub Actions 分开验证 PostgreSQL 16、浏览器交互和两个 Docker 镜像。详细的数据库归属、部署步骤及限制见 [V1 交付说明](docs/product-workbench-v1.md)。
 常规 CI 保留完整测试和打包验证，不强制上传大制品。需要通过原制品中转发布时，可手动运行对应工作流并启用 `publish_artifacts`；本地发布仍须使用通过 CI 的准确提交，并按原流程备份和隔离验证。
+
+# 逐店上架闭环（候选）
+
+商品库提供候选的逐店上架批次、结果查询与受保护的分组流转。功能默认关闭，正式启用前需单独配置并完成联调；已有上架反馈、预检和 RPA 接口不变。接口、权限和验收范围见 [逐店上架闭环](docs/listing-closure-20261203.md)。

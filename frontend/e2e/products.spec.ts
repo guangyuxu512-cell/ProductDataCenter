@@ -68,6 +68,56 @@ async function confirmImageLink(page: Page, value: string) {
   await page.getByRole('dialog').last().getByRole('button', { name: '确定', exact: true }).click()
 }
 
+test('逐店上架只计已确认在售，点击显示各店结果和冲突', async ({ page }) => {
+  await fixtures(page)
+  await page.route('**/api/v1/capabilities', (route) => route.fulfill({ json: {
+    groupWrites: true, export: true, productEdit: false, importProducts: false, listingClosureRead: true,
+  } }))
+  await page.route('**/api/v1/listing-closure/query', (route) => route.fulfill({ json: { items: [{
+    productId: firstId, batchId: '11111111-1111-4111-8111-111111111111', saleType: 0,
+    shops: [
+      { shopId: '11', attemptId: 'a', attempt: 1, taskId: 'task', outcome: 'published', submissionState: 'submitted', reasonCode: null },
+      { shopId: '12', attemptId: 'b', attempt: 1, taskId: 'task', outcome: 'attribute_failed', submissionState: 'not_submitted', reasonCode: 'missing_attribute' },
+      { shopId: '13', attemptId: 'c', attempt: 1, taskId: 'task', outcome: 'pending', submissionState: 'unknown', reasonCode: 'lease_expired' },
+    ], move: { status: 'conflict', kind: 'attribute_failed', targetGroupId: 'group', error: '商品分组已变化' },
+  }] } }))
+  await page.goto('/#/products')
+  const row = page.locator('.n-data-table-tbody tr').filter({ hasText: firstId })
+  const status = row.getByRole('button', { name: `${firstId} 上架 1/3 查看逐店结果` })
+  await expect(status).toBeVisible()
+  await status.click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog).toContainText('店铺 11：已确认在售')
+  await expect(dialog).toContainText('平台必填属性缺失')
+  await expect(dialog).toContainText('执行超时，待核对')
+  await expect(dialog).toContainText('商品分组已变化')
+})
+
+test('上架完成与属性失败使用独立分组规则', async ({ page }) => {
+  await fixtures(page)
+  const published = '00000000-0000-4000-8000-000000000001'
+  const repair = '00000000-0000-4000-8000-000000000002'
+  const config = { version: 1, enabled: true, publishedGroupId: published, attributeFailedGroupId: repair }
+  let saved: unknown = null
+  await page.route('**/api/v1/capabilities', (route) => route.fulfill({ json: {
+    groupWrites: true, export: true, productEdit: false, importProducts: false, listingClosureManage: true,
+  } }))
+  await page.route('**/api/v1/product-groups', (route) => route.fulfill({ json: { groups: [
+    { groupId: published, name: '已上架', productCount: 0 }, { groupId: repair, name: '待修正', productCount: 0 },
+  ] } }))
+  await page.route('**/api/v1/listing-closure/rules', (route) => {
+    if (route.request().method() === 'PUT') saved = route.request().postDataJSON()
+    return route.fulfill({ json: config })
+  })
+  await page.goto('/#/products')
+  await page.getByRole('button', { name: '上架分组规则' }).click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog.getByLabel('已上架分组')).toBeVisible()
+  await expect(dialog.getByLabel('属性待修正分组')).toBeVisible()
+  await dialog.getByRole('button', { name: '保存规则' }).click()
+  await expect.poll(() => saved).toEqual(config)
+})
+
 test('上架反馈在商品库定位真实缺项，并支持从上架工具直达商品', async ({ page }) => {
   await fixtures(page)
   await page.route('**/api/v1/listing-readiness/query', (route) => route.fulfill({ json: { reports: [{

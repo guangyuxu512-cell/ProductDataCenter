@@ -140,6 +140,34 @@ export async function savePrecheckGroupRules(config: PrecheckGroupRules) {
   return (await http.put<PrecheckGroupRules>('/prechecks/group-rules', config)).data
 }
 
+export interface ListingClosureRules {
+  version: number
+  enabled: boolean
+  publishedGroupId: string | null
+  attributeFailedGroupId: string | null
+}
+
+export async function fetchListingClosureRules() {
+  return (await http.get<ListingClosureRules>('/listing-closure/rules')).data
+}
+
+export async function saveListingClosureRules(config: ListingClosureRules) {
+  return (await http.put<ListingClosureRules>('/listing-closure/rules', config)).data
+}
+
+export interface ListingClosureProduct {
+  productId: string
+  batchId: string
+  saleType: number
+  shops: Array<{ shopId: string; attemptId: string; attempt: number; taskId: string | null; outcome: string;
+    submissionState: string | null; reasonCode: string | null }>
+  move: { status: string; kind: string; targetGroupId: string; error: string | null } | null
+}
+
+export async function fetchListingClosureProducts(productIds: string[], signal?: AbortSignal) {
+  return (await http.post<{ items: ListingClosureProduct[] }>('/listing-closure/query', { productIds }, { signal })).data.items
+}
+
 export function productListParams(filters: ProductFilters, includeTotal: boolean) {
   return {
     q: filters.query.trim(),

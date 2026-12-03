@@ -45,6 +45,12 @@ class Settings(BaseSettings):
     precheck_group_rules_file: Path | None = None
     # Listing diagnostics are kept apart from product packages and normal prechecks.
     listing_readiness_file: Path | None = None
+    # Listing closure is opt-in and has its own private, scoped relay reader.
+    listing_closure_file: Path | None = None
+    listing_closure_enabled: bool = False
+    listing_closure_relay_base_url: str | None = Field(default=None, repr=False)
+    listing_closure_library_base_url: str | None = Field(default=None, repr=False)
+    listing_closure_reader_token_file: Path | None = Field(default=None, repr=False)
     # Product AI handoffs are service-owned metadata, never part of UU packages.
     ai_workflow_file: Path | None = None
     # Reporting is opt-in and independent of product/RPA credentials.
@@ -172,6 +178,11 @@ class Settings(BaseSettings):
         if self.listing_readiness_file:
             return self.listing_readiness_file
         return self.category_cache_file.with_name("listing-readiness.sqlite3") if self.category_cache_file else None
+
+    def configured_listing_closure(self) -> Path | None:
+        if self.listing_closure_file:
+            return self.listing_closure_file
+        return self.category_cache_file.with_name("listing-closure.sqlite3") if self.category_cache_file else None
 
     def configured_ai_workflow(self) -> Path | None:
         if self.ai_workflow_file:
