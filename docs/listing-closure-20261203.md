@@ -16,7 +16,9 @@
 
 ## 登记与派发
 
-AI 先选定本批每件商品**全部目标店铺**，读取 `/api/v1/products/{id}/edit` 的 `version` 和当前分组，然后调用：
+AI 先选定本批每件商品**全部目标店铺**。用 `product.read` 调用 `GET /api/v1/products/{id}`，从返回的 `product.product_id`、`product.group_id`、`product.source_platform` 和 `product.source_product_id` 读取商品库内部 ID、当前分组与来源；再调用 `GET /api/v1/products/{id}/sku-identities` 取得 `version`，然后调用：
+
+以上读取不需要 `product.update`。`GET /api/v1/products/{id}/edit` 属于编辑快照，需要 `product.update` 和商品写入开关，不应为取得版本而额外授予编辑权限。商品库内部 ID 可能为 `manual:...`，不要用页面显示的来源商品 ID 替代它。
 
 ```http
 POST /api/v1/listing-closure/batches
@@ -44,9 +46,11 @@ Content-Type: application/json
 
 `published` 仅在直接上架、商品版本一致且中转提供独立 `online` 证据时成立。草稿、仓库、未提交和结果未知均不算在售。结果按当前 `attemptId` 和更高 `revision` 更新；重复回执不会重复处理，旧尝试不会覆盖新尝试。未登记的回执保留待匹配；身份或内容冲突不会写入商品业务状态。
 
+聚水潭提交成功不等于抖店已在售。需要已授权的数据来源核实实际店铺和商品状态，由具备上架中转独立溯源读取和绑定权限的核验方读取回执并提交证据；普通窗口派单 Token 不具备这两项权限。相关接口为 `GET /listing-api/v1/trace/receipts`、`POST /listing-api/v1/trace/shop-bindings` 和 `POST /listing-api/v1/trace/receipts/{receiptId}/verify`，具体约束以上架软件的回执与溯源手册为准。没有证据时保持待确认，不能编造在售结果。2026-12-04 05:43（北京时间）核对时，正式中转尚无真实上架回执；真实核验和自动转组仍需首单业务验证。
+
 ## 自动转组与冲突
 
-全目标店均独立确认在售，才可按规则转入已上架。明确的属性失败会在其他目标均已有确定终态后转待修正；仍有待确认、未提交、草稿或仓库结果时不自动转组。移动前再次核对商品当前分组、数据包版本和规则版本；发生变化时保留商品原样并记录冲突。中断后按持久意图重试，不覆盖人工变更。
+全目标店均独立确认在售，才可按规则转入已上架。明确的属性失败会在其他目标均已有确定终态后转待修正；仍有待确认、未提交、草稿或仓库结果时不自动转组。启用规则后，先前已登记且结果满足条件的待处理批次也可能被转组；目标分组应包含在登记用 Token 的分组权限中。移动前再次核对商品当前分组、数据包版本和规则版本；发生变化时保留商品原样并记录冲突。中断后按持久意图重试，不覆盖人工变更。
 
 冲突由有权限的人或 AI 先核对。确需重试时调用 `POST /api/v1/listing-closure/moves/retry`，传 `batchId`、`productId`、当前 `groupId` 与已确认上架时的 `productVersion`。此操作再次校验逐店结果、现行规则、分组和权限；如果商品内容已变化，不能用旧上架结果转组，须重新核对。
 
