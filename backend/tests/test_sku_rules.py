@@ -90,6 +90,34 @@ def test_explicit_custom_dimensions_with_no_required_fields_keep_real_sku_data()
     assert ListingSkuCheck.model_validate(check).model_dump() == check
 
 
+def test_required_size_and_custom_dimensions_keep_combinations_and_validate_standard_values():
+    size = {"sellPropertyName": "尺码", "required": True, "supportDiy": False,
+            "needPagingQueryValue": False,
+            "propertyValues": [{"sellPropertyValueId": "76", "sellPropertyValueName": "均码"}]}
+    rule = {"productSpecRule": {"supportPropertyDiy": True, "requiredSpecDetails": [size],
+                                 "skuStandardization": True, "maxSpecNumLimit": 3}}
+    for name, size_index in [("颜色", 1), ("大小", 0)]:
+        groups = [{"name": name, "values": [{"id": "a", "name": "A款"}, {"id": "b", "name": "B款"}]}]
+        groups.insert(size_index, {"name": "尺码", "values": [{"id": "u", "name": "均码"}]})
+        source = {"specGroups": groups, "skus": [
+            {"specIds": [v, "u"] if size_index else ["u", v], "price": "12.00", "stock": 2}
+            for v in ["a", "b"]]}
+        before = deepcopy(source)
+        plan = plan_sku_rules(source, rule)
+        assert sku_check_result(plan, "1000009495")["status"] == "verified"
+        assert plan["snapshot"] == source == before
+        assert plan["standards"] == [{"index": size_index, "valueIndex": 0, "id": "76"}]
+        assert [v["status"] for v in plan["dimensions"][1 - size_index]["values"]] == ["custom", "custom"]
+        for flag in (False, None):
+            strict = deepcopy(rule)
+            strict["productSpecRule"]["supportPropertyDiy"] = flag
+            assert sku_check_result(plan_sku_rules(source, strict), "1000009495")["status"] != "verified"
+        groups[size_index]["values"][0]["name"] = "不匹配"
+        assert sku_check_result(plan_sku_rules(source, rule), "1000009495")["status"] != "verified"
+        groups.pop(size_index)
+        assert any("缺少平台必填规格" in msg for msg in plan_sku_rules(source, rule)["issues"])
+
+
 def test_empty_optional_field_list_allows_custom_but_missing_rules_do_not():
     source = {"specGroups": [{"name": "商品规格", "values": [{"id": "v", "name": "单件"}]}],
               "skus": [{"specIds": ["v"], "price": "10", "stock": 1}]}
