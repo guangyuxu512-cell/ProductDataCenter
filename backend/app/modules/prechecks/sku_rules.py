@@ -297,11 +297,12 @@ def plan_sku_rules(snapshot: dict, product_rule: dict | None) -> dict:
         issues.append(f"SKU 数量 {len(snapshot['skus'])} 个，平台最多允许 {max_rows} 个")
     if restricted and not fields:
         unverified.append("平台未返回可用的标准规格字段")
-    # 聚水潭明确允许自定义规格类型、且没有必填标准类型时，其表单允许
-    # 保留不在可选字段列表里的规格；字段列表为空也不代表规则缺失。
+    # 自定义维度和标准维度可共存。只对未匹配维度放行自定义，
+    # 标准字段仍逐值校验，最后用 used 校验所有必填维度，和输入顺序无关。
     free_custom = (rule.get("supportPropertyDiy") is True and
                    isinstance(rule.get("requiredSpecDetails"), list) and len(fields) == len(raw_fields) and
-                   all(field.get("required") is False for field in fields))
+                   all(_text(field.get("sellPropertyName")) and type(field.get("required")) is bool
+                       for field in fields))
     adapted = []
     for index, group in enumerate(groups):
         source = _name(group.get("name"))
