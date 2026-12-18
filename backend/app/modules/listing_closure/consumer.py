@@ -8,6 +8,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from . import identities
+from .schemas import Receipt
 from .store import ClosureError
 
 log = logging.getLogger(__name__)
@@ -31,14 +33,23 @@ class ClosureConsumer:
         self.service, self.settings = service, settings
         self.client = httpx.Client(timeout=6, verify=True, follow_redirects=False, trust_env=False, transport=transport)
         self.stop_event = Event()
+        self.identity_after = 0
+        self.shadow = None
+        if getattr(settings, "listing_ledger_enabled", False):
+            from .shadow import ListingShadow
+            self.shadow = ListingShadow(self)
         self.thread = Thread(target=self.run, name="product-listing-receipts", daemon=True)
 
     def start(self):
         self.thread.start()
+        if self.shadow:
+            self.shadow.thread.start()
 
     def stop(self):
         self.stop_event.set()
         self.thread.join(timeout=8)
+        if self.shadow:
+            self.shadow.thread.join(timeout=8)
         self.client.close()
 
     def _connection(self):
@@ -59,12 +70,9 @@ class ClosureConsumer:
         source = hashlib.sha256((authority + "\0" + token).encode()).hexdigest()
         return relay, library, token, source, authority
 
-    def poll_once(self):
-        relay, library, token, source, authority = self._connection()
-        cursor = self.service.store.cursor(source)
+    def _get(self, relay, token, path, params):
         try:
-            with self.client.stream("GET", relay + "/listing-api/v1/closure/receipts",
-                    params={"libraryBase": library, "after": cursor, "limit": 100},
+            with self.client.stream("GET", relay + "/listing-api/v1/" + path, params=params,
                     headers={"Authorization": "Bearer " + token}) as response:
                 if response.status_code != 200:
                     raise ClosureError(503, "上架回执暂不可读取")
@@ -73,9 +81,26 @@ class ClosureConsumer:
                     content.extend(chunk)
                     if len(content) > 2 * 1024 * 1024:
                         raise ClosureError(502, "上架回执超过大小限制")
-                page = json.loads(content)
+                return json.loads(content)
         except (httpx.HTTPError, ValueError, UnicodeError):
             raise ClosureError(503, "上架回执暂不可读取") from None
+
+    def sync_identity(self):
+        relay, library, token, _, authority = self._connection()
+        row = identities.next_check(self.service.store, authority, library, self.identity_after)
+        self.identity_after = row["pos"] if row else 0
+        if not row:
+            return False
+        receipt = Receipt.model_validate_json(row["payload"])
+        if not identities.confirmed(receipt):
+            return False
+        page = self._get(relay, token, "trace/receipts", {"receiptId": receipt.receiptId})
+        return identities.attach(self.service.store, receipt, row["evidence"], page)
+
+    def poll_once(self):
+        relay, library, token, source, authority = self._connection()
+        cursor = self.service.store.cursor(source)
+        page = self._get(relay, token, "closure/receipts", {"libraryBase": library, "after": cursor, "limit": 100})
         count = self.service.store.accept_page(source, library, cursor, page, event_source=authority)
         self.service.store.replay_unmatched()
         return count, page["hasMore"]
@@ -96,6 +121,11 @@ class ClosureConsumer:
             except Exception:
                 # Do not print network response bodies or credential values.
                 log.warning("上架回执读取失败，稍后重试")
+            if getattr(self.settings, "listing_identity_sync_enabled", False) and not more:
+                try:
+                    self.sync_identity()
+                except Exception:
+                    log.warning("逐店平台编号暂未核实，保留原证据，稍后重查")
             if self.settings.enable_group_writes:
                 try:
                     self.service.schedule_moves()

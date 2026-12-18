@@ -48,6 +48,11 @@ class Settings(BaseSettings):
     # Listing closure is opt-in and has its own private, scoped relay reader.
     listing_closure_file: Path | None = None
     listing_closure_enabled: bool = False
+    listing_identity_sync_enabled: bool = False
+    listing_ledger_enabled: bool = False
+    listing_ledger_base_url: str | None = Field(default=None, repr=False)
+    listing_ledger_source: str = Field(default="pdc", pattern=r"^[a-z][a-z0-9_-]{0,47}$")
+    listing_ledger_token_file: Path | None = Field(default=None, repr=False)
     listing_closure_relay_base_url: str | None = Field(default=None, repr=False)
     listing_closure_library_base_url: str | None = Field(default=None, repr=False)
     listing_closure_reader_token_file: Path | None = Field(default=None, repr=False)
