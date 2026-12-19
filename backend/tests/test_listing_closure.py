@@ -254,3 +254,105 @@ def test_read_only_token_cannot_manage_rules():
     app.dependency_overrides[require_api_access] = lambda: Principal("read", frozenset({"product.read"}))
     with TestClient(app) as client:
         assert client.get("/api/v1/listing-closure/rules").status_code == 403
+
+
+def test_sku_identity_only_follows_verified_trace_and_survives_restart(tmp_path):
+    from app.modules.listing_closure.identities import lookup
+    store = ClosureStore(tmp_path / "proof.db")
+    batch, rows = plan(store, ("11", "12"))
+    receipt = dict(event(batch, rows["11"], 1, "published"), receiptId="c" * 64)
+    other = event(batch, rows["12"], 2, "pending", submission="unknown")
+    row = {k: receipt[k] for k in ("workerId", "receiptId", "libraryBase", "productId", "productVersion",
+                                    "jstShopId", "groupId", "saleType", "outcome", "platform")}
+    row.update(listingTaskId=receipt["taskId"], vendorProductId=receipt["platform"]["platformProductId"],
+               submittedAt="2026-12-03T01:00:00Z", status="vendor_success", traceState="partial", skuLinks=[], skuCount=1)
+    calls = []
+
+    def handler(req):
+        assert req.method == "GET"
+        calls.append(req.url.path)
+        if req.url.path.endswith("/closure/receipts"):
+            return httpx.Response(200, json={"items": [receipt, other], "nextCursor": "2", "hasMore": False})
+        assert req.url.params["receiptId"] == receipt["receiptId"]
+        return httpx.Response(200, json={"items": [row], "next": None})
+
+    reader = tmp_path / "reader"
+    reader.write_text("test-only", encoding="utf-8")
+    settings = Settings(_env_file=None, listing_closure_relay_base_url="https://relay.example",
+                        listing_closure_library_base_url=BASE, listing_closure_reader_token_file=reader)
+    consumer = ClosureConsumer(ClosureService(None, store, BASE), settings, transport=httpx.MockTransport(handler))
+    assert consumer.poll_once() == (2, False)
+    assert not consumer.sync_identity()
+    partial, = lookup(store, BASE, [PRODUCT])
+    assert not partial["skuVerified"] and partial["shopId"] == "11"
+    assert not lookup(store, "https://other.example", [PRODUCT])
+    assert not lookup(store, BASE, [])
+    row.update(traceState="verified", skuLinks=[{"librarySkuId": "S1", "specIds": ["1", "2"],
+               "platformSkuId": "18888888888888888888", "evidenceRef": "trace.1"}])
+    for field, value in (("workerId", "e"*32), ("jstShopId", "12"), ("productVersion", "b"*64), ("skuCount", 2)):
+        assert not consumer.sync_identity()  # end of scan
+        old, row[field] = row[field], value
+        with pytest.raises(ClosureError):
+            consumer.sync_identity()
+        row[field] = old
+    assert not consumer.sync_identity()
+    assert consumer.sync_identity()
+    assert not consumer.sync_identity()
+    assert not consumer.sync_identity()
+    consumer.client.close()
+    saved, = lookup(ClosureStore(store.path), BASE, [PRODUCT])
+    assert saved["skuVerified"] and saved["skuLinks"] == row["skuLinks"]
+    assert current(store, batch, "12")["outcome"] == "pending"
+    assert not store.batch(str(batch.batchId))["moves"]
+    assert len(calls) == 7
+
+
+def test_shadow_readback_lost_ack_and_unmatched_do_not_touch_moves(tmp_path):
+    store = ClosureStore(tmp_path / "closure.db")
+    batch, rows = plan(store, ("11", "12"))
+    pending = event(batch, rows["11"], 1, "pending", submission="unknown")
+    orphan = dict(event(batch, rows["12"], 2, "published"), attemptId=str(uuid4()))
+    reader = tmp_path / "consumer"
+    reader.write_text("only-in-tests", encoding="utf-8")
+    settings = Settings(_env_file=None, listing_closure_relay_base_url="https://relay.example",
+        listing_closure_library_base_url=BASE, listing_closure_reader_token_file=reader, listing_ledger_enabled=True,
+        listing_ledger_base_url="https://ops.example", listing_ledger_token_file=reader)
+    task = {"taskId": str(uuid4()), "state": "pending", "sequence": 1}
+    writes = []
+
+    def handler(req):
+        assert req.url.host == "ops.example"
+        if req.method == "GET":
+            return httpx.Response(200, json={"items":[task]})
+        data = json.loads(req.content)
+        if req.url.path.endswith("/register"):
+            assert data["shopId"] == "11" and data["goal"] == "published"
+            task.update(data)
+        else:
+            assert req.url.path.endswith("/events")
+            task.update(data)
+            task["reason"] = data.get("reason")
+            writes.append(data["state"])
+            if len(writes) == 1:
+                raise httpx.ReadTimeout("lost ack")
+        return httpx.Response(200, json={"taskId":task["taskId"]})
+
+    def make():
+        return ClosureConsumer(ClosureService(None, store, BASE), settings, transport=httpx.MockTransport(handler))
+
+    first = make()
+    authority = first._connection()[-1]
+    accept(store, [pending, orphan], source=authority)
+    with pytest.raises(httpx.ReadTimeout):
+        first.shadow.once()
+    first.client.close()
+    second = make()
+    assert second.shadow.once() and not second.shadow.once()
+    assert writes == ["review"]
+    done = dict(event(batch, rows["11"], 3, "published"), receiptId="c"*64)
+    accept(store, [done], "2", source=authority)
+    assert second.shadow.once() and not second.shadow.once()
+    assert writes == ["review", "completed"]
+    assert current(store, batch, "12")["outcome"] == "waiting"
+    assert not store.batch(str(batch.batchId))["moves"]
+    second.client.close()

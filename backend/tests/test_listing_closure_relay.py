@@ -111,7 +111,9 @@ def test_real_candidate_relay_and_product_consumer_end_to_end(tmp_path, package_
 
         dispatch(picks, group=GROUP)
         tasks = {row["payload"]["targets"][0]["shopId"]: row for row in [claim(),claim(),claim()]}
-        ok, _ = relay.observe(tasks["11"], version=version, product=product)
+        ok = entry(shop="11", product=product, base=LIBRARY, task_id=tasks["11"]["taskId"], version=version,
+                   skus=[{"librarySkuId": "size-m", "specIds": ["1"], "merchantCodeDigest": hashlib.sha256(b"M").hexdigest()}])
+        assert relay.push([ok])[0] == 200
         relay.observe(tasks["12"], status="failed", reason="missing_attribute", version=version, product=product)
         uncertain, _ = relay.observe(tasks["13"], status="unconfirmed", version=version, product=product)
         for shop, state in [("11", "success"), ("12", "failed"), ("13", "uncertain")]:
@@ -176,6 +178,17 @@ def test_real_candidate_relay_and_product_consumer_end_to_end(tmp_path, package_
         shops = {s["shopId"]: s for s in service.read(str(batch.batchId), MASTER)["products"][0]["shops"]}
         assert [len(shops[s]["history"]) for s in ("11", "12", "13")] == [1, 2, 1]
         assert all(shops[s]["current"]["outcome"] == "published" for s in shops)
+        from app.modules.listing_closure.audit import audit
+        before = service.identities([product], MASTER)
+        assert len(before) == 3 and not any(r["skuVerified"] for r in before)
+        assert relay.verify(ok, skuRows=[{"platformSkuId": "987", "merchantCode": "M"}], skuSnapshotComplete=True)[0] == 200
+        assert sum(consumer.sync_identity() for _ in range(5)) == 1
+        verified, = [r for r in service.identities([product], MASTER) if r["skuVerified"]]
+        assert verified["shopId"] == "11" and verified["skuLinks"][0]["platformSkuId"] == "987"
+        report = audit(store.path, relay.filename, "https://relay.example", LIBRARY)
+        assert report["matched"], report["differences"]
+        assert report["attempts"] == 4 and report["unapplied"] == 0
+        assert not audit(store.path, relay.filename, "https://other.example", LIBRARY)["matched"]
         consumer.client.close()
     finally:
         relay.doCleanups()

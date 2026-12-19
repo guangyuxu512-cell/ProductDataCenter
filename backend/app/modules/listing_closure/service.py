@@ -94,7 +94,7 @@ class ClosureService:
                          "groupId": row["group_id"], "productVersion": row["version"], "revision": row["revision"],
                          "taskId": row["task_id"],
                          "outcome": row["outcome"], "submissionState": row["submission"], "reasonCode": row["reason"],
-                         "platform": json.loads(row["evidence"]) if row["evidence"] else None}
+                         "platform": {k: v for k, v in json.loads(row["evidence"]).items() if k != "skuLinks"} if row["evidence"] else None}
                 shops.setdefault(row["shop_id"], []).append(entry)
             move = moves.get(product["product_id"])
             result.append({"productId": product["product_id"], "groupId": product["group_id"], "productVersion": product["version"],
@@ -103,14 +103,21 @@ class ClosureService:
                                     "error": move["error"]} if move else None})
         return {"batchId": batch_id, "libraryBase": data["batch"]["library_base"], "saleType": data["batch"]["sale_type"], "products": result}
 
-    def query(self, product_ids, principal):
+    def _visible(self, product_ids, principal):
         if not product_ids:
             return []
         scope, params = group_scope_sql(principal.groups, "p")
         with self.engine.connect() as conn:
             visible = [row[0] for row in conn.execute(text("SELECT p.product_id FROM products p "
                 "WHERE p.product_id=ANY(CAST(:ids AS text[]))" + scope), {"ids": product_ids, **params})]
-        return self.store.latest_products(visible)
+        return visible
+
+    def query(self, product_ids, principal):
+        return self.store.latest_products(self._visible(product_ids, principal))
+
+    def identities(self, product_ids, principal):
+        from .identities import lookup
+        return lookup(self.store, self.library_base, self._visible(product_ids, principal))
 
     def save_rules(self, rules: Rules, principal):
         if principal.groups is not None:

@@ -73,6 +73,11 @@ def query_products(body: ProductIds, principal: Actor):
     return {"items": _call(_service().query, body.productIds, principal)}
 
 
+@router.post("/identities", dependencies=[Depends(require_permission("listing.read")), Depends(require_permission("product.read"))])
+def product_identities(body: ProductIds, principal: Actor):
+    return {"items": _call(_service().identities, body.productIds, principal)}
+
+
 @router.post("/retries", dependencies=[Depends(require_permission("listing.plan")),
                                        Depends(require_permission("product.read")), Depends(require_permission("group.assign"))])
 def prepare_retry(body: Retry, principal: Actor):
