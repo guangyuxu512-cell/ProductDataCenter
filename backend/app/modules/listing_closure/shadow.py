@@ -58,6 +58,7 @@ class ListingShadow:
             item = read()
         if any(item.get(k) != verdict.get(k) for k in ("state","outcome","reason","resultType")):
             raise ClosureError(409, "上架登记结果不一致")
+        return task_id
 
     def once(self):
         settings = self.consumer.settings
@@ -101,11 +102,17 @@ class ListingShadow:
                         raise ClosureError(502, "账本响应异常")
                 return json.loads(body)
 
-        self._send(request, source, r, started)
+        ledger_task_id = self._send(request, source, r, started)
         with self.store.transaction() as db:
             db.execute("""INSERT INTO closure_cursors(source,cursor) VALUES(?,?)
                 ON CONFLICT(source) DO UPDATE SET cursor=max(cursor,excluded.cursor)""",
                        (prefix + str(r.attemptId), r.revision+1))
+        if agent := getattr(self.consumer, "log_agent", None):
+            verdict = result(r)
+            agent.record("operation", "ledger.mirror", "warning" if verdict["state"] != "completed" else "info",
+                         ledger_task_id=ledger_task_id, task_id=r.taskId, attempt_id=r.attemptId,
+                         shop_id=r.jstShopId, group_id=r.groupId, object_id=r.productId, object_type="product",
+                         reason=verdict.get("reason"))
         return True
 
     def run(self):

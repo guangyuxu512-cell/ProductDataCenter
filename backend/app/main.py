@@ -1,3 +1,4 @@
+import os
 from contextlib import asynccontextmanager
 import logging
 from fastapi import FastAPI
@@ -67,6 +68,7 @@ async def lifespan(app: FastAPI):
         from app.modules.listing_closure.store import ClosureStore
         listing_consumer = ClosureConsumer(ClosureService(get_database_engine(), ClosureStore(
             settings.configured_listing_closure()), settings.listing_closure_library_base_url), settings)
+        listing_consumer.log_agent = getattr(app.state, "log_agent", None)
         listing_consumer.start()
     try:
         yield
@@ -86,6 +88,13 @@ async def lifespan(app: FastAPI):
 def create_application() -> FastAPI:
     app = FastAPI(title="商品云库", version="0.1.0", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.add_middleware(RequestLoggingMiddleware)
+    if os.getenv("SIYU_LOG_ENABLED") == "1":
+        try:
+            from app.siyu_log_agent import install
+            install(app, "product-library")
+        except Exception:
+            logging.getLogger(__name__).error("Shared server log module unavailable")
+
     install_exception_handlers(app)
     app.include_router(health_router)
     app.include_router(central_router)
