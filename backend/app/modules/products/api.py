@@ -130,10 +130,14 @@ def delete_group(group_id: UUID, service: Service, principal: Actor):
 
 
 @router.patch("/products/group", response_model=AssignGroupResponse, dependencies=[Depends(require_permission("group.assign")), Depends(require_group_writes)])
-def move_group(body: AssignGroup, service: Service, principal: Actor):
+def move_group(body: AssignGroup, service: Service, principal: Actor, request: Request):
     require_group(principal, body.groupId)
-    return (service.assign_group(body.productIds, body.groupId) if principal.groups is None else
-            service.assign_group(body.productIds, body.groupId, allowed_groups=principal.groups))
+    result = (service.assign_group(body.productIds, body.groupId) if principal.groups is None else
+              service.assign_group(body.productIds, body.groupId, allowed_groups=principal.groups))
+    request.state.log_context = {"group_id": body.groupId, "affected_count": len(result["updated"])}
+    if len(result["updated"]) == 1:
+        request.state.log_context.update(object_type="product", object_id=result["updated"][0])
+    return result
 
 
 @router.post("/products/export-uu", dependencies=[Depends(require_permission("product.export"))])

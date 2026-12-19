@@ -347,12 +347,19 @@ def test_shadow_readback_lost_ack_and_unmatched_do_not_touch_moves(tmp_path):
         first.shadow.once()
     first.client.close()
     second = make()
+    from types import SimpleNamespace
+    logged = []
+    second.log_agent = SimpleNamespace(record=lambda *args, **values: logged.append((args, values)))
     assert second.shadow.once() and not second.shadow.once()
     assert writes == ["review"]
     done = dict(event(batch, rows["11"], 3, "published"), receiptId="c"*64)
     accept(store, [done], "2", source=authority)
     assert second.shadow.once() and not second.shadow.once()
     assert writes == ["review", "completed"]
+    assert [x[0] for x in logged] == [("operation", "ledger.mirror", "warning"), ("operation", "ledger.mirror", "info")]
+    assert all(x["shop_id"] == "11" and x["ledger_task_id"] == task["taskId"] and
+               x["task_id"] == pending["taskId"] and str(x["attempt_id"]) == str(pending["attemptId"])
+               for _, x in logged)
     assert current(store, batch, "12")["outcome"] == "waiting"
     assert not store.batch(str(batch.batchId))["moves"]
     second.client.close()
