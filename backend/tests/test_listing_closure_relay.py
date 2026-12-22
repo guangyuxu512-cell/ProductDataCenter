@@ -1,6 +1,7 @@
 """Opt-in integration against the actual Listing-tool candidate's HTTP relay."""
 import hashlib
 import os
+import json
 from pathlib import Path
 import sys
 from http.client import HTTPConnection
@@ -141,6 +142,40 @@ def test_real_candidate_relay_and_product_consumer_end_to_end(tmp_path, package_
                 if not more:
                     break
         drain()
+        # A separate empty observer has never received the PDC registration.
+        # Confirm using the actual relay contract, without adopting or moving these goods.
+        standalone = ClosureStore(tmp_path / "ledger-only.db")
+        shadow_settings = settings.model_copy(update={"listing_ledger_enabled":True,
+            "listing_ledger_start_at":1,"listing_ledger_relay_after":0,
+            "listing_ledger_base_url":"https://ops.example","listing_ledger_token_file":token_file})
+        seen, events = {}, []
+        def shadow_transport(request):
+            if request.url.host != "ops.example":
+                return local_transport(request)
+            if request.method == "GET":
+                return httpx.Response(200, json={"items":[seen[request.url.params["taskId"]]]})
+            data = json.loads(request.content)
+            if request.url.path.endswith("/register"):
+                key = data["attemptId"]
+                seen.setdefault(key, dict(data, taskId=key, sequence=1, state="pending"))
+                return httpx.Response(200,json=seen[key])
+            assert request.url.path.endswith("/events")
+            events.append(data)
+            seen[data["taskId"]].update(data)
+            return httpx.Response(200,json=seen[data["taskId"]])
+        other = ClosureConsumer(ClosureService(None, standalone, LIBRARY), shadow_settings,
+                                transport=httpx.MockTransport(shadow_transport))
+        other.poll_once()
+        for _ in range(10):
+            if not other.shadow.once():
+                break
+        assert {v["shopId"]:v["state"] for v in seen.values()} == {"11":"completed","12":"failed","13":"review"}
+        assert len(events)==3
+        with standalone.transaction() as db:
+            assert db.execute("SELECT count(*) FROM closure_attempts").fetchone()[0] == 0
+            assert db.execute("SELECT count(*) FROM closure_events WHERE applied<>0").fetchone()[0] == 0
+            assert db.execute("SELECT count(*) FROM closure_moves").fetchone()[0] == 0
+        other.client.close()
         states = {s["shopId"]: s["current"]["outcome"] for s in service.read(str(batch.batchId), MASTER)["products"][0]["shops"]}
         assert states == {"11": "published", "12": "attribute_failed", "13": "pending"}
         service.schedule_moves()
