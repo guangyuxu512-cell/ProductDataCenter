@@ -363,3 +363,140 @@ def test_shadow_readback_lost_ack_and_unmatched_do_not_touch_moves(tmp_path):
     assert current(store, batch, "12")["outcome"] == "waiting"
     assert not store.batch(str(batch.batchId))["moves"]
     second.client.close()
+
+
+
+def test_pending_by_shop_lost_registration_ack_then_receipt_after_restart(tmp_path):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    store = ClosureStore(tmp_path / "closure.db")
+    batch, rows = plan(store, ("11", "12"))
+    reader = tmp_path / "consumer"
+    reader.write_text("test-only", encoding="utf-8")
+    settings = Settings(_env_file=None, listing_closure_relay_base_url="https://relay.example",
+        listing_closure_library_base_url=BASE, listing_closure_reader_token_file=reader,
+        listing_ledger_enabled=True, listing_ledger_start_at=1,
+        listing_ledger_base_url="https://ops.example", listing_ledger_token_file=reader)
+    registrations, tasks, writes = {}, {}, []
+    def handler(req):
+        assert req.url.host == "ops.example"
+        if req.method == "GET":
+            return httpx.Response(200, json={"items":[tasks[req.url.params["taskId"]]]})
+        data = json.loads(req.content)
+        if req.url.path.endswith("/register"):
+            key = data["eventId"]
+            if key not in registrations:
+                registrations[key] = data
+                task_id = str(uuid4())
+                tasks[task_id] = dict(data, taskId=task_id, state="pending", sequence=1)
+                if len(registrations) == 1:
+                    raise httpx.ReadTimeout("lost registration")
+            assert registrations[key] == data
+            return httpx.Response(200, json=next(t for t in tasks.values() if t["attemptId"]==data["attemptId"]))
+        assert req.url.path.endswith("/events")
+        writes.append(data)
+        tasks[data["taskId"]].update(data)
+        return httpx.Response(200, json={})
+
+    def make():
+        return ClosureConsumer(ClosureService(None, store, BASE), settings, transport=httpx.MockTransport(handler))
+
+    first = make()
+    authority = first._connection()[-1]
+    with pytest.raises(httpx.ReadTimeout):
+        first.shadow.once()
+    first.client.close()
+    passed = dict(event(batch, rows["11"], 1, "published"), receiptId="c"*64,
+                  observedAt=datetime.now(timezone.utc).isoformat())
+    passed["platform"]["confirmedAt"] = passed["observedAt"]
+    accept(store, [passed], source=authority)
+    second = make()
+    second.log_agent = SimpleNamespace(record=lambda *args, **kwargs:False)
+    with pytest.raises(ClosureError,match="日志"):
+        second.shadow.once()
+    assert second.shadow.once()  # The second shop is independent.
+    assert len(writes)==1
+    second.client.close()
+    third = make()
+    assert third.shadow.once() and not third.shadow.once()
+    assert len(tasks)==2 and len(writes)==1
+    assert {t["shopId"]:t["state"] for t in tasks.values()} == {"11":"completed","12":"pending"}
+    assert {t["attemptId"] for t in tasks.values()} == {v["attempt_id"] for v in rows.values()}
+    assert not store.batch(str(batch.batchId))["moves"]
+    third.client.close()
+
+
+def test_pre_registration_excludes_history_and_orphans(tmp_path):
+    store = ClosureStore(tmp_path / "closure.db")
+    batch, rows = plan(store, ("11",))
+    reader = tmp_path / "consumer"
+    reader.write_text("test-only", encoding="utf-8")
+    settings = Settings(_env_file=None, listing_closure_relay_base_url="https://relay.example",
+        listing_closure_library_base_url=BASE, listing_closure_reader_token_file=reader,
+        listing_ledger_enabled=True, listing_ledger_start_at=4102444800,
+        listing_ledger_base_url="https://ops.example", listing_ledger_token_file=reader)
+    def reject(_):
+        pytest.fail("no request for old plans or unregistered receipts")
+    consumer=ClosureConsumer(ClosureService(None, store, BASE), settings, transport=httpx.MockTransport(reject))
+    orphan = dict(event(batch, rows["11"], 1, "published"), attemptId=str(uuid4()))
+    accept(store, [orphan], source=consumer._connection()[-1])
+    assert not consumer.shadow.once()
+    assert current(store, batch, "11")["outcome"] == "waiting"
+    consumer.client.close()
+
+
+def test_direct_excludes_old_submissions_and_conflicting_shops(tmp_path):
+    from datetime import datetime
+    from app.modules.listing_closure.shadow import ListingShadow
+    batch, rows = plan(ClosureStore(tmp_path / "source.db"), ("11",))
+    store = ClosureStore(tmp_path / "history.db")
+    reader = tmp_path / "consumer"
+    reader.write_text("test-only", encoding="utf-8")
+    settings = Settings(_env_file=None, listing_closure_relay_base_url="https://relay.example",
+        listing_closure_library_base_url=BASE, listing_closure_reader_token_file=reader,
+        listing_ledger_enabled=True, listing_ledger_start_at=int(datetime.fromisoformat("2026-12-03T01:00:00+00:00").timestamp()),
+        listing_ledger_base_url="https://ops.example", listing_ledger_token_file=reader)
+    r = dict(event(batch, rows["11"], 701, "published"), receiptId="c"*64)
+    trace = dict(source="remote", receiptId=r["receiptId"], workerId=r["workerId"], listingTaskId=r["taskId"],
+        libraryBase=BASE, jstShopId="11", productId=PRODUCT, groupId=r["groupId"], productVersion=VERSION, saleType=0,
+        status="vendor_success", platform=r["platform"], outcome="published", observedAt=r["observedAt"],
+        submittedAt="2026-12-02T11:02:00Z")
+    calls = []
+
+    def handler(req):
+        assert req.method == "GET" and req.url.host == "relay.example"
+        calls.append(req.url.path)
+        return httpx.Response(200, json={"items": [trace]})
+
+    c = ClosureConsumer(ClosureService(None, store, BASE), settings, transport=httpx.MockTransport(handler))
+    gen = c.shadow._generation()
+    accept(store, [r], source=c._connection()[-1])
+    assert gen != c.shadow._generation()
+    assert not c.shadow.once()
+    settings.listing_ledger_relay_after = 701
+    assert not c.shadow.once() and calls == []
+    settings.listing_ledger_relay_after = 700
+    with pytest.raises(ClosureError):
+        c.shadow.once()
+    trace.update(submittedAt=r["observedAt"], jstShopId="22")
+    with pytest.raises(ClosureError):
+        ListingShadow(c).once()
+    assert len(calls) == 2
+    with store.transaction() as db:
+        assert not db.execute("SELECT 1 FROM closure_cursors WHERE source LIKE 'ledger:%'").fetchone()
+        assert db.execute("SELECT applied FROM closure_events").fetchone()[0] == 0
+    c.client.close()
+
+
+def test_idle_observer_checks_high_water_marks_and_retries_after_errors():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from app.modules.listing_closure.shadow import ListingShadow
+
+    stop = Mock()
+    stop.is_set.side_effect = [False] * 5 + [True]
+    observer = ListingShadow(SimpleNamespace(service=SimpleNamespace(store=None), stop_event=stop))
+    observer._generation = Mock(side_effect=[(0, 0)] * 4 + [(1, 0)])
+    observer.once = Mock(side_effect=[ClosureError(503, "retry"), False, False, True])
+    observer.run()
+    assert observer.once.call_count == 4

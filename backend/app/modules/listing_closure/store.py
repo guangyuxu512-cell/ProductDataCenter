@@ -71,6 +71,7 @@ class ClosureStore:
                 event_hash TEXT NOT NULL, cursor INTEGER NOT NULL, payload TEXT NOT NULL, applied INTEGER NOT NULL DEFAULT 0,
                 attempt_id TEXT NOT NULL,
                 PRIMARY KEY(source,event_id));
+              CREATE INDEX IF NOT EXISTS closure_feed_position ON closure_events(source,cursor) WHERE applied=0;
               CREATE INDEX IF NOT EXISTS closure_unmatched ON closure_events(applied,attempt_id,cursor);
               CREATE TABLE IF NOT EXISTS closure_cursors (source TEXT PRIMARY KEY, cursor INTEGER NOT NULL);
               CREATE TABLE IF NOT EXISTS closure_health (id INTEGER PRIMARY KEY CHECK(id=1), status TEXT NOT NULL, checked_at TEXT NOT NULL);
