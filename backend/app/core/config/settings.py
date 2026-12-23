@@ -53,6 +53,9 @@ class Settings(BaseSettings):
     # Optional UTC epoch. Only plans created on/after cutover get a pending entry before receipts.
     listing_ledger_start_at: int | None = Field(default=None, gt=0)
     listing_ledger_relay_after: int | None = Field(default=None, ge=0)
+    # New, independent cutover. Never reuse the closure-event sequence for worker receipts.
+    listing_receipts_after: int | None = Field(default=None, ge=0)
+    listing_receipts_since: int | None = Field(default=None, gt=0)
     listing_ledger_base_url: str | None = Field(default=None, repr=False)
     listing_ledger_source: str = Field(default="pdc", pattern=r"^[a-z][a-z0-9_-]{0,47}$")
     listing_ledger_token_file: Path | None = Field(default=None, repr=False)
