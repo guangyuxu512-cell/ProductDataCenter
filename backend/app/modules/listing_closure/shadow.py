@@ -36,6 +36,7 @@ class ListingShadow:
     def __init__(self, consumer):
         self.consumer = consumer
         self.store = consumer.service.store
+        self.receipt_mode = getattr(getattr(consumer, "settings", None), "listing_receipts_after", None) is not None
         self.after = self.relay_after = 0
         self.direct_turn = False
         self.thread = Thread(target=self.run, name="listing-shadow", daemon=True)
@@ -70,6 +71,9 @@ class ListingShadow:
 
     def once(self):
         settings = self.consumer.settings
+        if self.receipt_mode:
+            from .receipt_ledger import mirror
+            return mirror(self, self._request())
         relay = _https_base(settings.listing_closure_relay_base_url)
         library = _https_base(settings.listing_closure_library_base_url, allow_path=True)
         base = _https_base(settings.listing_ledger_base_url, allow_path=True)
@@ -92,6 +96,25 @@ class ListingShadow:
             break
         else:
             return more or bool(self.relay_after)
+        request = self._request()
+        ledger_task_id = self._send(request, source, row, r, started)
+        if r and (agent := getattr(self.consumer, "log_agent", None)):
+            verdict = result(r)
+            recorded = agent.record("operation", "ledger.mirror", "warning" if verdict["state"] != "completed" else "info",
+                                    ledger_task_id=ledger_task_id, task_id=r.taskId, attempt_id=r.attemptId,
+                                    shop_id=r.jstShopId, group_id=r.groupId, object_id=r.productId,
+                                    object_type="product", reason=verdict.get("reason"))
+            if recorded is False:
+                raise ClosureError(503, "上架日志尚未入队")
+        with self.store.transaction() as db:
+            db.execute("""INSERT INTO closure_cursors(source,cursor) VALUES(?,?)
+                ON CONFLICT(source) DO UPDATE SET cursor=max(cursor,excluded.cursor)""",
+                       (prefix + row["attempt_id"], row["revision"]+1))
+        return True
+
+    def _request(self):
+        settings = self.consumer.settings
+        base = _https_base(settings.listing_ledger_base_url, allow_path=True)
         path = Path(settings.listing_ledger_token_file)
         if path.is_symlink() or not path.is_file() or path.stat().st_size > 2048:
             raise ClosureError(503, "账本授权不可用")
@@ -107,24 +130,11 @@ class ListingShadow:
                 body = bytearray()
                 for chunk in response.iter_bytes():
                     body.extend(chunk)
-                    if len(body) > 128*1024:
+                    if len(body) > (2*1024*1024 if self.receipt_mode else 128*1024):
                         raise ClosureError(502, "账本响应异常")
                 return json.loads(body)
 
-        ledger_task_id = self._send(request, source, row, r, started)
-        if r and (agent := getattr(self.consumer, "log_agent", None)):
-            verdict = result(r)
-            recorded = agent.record("operation", "ledger.mirror", "warning" if verdict["state"] != "completed" else "info",
-                                    ledger_task_id=ledger_task_id, task_id=r.taskId, attempt_id=r.attemptId,
-                                    shop_id=r.jstShopId, group_id=r.groupId, object_id=r.productId,
-                                    object_type="product", reason=verdict.get("reason"))
-            if recorded is False:
-                raise ClosureError(503, "上架日志尚未入队")
-        with self.store.transaction() as db:
-            db.execute("""INSERT INTO closure_cursors(source,cursor) VALUES(?,?)
-                ON CONFLICT(source) DO UPDATE SET cursor=max(cursor,excluded.cursor)""",
-                       (prefix + row["attempt_id"], row["revision"]+1))
-        return True
+        return request
 
     def _planned(self, prefix, authority, library):
         settings = self.consumer.settings
@@ -182,7 +192,7 @@ class ListingShadow:
         recheck_at = 0
         while not stop.is_set():
             try:
-                if sweep is None:
+                if sweep is None and not self.receipt_mode:
                     sweep = self._generation()
                     if idle == sweep and monotonic() < recheck_at:
                         sweep = None
@@ -193,7 +203,7 @@ class ListingShadow:
                     idle = None if retry else sweep
                     retry, sweep = False, None
                     recheck_at = monotonic() + 300
-            except (ClosureError, OSError, ValueError, TypeError, KeyError, httpx.HTTPError):
+            except Exception:
                 log.warning("上架影子登记尚未确认，保留原回执，下轮只重查账本")
                 idle = sweep = None
                 retry = True
