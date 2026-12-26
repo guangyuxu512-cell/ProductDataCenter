@@ -14,7 +14,7 @@ from fastapi import APIRouter, Header, HTTPException, Request, Response
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 
-from app.core.config import get_settings, precheck_execution_enabled, workstation_device_ids
+from app.core.config import get_settings, precheck_execution_enabled, targeted_device_ids, workstation_device_ids
 from app.core.database.session import get_database_engine
 from app.modules.central.client import CentralApplicationClient, CentralConnectionError
 from app.modules.category_lookup.worker_lookup import receive_lookup_result
@@ -70,13 +70,6 @@ def _attempt(value: str | None) -> int:
     return int(value)
 
 
-def _workstation_devices(settings) -> set[UUID]:
-    try:
-        return workstation_device_ids(settings)
-    except ValueError:
-        raise HTTPException(503, "设备预检配置无效") from None
-
-
 def _claim(device: UUID, token: str, digest: str, *, executor_kind: str = "worker",
            instance_id: UUID | None = None, generation: int | None = None):
     settings = _enabled(require_claim=True, workstation=executor_kind == "workstation")
@@ -90,8 +83,12 @@ def _claim(device: UUID, token: str, digest: str, *, executor_kind: str = "worke
             central.authenticate_worker(device, token)
         # A single device is assigned to one executor for new work. Existing
         # leases and exact-byte receipts stay valid throughout the transition.
-        switched = device in _workstation_devices(settings)
-        if switched != (executor_kind == "workstation"):
+        try:
+            switched = device in workstation_device_ids(settings)
+            targeted_only = not switched and device in targeted_device_ids(settings)
+        except ValueError:
+            raise HTTPException(503, "设备预检配置无效") from None
+        if (switched or targeted_only) != (executor_kind == "workstation"):
             return None
         # Old tasks can still be in flight while a new image is rolled out.
         # Leave new product-owned jobs queued until those tasks are settled.
@@ -110,7 +107,8 @@ def _claim(device: UUID, token: str, digest: str, *, executor_kind: str = "worke
     store = DirectTaskStore(settings.category_cache_file)
     _prune_if_due(store)
     for _ in range(10):
-        assignment = ({"executor_kind": "workstation", "instance_id": str(instance_id), "generation": generation}
+        assignment = ({"executor_kind": "workstation", "instance_id": str(instance_id), "generation": generation,
+                       "targeted_only": targeted_only}
                       if executor_kind == "workstation" else {})
         task = store.claim(device_id=str(device), credential_hash=digest, shops=shops, **assignment)
         if task is None:
@@ -264,6 +262,7 @@ def _receive(task_id: UUID, device: UUID, credential_hash: str, attempt: int, bo
                 local_shop_id=item["local_shop_id"], platform_shop_id=item["platform_shop_id"],
                 session_retry_supported=False, platform_retry_supported=False)
             if _LOOKUP.fullmatch(context.product_id):
+                context.requested_device = item.get("requested_device")
                 receive_lookup_result(settings, context, terminal, digest)
                 return True
             if not settings.auto_precheck_enabled:

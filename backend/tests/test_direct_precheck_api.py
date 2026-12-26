@@ -1,3 +1,5 @@
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 import hashlib
 import json
 from types import SimpleNamespace
@@ -147,6 +149,72 @@ def test_workstation_claim_requires_explicit_cutover_and_current_authorized_inst
         "http_status": 200, "platform_code": 0}, "error_code": None, "error_message": None}
     path = f"/api/v1/direct-precheck-workstation/{task_id}/result"
     assert client.post(path, headers=native_headers, json=terminal).status_code == 200
+
+
+def test_explicit_workstation_schema_isolated_from_shared_shop(tmp_path, monkeypatch):
+    from app.core.config import get_settings
+    from app.core.security import access
+    from app.modules.central.client import CentralApplicationClient
+
+    device, instance, shop = uuid4(), uuid4(), uuid4()
+    key = uuid4().hex
+    settings = Settings(_env_file=None, api_token=key, native_workstation_precheck_enabled=True,
+                        direct_workstation_precheck_targeted_devices=str(device),
+                        direct_workstation_legacy_queue_drained=True, douyin_category_lookup_enabled=True,
+                        sku_rule_precheck_enabled=True, category_cache_file=tmp_path / "cache.sqlite3")
+    row = CentralPrecheckExecutorShop(device_id=device, local_shop_id="local", platform_shop_id="123",
+            shop_id=shop, display_name="test", platform="douyin", session_status="valid",
+            session_revision="a" * 64, executor_kind="workstation", executor_version="0.6.0-mac.3",
+            capability_version="2.0.3", instance_id=instance, generation=2)
+    monkeypatch.setattr(CentralApplicationClient, "list_precheck_executor_shops", lambda *args: [row])
+    monkeypatch.setattr(CentralApplicationClient, "authenticate_workstation", lambda *args: None)
+    monkeypatch.setattr(access, "get_settings", lambda: settings)
+    monkeypatch.setattr(direct_api, "get_settings", lambda: settings)
+    def no_shared_update(*args, **kwargs):
+        pytest.fail("a targeted read must not replace the shared SKU cache")
+    monkeypatch.setattr(CategoryCache, "reserve_douyin_sku", no_shared_update)
+    monkeypatch.setattr(CategoryCache, "put_douyin_sku", no_shared_update)
+    store = DirectTaskStore(settings.category_cache_file)
+    pending = store.enqueue(product_id="1", revision=1, operation="schema",
+                            params={"category_id": "123", "title": "fixture"})
+    queued = Event()
+    original = DirectTaskStore.enqueue
+    def notify(self, **kwargs):
+        result = original(self, **kwargs)
+        queued.set()
+        return result
+    monkeypatch.setattr(DirectTaskStore, "enqueue", notify)
+    app = create_application()
+    app.dependency_overrides[get_settings] = lambda: settings
+    route = f"/api/v1/category-lookup/workstations/{device}/schema"
+    dispatch = "/api/v1/direct-precheck-workstation"
+    data = {"shopId": str(shop), "categoryId": "123"}
+    auth = {"Authorization": "Bearer " + key}
+    headers = {"Authorization": "Bearer " + uuid4().hex, "X-Device-ID": str(device),
+               "X-Precheck-Instance": str(instance), "X-Precheck-Generation": "2"}
+    with TestClient(app) as client, ThreadPoolExecutor(max_workers=1) as pool:
+        assert client.post(route, json=data).status_code == 401
+        assert client.post(route.replace(str(device), str(uuid4())), headers=auth, json=data).status_code == 403
+        assert client.post(route, headers=auth, json={**data, "shopId": str(uuid4())}).status_code == 403
+        assert client.post(dispatch + "/claim", headers=headers).status_code == 204
+        future = pool.submit(client.post, route, headers=auth, json=data)
+        assert queued.wait(timeout=5)
+        stale = {**headers, "X-Precheck-Generation": "1"}
+        assert client.post(dispatch + "/claim", headers=stale).status_code == 204
+        task = client.post(dispatch + "/claim", headers=headers).json()
+        assert task["task_id"] != pending and task["input"]["local_shop_id"] == "local"
+        headers["X-Precheck-Attempt"] = str(task["direct_attempt"])
+        receipt = f"{dispatch}/{task['task_id']}/result"
+        body = {"status": "success", "error_code": None, "error_message": None,
+                "result": {"kind": "douyin.category_schema", "category_id": "123",
+                           "device_id": str(device), "local_shop_id": "local", "platform_shop_id": "123",
+                           "items": [{"id": "1", "label": "材质", "required": True}],
+                           "http_status": 200, "platform_code": 0}}
+        for _ in range(2):
+            assert client.post(receipt, headers=headers, json=body).json()["accepted"] is True
+        result = future.result(timeout=5)
+        assert result.status_code == 200 and result.json()["attributes"][0]["label"] == "材质"
+        assert client.post(dispatch + "/claim", headers=headers).status_code == 204
 
 
 def test_cutover_does_not_drop_old_lease_or_receipt(tmp_path, monkeypatch):
