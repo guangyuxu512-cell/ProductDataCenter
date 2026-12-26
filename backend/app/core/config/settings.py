@@ -16,14 +16,23 @@ def direct_precheck_execution_enabled(settings) -> bool:
                 getattr(settings, "native_workstation_precheck_enabled", False))
 
 
-def workstation_device_ids(settings) -> set[UUID]:
-    value = getattr(settings, "direct_workstation_precheck_devices", "")
+def _device_ids(value: str) -> set[UUID]:
     if not isinstance(value, str) or len(value) > 20000:
         raise ValueError("invalid workstation devices")
     parts = [part.strip() for part in value.split(",") if part.strip()]
     if len(parts) > 500:
         raise ValueError("too many workstation devices")
     return {UUID(part) for part in parts}
+
+
+def workstation_device_ids(settings) -> set[UUID]:
+    return _device_ids(getattr(settings, "direct_workstation_precheck_devices", ""))
+
+
+def targeted_device_ids(settings) -> set[UUID]:
+    # Existing dispatch takes precedence. Never move an active default device by adding a new scope.
+    return (_device_ids(getattr(settings, "direct_workstation_precheck_targeted_devices", ""))
+            - workstation_device_ids(settings))
 
 
 class Settings(BaseSettings):
@@ -106,6 +115,8 @@ class Settings(BaseSettings):
     # Explicit per-device migration; an empty list keeps existing routing.
     # This is a comma-separated set of device UUIDs, not credentials.
     direct_workstation_precheck_devices: str = ""
+    # These workstations accept only explicit device + shop requests, never the default queue.
+    direct_workstation_precheck_targeted_devices: str = ""
     # Native RPA can run independently after the legacy executor is retired.
     native_workstation_precheck_enabled: bool = False
     # Set only after the former central precheck queue is confirmed drained.

@@ -10,7 +10,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field, field_validator
 
-from app.core.config import Settings, get_settings, precheck_execution_enabled
+from app.core.config import Settings, get_settings, precheck_execution_enabled, targeted_device_ids
 from app.core.security.access import require_api_access, require_permission
 from app.core.security.scoped_tokens import Principal
 from app.modules.central.client import CentralApplicationClient, CentralConnectionError, eligible_douyin_shops
@@ -478,6 +478,37 @@ def schema_auto(body: AutoSchemaBody, response: Response,
     _cache_call(cache.put, "schema", str(shop_id), body.categoryId, attributes,
                 refresh_schema=body.refresh, schema_version=version)
     return AutoSchemaResponse(shopId=shop_id, categoryId=body.categoryId, attributes=attributes)
+
+
+@router.post("/workstations/{device_id}/schema", response_model=SchemaResponse)
+def workstation_schema(device_id: UUID, body: SchemaBody, response: Response,
+                       central: Annotated[CentralApplicationClient, Depends(get_central)],
+                       lookup: Annotated[DouyinCategoryClient, Depends(get_lookup)]):
+    """Always read from the named workstation without changing the shared schema or SKU cache."""
+    response.headers["Cache-Control"] = "no-store"
+    settings = lookup.settings
+    if not settings.douyin_category_lookup_enabled or not settings.native_workstation_precheck_enabled:
+        _fail(LookupError("not_configured"))
+    try:
+        allowed = targeted_device_ids(settings)
+    except ValueError:
+        raise HTTPException(503, "设备预检配置无效") from None
+    if device_id not in allowed:
+        raise HTTPException(403, "未授权定向预检设备")
+    try:
+        rows = central.list_precheck_executor_shops(device_id, "workstation")
+    except CentralConnectionError:
+        raise HTTPException(503, "中控店铺连接不可用") from None
+    matches = [r for r in rows if r.device_id == device_id and r.executor_kind == "workstation"
+               and r.shop_id == body.shopId and r.session_revision is not None]
+    if len(matches) != 1:
+        raise HTTPException(403, "设备与店铺绑定未确认")
+    with _limit(body.shopId):
+        try:
+            attributes = lookup.schema(body.shopId, body.categoryId, body.title, requested_device=device_id)
+        except LookupError as error:
+            _fail(error)
+    return SchemaResponse(categoryId=body.categoryId, attributes=attributes)
 
 
 @router.post("/schema", response_model=SchemaResponse)

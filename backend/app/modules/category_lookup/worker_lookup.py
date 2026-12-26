@@ -90,6 +90,7 @@ def receive_lookup_result(settings, context, terminal, digest: str) -> None:
     if len(json.dumps(saved, ensure_ascii=False).encode("utf-8")) > 4 * 1024 * 1024 + 16 * 1024:
         raise ValueError("result too large")
     if (operation == "schema" and terminal.status == "success" and "sku_rules" in result
+            and not getattr(context, "requested_device", None)
             and getattr(settings, "sku_rule_precheck_enabled", False)):
         try:
             from app.modules.prechecks.douyin_sku_rules import read_douyin_sku_rules
@@ -105,9 +106,12 @@ def receive_lookup_result(settings, context, terminal, digest: str) -> None:
 
 
 def lookup(settings, *, operation: str, category_id: str, title: str,
-           shop_id: UUID | None, image_url: str | None = None, timeout: float = 20.0):
+           shop_id: UUID | None, image_url: str | None = None, timeout: float = 20.0,
+           requested_device: UUID | None = None):
     """Wait for the direct Worker response within the existing browser timeout."""
     if not precheck_execution_enabled(settings):
+        raise LookupError("not_configured")
+    if requested_device is not None and not getattr(settings, "native_workstation_precheck_enabled", False):
         raise LookupError("not_configured")
     deadline = time.monotonic() + timeout
     if direct_precheck_execution_enabled(settings):
@@ -126,7 +130,7 @@ def lookup(settings, *, operation: str, category_id: str, title: str,
                 raise LookupError("cache_unavailable") from None
         central = CentralApplicationClient(settings)
     claim = {"product_id": "lookup:" + uuid4().hex, "revision": 1, "attempts": 1}
-    if operation == "schema" and getattr(settings, "sku_rule_precheck_enabled", False):
+    if requested_device is None and operation == "schema" and getattr(settings, "sku_rule_precheck_enabled", False):
         try:
             CategoryCache(settings.category_cache_file).reserve_douyin_sku(category_id, claim["product_id"], 1)
         except CacheUnavailable:
@@ -134,6 +138,8 @@ def lookup(settings, *, operation: str, category_id: str, title: str,
     try:
         direct_deadline = ({"expires_at": time.time() + max(0, deadline - time.monotonic())}
                            if direct_precheck_execution_enabled(settings) else {})
+        if requested_device is not None:
+            direct_deadline["requested_device"] = requested_device
         ticket = central.submit_worker_precheck(claim, category_id, title, delivery="product",
                                                 operation=operation, image_url=image_url, shop_id=shop_id,
                                                 **direct_deadline,

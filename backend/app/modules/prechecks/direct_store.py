@@ -60,6 +60,11 @@ def _json(value) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
+def _queue_shop(shop: str | None, device: str | None = None) -> str:
+    # Use the existing indexed scope. Earlier executors know only "*" and bare shop UUIDs.
+    return f"ws:{device}:{shop}" if device else shop or "*"
+
+
 def _queue_key(task: dict) -> str:
     """An ordered key lets the existing SQLite primary index serve the queue."""
     micros = int(task["created_at"] * 1_000_000)
@@ -159,7 +164,8 @@ class DirectTaskStore:
         db.execute("DELETE FROM category_cache WHERE kind=? AND shop_id=? AND cache_key=?", (kind, shop, key))
 
     def enqueue(self, *, product_id: str, revision: int, operation: str, params: dict,
-                requested_shop: str | None = None, expires_at: float | None = None) -> str:
+                requested_shop: str | None = None, expires_at: float | None = None,
+                requested_device: str | None = None) -> str:
         if (not isinstance(product_id, str) or not 1 <= len(product_id) <= 128
                 or type(revision) is not int or revision < 1
                 or operation not in {"schema", "tree", "search", "predict"}
@@ -171,6 +177,10 @@ class DirectTaskStore:
         _validate_input(operation, params)
         definition = {"product_id": product_id, "revision": revision, "operation": operation,
                       "params": params, "requested_shop": requested_shop}
+        if requested_device is not None:
+            if not requested_shop:
+                raise ValueError("device scope requires a shop")
+            definition["requested_device"] = str(UUID(requested_device))
         if expires_at is not None:
             if (not re.fullmatch(r"lookup:[0-9a-f]{32}", product_id)
                     or type(expires_at) not in (int, float) or not math.isfinite(expires_at)):
@@ -185,7 +195,7 @@ class DirectTaskStore:
                 return existing["task_id"]
             task_id = str(uuid4())
             task = {**definition, "task_id": task_id, "attempt": 0, "created_at": self.clock()}
-            queue_shop = requested_shop or "*"
+            queue_shop = _queue_shop(requested_shop, task.get("requested_device"))
             key = _queue_key(task)
             self._put(db, PENDING, queue_shop, key, task)
             self._put(db, INDEX, QUEUE, task_id, {"kind": PENDING, "shop": queue_shop, "key": key})
@@ -219,7 +229,7 @@ class DirectTaskStore:
                         "executor_kind", "instance_id", "generation", "lease_until", "completion_digest",
                         "completion_until", "completion_nonce"):
                 task.pop(key, None)
-            queue_shop = task.get("requested_shop") or "*"
+            queue_shop = _queue_shop(task.get("requested_shop"), task.get("requested_device"))
             self._delete(db, RUNNING, device, task_id)
             key = _queue_key(task)
             self._put(db, PENDING, queue_shop, key, task)
@@ -228,7 +238,7 @@ class DirectTaskStore:
 
     def claim(self, *, device_id: str, credential_hash: str, shops: list[dict],
               executor_kind: str = "worker", instance_id: str | None = None,
-              generation: int | None = None) -> dict | None:
+              generation: int | None = None, targeted_only: bool = False) -> dict | None:
         device_id = str(UUID(device_id))
         if executor_kind not in {"worker", "workstation"}:
             raise ValueError("invalid executor kind")
@@ -236,7 +246,7 @@ class DirectTaskStore:
             if not isinstance(instance_id, str) or type(generation) is not int or not 1 <= generation <= 9007199254740991:
                 raise ValueError("invalid workstation instance")
             instance_id = str(UUID(instance_id))
-        elif instance_id is not None or generation is not None:
+        elif instance_id is not None or generation is not None or targeted_only:
             raise ValueError("invalid worker instance")
         if len(credential_hash) != 64 or any(c not in "0123456789abcdef" for c in credential_hash):
             raise ValueError("invalid credential digest")
@@ -259,7 +269,8 @@ class DirectTaskStore:
             if not candidates:
                 return None
             requested = sorted({str(shop["shop_id"]) for _, _, shop in candidates})
-            choices = ["*", *requested]
+            scope = device_id if targeted_only else None
+            choices = ([_queue_shop(shop, scope) for shop in requested] if scope else ["*", *requested])
             # Read the head of each authorized shop using the existing primary
             # key, then merge by queue time. A busy unscoped queue must not
             # starve explicitly selected shops (or vice versa).
@@ -283,7 +294,9 @@ class DirectTaskStore:
                 blocked = {tuple(value) for value in task.get("avoid_snapshots", [])}
                 unavailable = {(value[0], value[1], value[2]) for value in task.get("unavailable_until", [])
                                if value[3] > now and (value[4] if len(value) > 4 else "worker") == executor_kind}
-                eligible = [entry for entry in candidates if (queue_shop == "*" or str(entry[2]["shop_id"]) == queue_shop)
+                eligible = [entry for entry in candidates
+                            if task.get("requested_device") == scope
+                            and (queue_shop == "*" or _queue_shop(str(entry[2]["shop_id"]), scope) == queue_shop)
                             and entry[2]["platform_shop_id"] not in avoid
                             and _supports(task, entry[2])
                             and (device_id, entry[2]["local_shop_id"], entry[2]["platform_shop_id"]) not in unavailable
@@ -411,7 +424,7 @@ class DirectTaskStore:
                 for key in ("device_id", "local_shop_id", "platform_shop_id", "session_revision", "credential_hash",
                             "executor_kind", "instance_id", "generation", "lease_until"):
                     task.pop(key, None)
-                queue_shop = task.get("requested_shop") or "*"
+                queue_shop = _queue_shop(task.get("requested_shop"), task.get("requested_device"))
                 self._delete(db, RUNNING, device_id, task_id)
                 key = _queue_key(task)
                 self._put(db, PENDING, queue_shop, key, task)

@@ -1,5 +1,13 @@
 # RPA 主进程商品预检候选
 
+## 同店多设备的定向类目预检
+
+普通派单继续使用 `BACKEND_DIRECT_WORKSTATION_PRECHECK_DEVICES`。要让另一台工作站只接受明确点名的类目查询，将中控已授权的设备 UUID 写入 `BACKEND_DIRECT_WORKSTATION_PRECHECK_TARGETED_DEVICES`。默认空，多个值用逗号分隔。重复配置以普通派单为准，切换前需核对两份集合不相交。仍需启用工作站预检和类目查询。
+
+用具有 `category.read` 权限的调用方请求 `POST /api/v1/category-lookup/workstations/{device_id}/schema`，提交 `shopId`（商品库店铺 UUID）、`categoryId`（类目编号字符串）、`title`（商品名称）。接口实时核对中控设备、店铺和会话，复用原工作站领取、续租与回执协议。只读平台类目，不更新普通店铺的属性或 SKU 缓存，不触发商品自动分组。设备未授权、原绑定不可用或超时，调用方收到错误，不能转用默认设备代查。
+
+验收时确认同一店铺普通任务仍由原设备领取，定向请求只由指定设备领取，重复回执不二次应用。回退先暂停发起定向查询，等已发请求和回执排空，再移除新增的设备配置并恢复原镜像。沿用已有 SQLite 主键，无表结构变更，保留回执及用户数据。
+
 ## 2026-12-02 正式切换记录
 
 - 商品库正式 API 镜像为 `product-data-center-api:a3911bd466a16a4a7ece6b4f7d89a349fd0d5f88-native-off`，镜像与主分支 `a3911bd466a16a4a7ece6b4f7d89a349fd0d5f88` 的源码树一致，保留上一版本已运行的 Python 依赖。镜像标签中的 `native-off` 仅表示构建时默认配置；实际运行配置已为自动化 2 号启用 RPA 工作站预检，并关闭商品库自身的两项旧 Worker 预检开关。商品自动预检、SKU 检查及 7 家店铺发现保持启用。

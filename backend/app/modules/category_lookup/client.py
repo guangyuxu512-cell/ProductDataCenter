@@ -21,9 +21,9 @@ class DouyinCategoryClient:
     def category_options(self, shop_id: UUID, parent_id: str) -> list[dict]:
         return lookup(self.settings, operation="tree", category_id=parent_id, title="商品", shop_id=shop_id)
 
-    def schema(self, shop_id: UUID, category_id: str, title: str) -> list[dict]:
+    def schema(self, shop_id: UUID, category_id: str, title: str, *, requested_device: UUID | None = None) -> list[dict]:
         return lookup(self.settings, operation="schema", category_id=category_id,
-                      title=title or "商品", shop_id=shop_id)
+                      title=title or "商品", shop_id=shop_id, requested_device=requested_device)
 
 
 def normalize_category_options(value, parent_id: str) -> list[dict]:

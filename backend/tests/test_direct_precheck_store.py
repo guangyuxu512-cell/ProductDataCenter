@@ -29,6 +29,57 @@ def executor(kind):
             if kind == "workstation" else {"executor_kind": kind})
 
 
+def test_targeted_workstation_and_default_device_same_shop(tmp_path):
+    clock = [100.0]
+    store = DirectTaskStore(tmp_path / "cache.sqlite3", clock=lambda: clock[0])
+    windows, mac, other = (str(uuid4()) for _ in range(3))
+    base = shop(windows, "same")
+    def claim(device):
+        return store.claim(device_id=device, credential_hash="a" * 64, shops=[dict(base, device_id=device)],
+                           targeted_only=device != windows, **executor("workstation"))
+    normal = enqueue(store, 1)
+    clock[0] += 1
+    by_shop = enqueue(store, 2, requested_shop=base["shop_id"])
+    assert claim(mac) is None
+    request = dict(requested_shop=base["shop_id"], requested_device=mac)
+    targeted = enqueue(store, 3, **request)
+    assert enqueue(store, 3, **request) == targeted
+    with pytest.raises(DirectTaskConflict):
+        enqueue(store, 3, **dict(request, requested_device=other))
+    with pytest.raises(ValueError):
+        enqueue(store, 4, requested_device=mac)
+    assert claim(other) is None
+    assert claim(windows)["task_id"] == normal
+    assert claim(windows)["task_id"] == by_shop
+    assert claim(windows) is None
+    first = claim(mac)
+    assert first["task_id"] == targeted and first["attempt"] == 1
+    # A device restart must not put a targeted request on the shared queue.
+    clock[0] += store.lease_seconds + 1
+    store = DirectTaskStore(tmp_path / "cache.sqlite3", clock=lambda: clock[0])
+    assert claim(windows)["task_id"] == normal
+    assert claim(windows)["task_id"] == by_shop
+    assert claim(windows) is None and claim(other) is None
+    second = claim(mac)
+    assert second["task_id"] == targeted and second["attempt"] == 2
+    assert claim(mac) is None
+
+
+def test_two_workstations_race_same_shop_never_take_each_others_jobs(tmp_path):
+    store = DirectTaskStore(tmp_path / "route.sqlite3")
+    windows, mac = str(uuid4()), str(uuid4())
+    shared = shop(windows, "shared")
+    regular = enqueue(store, 1, requested_shop=shared["shop_id"])
+    directed = enqueue(store, 2, requested_shop=shared["shop_id"], requested_device=mac)
+    def claim(device):
+        task = store.claim(device_id=device, credential_hash="a" * 64, shops=[dict(shared, device_id=device)],
+                           targeted_only=device == mac, **executor("workstation"))
+        return (device, task["task_id"]) if task else None
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        claims = list(filter(None, pool.map(claim, [windows, mac] * 8)))
+    assert Counter(claims) == Counter([(windows, regular), (mac, directed)])
+
+
 def test_enqueue_is_revision_idempotent_and_rejects_credentials(tmp_path):
     store = DirectTaskStore(tmp_path / "cache.sqlite3")
     first = enqueue(store, 1)

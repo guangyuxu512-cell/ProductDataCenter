@@ -46,6 +46,21 @@ def _shop(device):
             "capability_version": "2.0.3"}
 
 
+def test_offline_target_never_falls_back_or_runs_an_expired_lookup(memory_store):
+    store, now, root = memory_store
+    mac, win = str(uuid4()), str(uuid4())
+    shared = _shop(mac)
+    scope = dict(requested_shop=shared["shop_id"], requested_device=mac)
+    task = store.enqueue(product_id="lookup:" + uuid4().hex, revision=1, operation="schema",
+                         params={"category_id": "123", "title": "fixture"}, expires_at=now[0] + 20, **scope)
+    assert store.claim(device_id=win, credential_hash="a" * 64, shops=[dict(shared, device_id=win)]) is None
+    now[0] += 21
+    assert store.claim(device_id=mac, credential_hash="a" * 64, shops=[shared], targeted_only=True,
+                       executor_kind="workstation", instance_id=str(uuid4()), generation=2) is None
+    assert root.execute("SELECT count(*) FROM category_cache WHERE kind=? AND cache_key=?",
+                        (DONE, task)).fetchone()[0] == 1
+
+
 def test_expired_pending_lookups_never_displace_a_product(memory_store):
     store, now, root = memory_store
     expired = [_lookup(store, now[0] + 20) for _ in range(3)]
