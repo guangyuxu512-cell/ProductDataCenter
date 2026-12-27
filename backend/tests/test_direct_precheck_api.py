@@ -151,7 +151,8 @@ def test_workstation_claim_requires_explicit_cutover_and_current_authorized_inst
     assert client.post(path, headers=native_headers, json=terminal).status_code == 200
 
 
-def test_explicit_workstation_schema_isolated_from_shared_shop(tmp_path, monkeypatch):
+@pytest.mark.parametrize("also_default", [False, True])
+def test_explicit_workstation_schema_isolated_from_shared_shop(tmp_path, monkeypatch, also_default):
     from app.core.config import get_settings
     from app.core.security import access
     from app.modules.central.client import CentralApplicationClient
@@ -160,6 +161,7 @@ def test_explicit_workstation_schema_isolated_from_shared_shop(tmp_path, monkeyp
     key = uuid4().hex
     settings = Settings(_env_file=None, api_token=key, native_workstation_precheck_enabled=True,
                         direct_workstation_precheck_targeted_devices=str(device),
+                        direct_workstation_precheck_devices=str(device) if also_default else "",
                         direct_workstation_legacy_queue_drained=True, douyin_category_lookup_enabled=True,
                         sku_rule_precheck_enabled=True, category_cache_file=tmp_path / "cache.sqlite3")
     row = CentralPrecheckExecutorShop(device_id=device, local_shop_id="local", platform_shop_id="123",
@@ -175,7 +177,7 @@ def test_explicit_workstation_schema_isolated_from_shared_shop(tmp_path, monkeyp
     monkeypatch.setattr(CategoryCache, "reserve_douyin_sku", no_shared_update)
     monkeypatch.setattr(CategoryCache, "put_douyin_sku", no_shared_update)
     store = DirectTaskStore(settings.category_cache_file)
-    pending = store.enqueue(product_id="1", revision=1, operation="schema",
+    pending = store.enqueue(product_id="lookup:" + uuid4().hex, revision=1, operation="schema",
                             params={"category_id": "123", "title": "fixture"})
     queued = Event()
     original = DirectTaskStore.enqueue
@@ -196,6 +198,9 @@ def test_explicit_workstation_schema_isolated_from_shared_shop(tmp_path, monkeyp
         assert client.post(route, json=data).status_code == 401
         assert client.post(route.replace(str(device), str(uuid4())), headers=auth, json=data).status_code == 403
         assert client.post(route, headers=auth, json={**data, "shopId": str(uuid4())}).status_code == 403
+        if also_default:
+            ordinary = client.post(dispatch + "/claim", headers=headers).json()
+            assert ordinary["task_id"] == pending
         assert client.post(dispatch + "/claim", headers=headers).status_code == 204
         future = pool.submit(client.post, route, headers=auth, json=data)
         assert queued.wait(timeout=5)

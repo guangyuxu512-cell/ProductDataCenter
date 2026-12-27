@@ -238,7 +238,8 @@ class DirectTaskStore:
 
     def claim(self, *, device_id: str, credential_hash: str, shops: list[dict],
               executor_kind: str = "worker", instance_id: str | None = None,
-              generation: int | None = None, targeted_only: bool = False) -> dict | None:
+              generation: int | None = None, accept_default: bool = True,
+              accept_named: bool = False) -> dict | None:
         device_id = str(UUID(device_id))
         if executor_kind not in {"worker", "workstation"}:
             raise ValueError("invalid executor kind")
@@ -246,7 +247,7 @@ class DirectTaskStore:
             if not isinstance(instance_id, str) or type(generation) is not int or not 1 <= generation <= 9007199254740991:
                 raise ValueError("invalid workstation instance")
             instance_id = str(UUID(instance_id))
-        elif instance_id is not None or generation is not None or targeted_only:
+        elif instance_id is not None or generation is not None or accept_named:
             raise ValueError("invalid worker instance")
         if len(credential_hash) != 64 or any(c not in "0123456789abcdef" for c in credential_hash):
             raise ValueError("invalid credential digest")
@@ -269,8 +270,9 @@ class DirectTaskStore:
             if not candidates:
                 return None
             requested = sorted({str(shop["shop_id"]) for _, _, shop in candidates})
-            scope = device_id if targeted_only else None
-            choices = ([_queue_shop(shop, scope) for shop in requested] if scope else ["*", *requested])
+            choices = dict.fromkeys(["*", *requested]) if accept_default else {}
+            if accept_named:
+                choices.update({_queue_shop(shop, device_id): device_id for shop in requested})
             # Read the head of each authorized shop using the existing primary
             # key, then merge by queue time. A busy unscoped queue must not
             # starve explicitly selected shops (or vice versa).
@@ -285,6 +287,7 @@ class DirectTaskStore:
             rows.sort(key=lambda row: row[1])
             eligible = []
             for queue_shop, queue_key, raw in rows:
+                scope = choices[queue_shop]
                 task = json.loads(raw)
                 task_id = task["task_id"]
                 if task.get("expires_at") is not None and task["expires_at"] <= now:

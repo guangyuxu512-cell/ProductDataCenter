@@ -36,7 +36,7 @@ def test_targeted_workstation_and_default_device_same_shop(tmp_path):
     base = shop(windows, "same")
     def claim(device):
         return store.claim(device_id=device, credential_hash="a" * 64, shops=[dict(base, device_id=device)],
-                           targeted_only=device != windows, **executor("workstation"))
+                           accept_default=device == windows, accept_named=device != windows, **executor("workstation"))
     normal = enqueue(store, 1)
     clock[0] += 1
     by_shop = enqueue(store, 2, requested_shop=base["shop_id"])
@@ -73,11 +73,36 @@ def test_two_workstations_race_same_shop_never_take_each_others_jobs(tmp_path):
     directed = enqueue(store, 2, requested_shop=shared["shop_id"], requested_device=mac)
     def claim(device):
         task = store.claim(device_id=device, credential_hash="a" * 64, shops=[dict(shared, device_id=device)],
-                           targeted_only=device == mac, **executor("workstation"))
+                           accept_default=device != mac, accept_named=device == mac, **executor("workstation"))
         return (device, task["task_id"]) if task else None
     with ThreadPoolExecutor(max_workers=8) as pool:
         claims = list(filter(None, pool.map(claim, [windows, mac] * 8)))
     assert Counter(claims) == Counter([(windows, regular), (mac, directed)])
+
+
+def test_single_workstation_claims_both_queues_once_and_only_its_own_named_jobs(tmp_path):
+    store = DirectTaskStore(tmp_path / "combined.sqlite3")
+    mac, other = str(uuid4()), str(uuid4())
+    shared = shop(mac, "shared")
+    named = dict(requested_shop=shared["shop_id"])
+    foreign = enqueue(store, 1, **named, requested_device=other)
+    mine = enqueue(store, 2, **named, requested_device=mac)
+    normal = enqueue(store, 3)
+    specific = enqueue(store, 4, **named)
+
+    def claim(device):
+        task = store.claim(device_id=device, credential_hash="a" * 64, shops=[dict(shared, device_id=device)],
+                           accept_named=True, **executor("workstation"))
+        return task["task_id"] if task else None
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        claims = list(filter(None, pool.map(claim, [mac] * 12)))
+    assert Counter(claims) == Counter([mine, normal, specific])
+    # Finish the batch before checking the fourth job on this same shop.
+    for task_id in claims:
+        assert store.finish(task_id, device_id=mac, credential_hash="a" * 64, attempt=1,
+                            digest="b" * 64, apply_result=lambda _: True)
+    assert claim(other) == foreign
 
 
 def test_enqueue_is_revision_idempotent_and_rejects_credentials(tmp_path):

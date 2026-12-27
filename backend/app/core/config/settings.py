@@ -30,9 +30,8 @@ def workstation_device_ids(settings) -> set[UUID]:
 
 
 def targeted_device_ids(settings) -> set[UUID]:
-    # Existing dispatch takes precedence. Never move an active default device by adding a new scope.
-    return (_device_ids(getattr(settings, "direct_workstation_precheck_targeted_devices", ""))
-            - workstation_device_ids(settings))
+    # Being a default executor does not grant or revoke named lookup access.
+    return _device_ids(getattr(settings, "direct_workstation_precheck_targeted_devices", ""))
 
 
 class Settings(BaseSettings):
