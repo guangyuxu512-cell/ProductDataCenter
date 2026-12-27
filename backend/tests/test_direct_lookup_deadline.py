@@ -55,7 +55,7 @@ def test_offline_target_never_falls_back_or_runs_an_expired_lookup(memory_store)
                          params={"category_id": "123", "title": "fixture"}, expires_at=now[0] + 20, **scope)
     assert store.claim(device_id=win, credential_hash="a" * 64, shops=[dict(shared, device_id=win)]) is None
     now[0] += 21
-    assert store.claim(device_id=mac, credential_hash="a" * 64, shops=[shared], targeted_only=True,
+    assert store.claim(device_id=mac, credential_hash="a" * 64, shops=[shared], accept_default=False, accept_named=True,
                        executor_kind="workstation", instance_id=str(uuid4()), generation=2) is None
     assert root.execute("SELECT count(*) FROM category_cache WHERE kind=? AND cache_key=?",
                         (DONE, task)).fetchone()[0] == 1

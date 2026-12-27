@@ -85,10 +85,10 @@ def _claim(device: UUID, token: str, digest: str, *, executor_kind: str = "worke
         # leases and exact-byte receipts stay valid throughout the transition.
         try:
             switched = device in workstation_device_ids(settings)
-            targeted_only = not switched and device in targeted_device_ids(settings)
+            targeted = device in targeted_device_ids(settings)
         except ValueError:
             raise HTTPException(503, "设备预检配置无效") from None
-        if (switched or targeted_only) != (executor_kind == "workstation"):
+        if (switched or targeted) != (executor_kind == "workstation"):
             return None
         # Old tasks can still be in flight while a new image is rolled out.
         # Leave new product-owned jobs queued until those tasks are settled.
@@ -108,7 +108,7 @@ def _claim(device: UUID, token: str, digest: str, *, executor_kind: str = "worke
     _prune_if_due(store)
     for _ in range(10):
         assignment = ({"executor_kind": "workstation", "instance_id": str(instance_id), "generation": generation,
-                       "targeted_only": targeted_only}
+                       "accept_default": switched, "accept_named": targeted}
                       if executor_kind == "workstation" else {})
         task = store.claim(device_id=str(device), credential_hash=digest, shops=shops, **assignment)
         if task is None:
