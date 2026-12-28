@@ -3000,3 +3000,128 @@ def test_listing_closure_guarded_moves(engine, tmp_path):
 def test_listing_closure_committed_move_recovery(engine, tmp_path):
     from test_listing_closure_postgres import test_committed_move_is_confirmed_after_process_restart
     test_committed_move_is_confirmed_after_process_restart(engine, tmp_path)
+
+
+def test_shared_ledger_product_claim_handoff_and_retry(engine, tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import timedelta
+    from uuid import uuid4
+    from fastapi.testclient import TestClient
+    from app.core.security.access import require_api_access
+    from app.core.security.scoped_tokens import Principal
+    from app.main import create_application
+    from app.modules.ai_workflow import api, ledger, service
+    from app.modules.ai_workflow.store import WorkflowStore
+
+    settings = Settings(_env_file=None, enable_group_writes=True, enable_product_writes=True,
+                        ai_workflow_file=tmp_path / "test.sqlite3", ai_ledger_token_file=tmp_path / "test-key")
+    repo = ProductRepository(engine)
+    products = ProductService(repo, settings)
+    groups = [str(products.save_group(name + uuid4().hex[:8])["group"]["groupId"])
+              for name in ("自由建组", "待上架")]
+    product = repo.create_manual("商品任务模拟", group_id=groups[0])
+    store = WorkflowStore(settings.ai_workflow_file, reporting_enabled=True, ledger_source="pdc")
+    workflow = service.WorkflowService(engine, store)
+    perms = frozenset({"product.read", "product.update", "group.assign"})
+    actors = [Principal(str(i), perms, frozenset(groups)) for i in range(6)]
+    rule = dict(kind="pl_" + uuid4().hex, version=1, steps=["work", "verify"], outcomes=["verified"])
+    other = dict(rule, kind="pl_" + uuid4().hex)
+    path = "/api/v1/ai-workflow"
+    clock = service.now()
+    monkeypatch.setattr(service, "now", lambda: clock)
+    monkeypatch.setattr("app.core.security.access.get_settings", lambda: settings)
+    monkeypatch.setattr(api, "get_settings", lambda: settings)
+    monkeypatch.setattr(api, "_service", lambda: workflow)
+    def remote(config, method, url, **data):
+        assert config == settings
+        if url == "/types":
+            if method == "GET":
+                return {"items": [rule, other], "source": "pdc"}
+            assert data["json"]["actorRef"] == ledger.digest(principal.token_id)
+            return rule
+        assert url == "" and data["params"]["objectId"] == product
+        return {"items": [dict(origin="product-ai", source="pdc", objectId=product)]}
+
+    monkeypatch.setattr(ledger, "remote", remote)
+    def acquire(who):
+        try:
+            return workflow.claim(product, groups[0], str(uuid4()), who, rule=rule)
+        except service.WorkflowError as exc:
+            assert exc.status == 409
+    try:
+        with ThreadPoolExecutor(max_workers=len(actors)) as pool:
+            replies = list(pool.map(acquire, actors))
+        first, = filter(None, replies)
+        principal = actors[replies.index(first)]
+        app = create_application()
+        app.dependency_overrides[require_api_access] = lambda: principal
+        with TestClient(app) as c:
+            def post(endpoint, body, status=200):
+                r = c.post(path + "/" + endpoint, json=body)
+                assert r.status_code == status
+                return r.json()
+
+            definition = dict(label="改图", completion="核对保存的图片", eventId=uuid4().hex)
+            assert post("types", definition)["kind"] == rule["kind"]
+            post("types", dict(definition, actorRef="fake"), 422)
+            one = dict(productId=product, attemptId=first["attemptId"])
+            task = first["taskId"]
+            with engine.begin() as conn:
+                conn.execute(text("UPDATE products SET group_id=CAST(:g AS uuid) WHERE product_id=:p"),
+                             {"g": groups[1], "p": product})
+            owner = principal
+            principal = Principal(owner.token_id, perms, frozenset({groups[0]}))
+            post("heartbeat", one, 404)
+            assert c.get(path + "/ledger", params={"productId": product}).status_code == 404
+            post("claim", dict(one, kind=rule["kind"]), 404)
+            principal = owner
+            assert c.get(path + "/ledger", params={"productId": product}).json()["currentGroupId"] == groups[1]
+            # Same attempt after a lost reply does not require a live catalog.
+            monkeypatch.setattr(ledger, "remote", lambda *a, **kw: pytest.fail("unexpected call"))
+            assert post("claim", dict(one, groupId=groups[0], kind=rule["kind"]))["taskId"] == task
+            assert post("heartbeat", dict(one, step="verify"))["stageGroupId"] == groups[1]
+            post("heartbeat", dict(one, step="work"), 409)
+            post("result", dict(one, outcome="completed", expectedVersion="0"*64), 409)
+            paused = dict(one, outcome="paused", reason="连接超时", reasonCode="network")
+            assert post("result", paused)["taskId"] == post("result", paused)["taskId"] == task
+            post("result", dict(paused, reason="另一个结果"), 409)
+            two = dict(one, attemptId=str(uuid4()))
+            principal = actors[(actors.index(owner)+1) % len(actors)]
+            assert post("claim", dict(two, kind=rule["kind"]))["taskId"] == task
+            clock += service.LEASE + timedelta(seconds=1)
+            three = dict(two, attemptId=str(uuid4()))
+            assert post("claim", dict(three, kind=rule["kind"]))["taskId"] == task
+            post("result", dict(two, outcome="failed", reason="迟到"), 409)
+            completed = dict(three, outcome="completed", expectedVersion=first["version"])
+            post("result", dict(completed, decision="invalid"), 422)
+            assert post("result", completed)["taskId"] == post("result", completed)["taskId"] == task
+            monkeypatch.setattr(ledger, "remote", remote)
+            four = dict(three, attemptId=str(uuid4()))
+            post("claim", dict(four, kind=rule["kind"]), 409)
+            post("claim", dict(four, kind="listing"), 422)
+            task2 = post("claim", dict(four, kind=other["kind"]))["taskId"]
+            assert task2 != task
+            assert post("result", completed)["taskId"] == task
+            post("result", dict(four, outcome="failed", reason="素材不完整"))
+            rework = dict(productId=product, kind=rule["kind"], previousTaskId=task, attemptId=str(uuid4()))
+            task3 = post("claim", rework)["taskId"]
+            assert len({task, task2, task3}) == 3
+            result = dict(productId=product, attemptId=rework["attemptId"], expectedVersion=first["version"],
+                          outcome="completed", nextGroupId=groups[0])
+            assert post("result", result)["taskId"] == post("result", result)["taskId"] == task3
+            post("claim", dict(rework, attemptId=str(uuid4())), 409)
+            data = post("query", {"productIds": [product]})["items"][0]
+            assert data["stageGroupId"] == groups[0]
+            assert {t["taskId"] for t in data["ledgerTasks"]} == {task2, task3}
+        with store.transaction() as db:
+            rows = [json.loads(r[0])["event"] for r in db.execute(
+                "SELECT payload FROM workflow_reporting_outbox WHERE status='ledger' ORDER BY sequence")]
+            assert [e["sequence"] for e in rows if e["taskId"] == task] == [1,2,3,4,5,6]
+            assert len(rows) == 10
+            assert all("actor" not in e and "reasonText" not in e for e in rows)
+            assert db.execute("SELECT count(*) FROM workflow_reporting_outbox WHERE status='pending'").fetchone()[0]
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM products WHERE product_id=:p"), {"p": product})
+            conn.execute(text("DELETE FROM product_groups WHERE group_id::text=ANY(CAST(:ids AS text[]))"),
+                         {"ids": groups})

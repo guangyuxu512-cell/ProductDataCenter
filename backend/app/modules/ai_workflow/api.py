@@ -2,7 +2,7 @@
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
@@ -12,7 +12,9 @@ from app.core.database.session import get_database_engine
 from app.core.security.access import require_api_access, require_group_writes, require_permission, require_product_writes
 from app.core.security.scoped_tokens import Principal
 from app.modules.products.schemas import ProductIds
-from .service import WorkflowError, WorkflowService, _listing_group
+from ..listing_closure.store import ClosureError
+from . import ledger
+from .service import WorkflowError, WorkflowService, _actor, _listing_group
 from .group_status import GroupStatusService, validate_actor
 from .reporting import _safe_text
 from .store import WorkflowConfig, WorkflowConfigConflict, WorkflowStore, WorkflowStoreUnavailable
@@ -30,7 +32,25 @@ class Claim(BaseModel):
     attemptId: UUID
 
 
+Kind = Annotated[str, Field(pattern=r"^pl_[0-9a-f]{32}$")]
+
+
+class Start(Claim):
+    groupId: UUID | None = None
+    kind: Kind | None = None
+    previousTaskId: UUID | None = None
+
+
+class Progress(Claim):
+    groupId: UUID | None = None
+    step: str | None = None
+
+
 class Result(Claim):
+    groupId: UUID | None = None
+    decision: str | None = None
+    reasonCode: Literal["system", "network", "missing_data", "rule", "rejected", "verify", "expired",
+                        "unconfirmed", "conflict"] | None = None
     outcome: Literal["failed", "paused", "completed"]
     reason: str = Field(default="", max_length=1000)
     nextGroupId: UUID | None = None
@@ -63,7 +83,8 @@ class GroupStatus(BaseModel):
 
 def _store() -> WorkflowStore:
     settings = get_settings()
-    return WorkflowStore(settings.configured_ai_workflow(), reporting_enabled=settings.reporting_enabled)
+    return WorkflowStore(settings.configured_ai_workflow(), reporting_enabled=settings.reporting_enabled,
+                         ledger_source=settings.listing_ledger_source if settings.ai_ledger_token_file else None)
 
 
 def _service() -> WorkflowService:
@@ -86,6 +107,11 @@ def _call(fn, *args, **kwargs):
         return fn(*args, **kwargs)
     except WorkflowError as error:
         raise HTTPException(error.status, str(error)) from None
+    except ClosureError as error:
+        messages = {403: "商品库记账来源未授权", 409: "任务名称、版本或请求编号有冲突，请回读原记录",
+                    422: "请核对任务名称、步骤和完成标准"}
+        raise HTTPException(error.status if error.status in messages else 503,
+                            messages.get(error.status, "任务账本暂不可用，请按原编号核对")) from None
     except WorkflowConfigConflict:
         raise HTTPException(409, "规则已被其他操作修改，请刷新后重试") from None
     except WorkflowStoreUnavailable:
@@ -147,28 +173,117 @@ def read_group_status(principal: Actor, groupId: UUID, actorId: str = Query(min_
                  group_id=str(groupId), actor_id=actorId, principal=principal)
 
 
-@router.post("/claim", dependencies=[Depends(require_group_writes), Depends(require_product_writes)])
-def claim(body: Claim, principal: Actor):
+class Definition(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    eventId: UUID
+    label: str = Field(min_length=1, max_length=64)
+    completion: str = Field(min_length=1, max_length=500)
+    steps: list[str] = Field(default=["work", "verify"], min_length=1, max_length=32)
+    outcomes: list[str] = Field(default=["verified"], min_length=1, max_length=16)
+
+
+class EditDefinition(Definition):
+    expectedVersion: int = Field(strict=True, ge=1)
+
+
+def _catalog(principal, kind=None):
     _write_authority(principal)
-    return _call(_service().claim, body.productId, str(body.groupId) if body.groupId else None,
-                 str(body.attemptId), principal)
+    settings = get_settings()
+    result = _call(ledger.remote, settings, "GET", "/types", params={"kind": kind} if kind else {})
+    if result.get("source") != settings.listing_ledger_source:
+        raise HTTPException(503, "任务类型来源不一致")
+    return result
+
+
+@router.get("/types", dependencies=[Depends(require_permission("product.read"))])
+def types(principal: Actor, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return _catalog(principal)
+
+
+def _define(body, principal, kind=None):
+    _write_authority(principal)
+    data = dict(body.model_dump(mode="json"), actorRef=ledger.digest(_actor(principal)))
+    return _call(ledger.remote, get_settings(), "PUT" if kind else "POST",
+                 "/types/" + kind if kind else "/types", json=data)
+
+
+@router.post("/types", dependencies=[Depends(require_product_writes), Depends(require_permission("product.read"))])
+def define(body: Definition, principal: Actor):
+    return _define(body, principal)
+
+
+@router.put("/types/{kind}", dependencies=[Depends(require_product_writes), Depends(require_permission("product.read"))])
+def edit(kind: Kind, body: EditDefinition, principal: Actor):
+    return _define(body, principal, kind)
+
+
+@router.get("/ledger", dependencies=[Depends(require_permission("product.read"))])
+def ledger_read(principal: Actor, productId: str, response: Response, kind: Kind | None = None,
+                offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100)):
+    _write_authority(principal)
+    service = _service()
+    _call(service.location, productId, principal)
+    settings = get_settings()
+    response.headers["Cache-Control"] = "no-store"
+    params = dict(source=settings.listing_ledger_source, objectId=productId, offset=offset, limit=limit)
+    if kind:
+        params["kind"] = kind
+    result = _call(ledger.remote, settings, "GET", "", params=params)
+    if any(row.get("origin") != "product-ai" or row.get("source") != params["source"]
+           or row.get("objectId") != productId for row in result["items"]):
+        raise HTTPException(503, "账本回读来源不匹配")
+    return {**result, "currentGroupId": _call(service.location, productId, principal)}
+
+
+def _observed(request, body, result):
+    if result.get("taskId"):
+        request.state.log_context = dict(ledger_task_id=result["taskId"], attempt_id=str(body.attemptId),
+                                         object_type="product", object_id=body.productId)
+    return result
+
+
+@router.post("/claim", dependencies=[Depends(require_group_writes), Depends(require_product_writes)])
+def claim(body: Start, principal: Actor, request: Request):
+    _write_authority(principal)
+    service = _service()
+    rule = None
+    if body.kind:
+        if not principal.has("product.read"):
+            raise HTTPException(403, "需要读取商品权限")
+        # A reply can disappear during an outage. Do not refetch a definition for an open round.
+        if not service.store.ledger_source:
+            raise HTTPException(503, "商品库任务账本未启用")
+        held = _call(service.held, body.productId, body.kind, principal)
+        if held:
+            rule = dict(kind=body.kind, pinnedTaskId=held["taskId"])
+        else:
+            rule = next((r for r in _catalog(principal, body.kind)["items"] if r["kind"] == body.kind), None)
+        if not rule:
+            raise HTTPException(404, "请核对商品库任务类型")
+    elif body.previousTaskId or "groupId" not in body.model_fields_set:
+        raise HTTPException(422, "请选择任务类型或按原协议传入分组")
+    return _observed(request, body, _call(service.claim, body.productId, str(body.groupId) if body.groupId else None,
+                     str(body.attemptId), principal, rule=rule, previous=str(body.previousTaskId) if body.previousTaskId else None,
+                     check_group=not body.kind))
 
 
 @router.post("/heartbeat", dependencies=[Depends(require_group_writes), Depends(require_product_writes)])
-def heartbeat(body: Claim, principal: Actor):
+def heartbeat(body: Progress, principal: Actor, request: Request):
     _write_authority(principal)
-    return _call(_service().heartbeat, body.productId, str(body.attemptId), principal)
+    return _observed(request, body, _call(_service().heartbeat, body.productId, str(body.attemptId), principal, body.step))
 
 
 @router.post("/result", dependencies=[Depends(require_group_writes), Depends(require_product_writes)])
-def result(body: Result, principal: Actor):
+def result(body: Result, principal: Actor, request: Request):
     _write_authority(principal)
     if body.outcome != "completed" and body.nextGroupId is not None:
         raise HTTPException(422, "只有处理完成时可以选择下一分组")
     if body.outcome == "completed" and body.expectedVersion is None:
         raise HTTPException(422, "确认完成时请提供保存后的商品版本")
-    return _call(_service().finish, body.productId, str(body.attemptId), body.outcome, body.reason,
-                 str(body.nextGroupId) if body.nextGroupId else None, principal, body.expectedVersion)
+    return _observed(request, body, _call(_service().finish, body.productId, str(body.attemptId), body.outcome, body.reason,
+                     str(body.nextGroupId) if body.nextGroupId else None, principal, body.expectedVersion,
+                     body.decision, body.reasonCode))
 
 
 @router.post("/resume", dependencies=[Depends(require_group_writes), Depends(require_product_writes)])

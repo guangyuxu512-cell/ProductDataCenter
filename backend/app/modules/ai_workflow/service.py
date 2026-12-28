@@ -10,6 +10,7 @@ from sqlalchemy import text
 
 from app.core.security.scoped_tokens import Principal
 from app.modules.products.queries import group_scope_sql
+from . import ledger
 from .store import WorkflowStore
 from .reporting import ensure_task, move_context, result_event, routing_event, work_event
 
@@ -55,12 +56,13 @@ def _owner(state: dict, principal: Principal) -> None:
         raise WorkflowError(403, "该处理任务由其他 Token 领取")
 
 
-def _new_state(product: dict, history: list | None = None) -> dict:
+def _new_state(product: dict, history: list | None = None, heads=None) -> dict:
     return {"productId": product["product_id"], "stageGroupId": product["group_id"],
             "stageGroupName": product["group_name"] or "未分组", "status": "pending",
             "failureCount": 0, "failureReason": "", "lastFailureAt": None,
             "attemptId": None, "actor": None, "leaseUntil": None, "pendingMove": None,
-            "manualGroupId": None, "history": history or [], "updatedAt": timestamp()}
+            "manualGroupId": None, "history": history or [], "updatedAt": timestamp(),
+            **({"ledgerHeads": heads} if heads else {})}
 
 
 def _event(state: dict, kind: str, attempt_id: str | None, reason: str = "") -> None:
@@ -75,7 +77,17 @@ def public_state(state: dict) -> dict:
     result["routingError"] = state.get("routingError") or None
     result["history"] = [{k: v for k, v in item.items() if k not in {"actor", "attemptId"}}
                          for item in state.get("history", [])]
+    if state.get("ledgerHeads"):
+        result.update(ledger.fields(state))
+        result["ledgerTasks"] = [{k: v[k] for k in ("kind", "taskId", "state", "step", "sequence", "ruleVersion")}
+                                 for v in state["ledgerHeads"].values()]
     return result
+
+
+def _follow(state, product):
+    """An explicitly typed task belongs to the product, even when its location changes."""
+    if ledger.head(state) and state["status"] in ("running", "paused"):
+        state.update(stageGroupId=product["group_id"], stageGroupName=product["group_name"] or "未分组")
 
 
 class WorkflowService:
@@ -140,6 +152,7 @@ class WorkflowService:
                     state["status"] = "excluded"
                 elif manual is not None and product["group_id"] == manual:
                     state["status"] = "untracked"
+            _follow(state, product)
             move = state.get("pendingMove") or {}
             if state.get("status") == "routing":
                 valid_groups = {move.get("sourceGroupId"), move.get("targetGroupId")}
@@ -151,7 +164,7 @@ class WorkflowService:
                 valid_groups = {state.get("stageGroupId")}
             if product["group_id"] not in valid_groups:
                 has_stage_record = False
-                projected = _new_state(product, state.get("history", []))
+                projected = _new_state(product, state.get("history", []), state.get("ledgerHeads"))
                 projected["updatedAt"] = state.get("updatedAt")
                 if is_excluded:
                     projected["status"] = "excluded"
@@ -163,17 +176,38 @@ class WorkflowService:
                 # A completed handoff may have persisted an empty pending state
                 # in a listing group. It is not available to claim there.
                 state = {**state, "status": "excluded"}
-            result.append({**public_state(state), "participation": "excluded" if is_excluded else "active",
+            typed = {}
+            if self.store.ledger_source:
+                disabled = product["group_id"] in excluded or manual is not None and product["group_id"] == manual
+                typed["ledgerParticipation"] = "excluded" if disabled else "active"
+            result.append({**public_state(state), **typed, "participation": "excluded" if is_excluded else "active",
                            "hasStageRecord": has_stage_record, "maxFailures": config.maxFailures,
                            "autoRoutingEnabled": config.enabled})
         return result
 
-    def claim(self, product_id: str, expected_group: str | None, attempt_id: str, principal: Principal) -> dict:
+    def location(self, product_id, principal):
+        scope, params = group_scope_sql(principal.groups, "p")
+        with self.engine.connect() as conn:
+            row = conn.execute(text("SELECT p.group_id::text FROM products p WHERE p.product_id=:id" + scope),
+                               {"id": product_id, **params}).first()
+        if row is None:
+            raise WorkflowError(404, "商品不存在或无权访问")
+        return row[0]
+
+    def held(self, product_id, kind, principal):
+        self.location(product_id, principal)
+        state = self.store.read([product_id]).get(product_id, {})
+        held = state.get("ledgerHeads", {}).get(kind)
+        if held and held["state"] in ("running", "retry") and held["source"] == self.store.ledger_source:
+            return held
+
+    def claim(self, product_id: str, expected_group: str | None, attempt_id: str, principal: Principal, *,
+              rule: dict | None = None, previous: str | None = None, check_group: bool = True) -> dict:
         with self.engine.begin() as conn:
             product = self._product(conn, product_id, principal)
             if not product:
                 raise WorkflowError(404, "商品不存在或无权访问")
-            if product["group_id"] != expected_group:
+            if check_group and product["group_id"] != expected_group:
                 raise WorkflowError(409, "商品分组已变化，请重新读取")
             if product["package"] is None:
                 raise WorkflowError(409, "商品缺少数据包，无法开始处理")
@@ -184,7 +218,7 @@ class WorkflowService:
                 excluded = {str(x) for x in config.excludedGroupIds}
                 if product["group_id"] == manual and manual is not None:
                     raise WorkflowError(409, "待人工处理商品请先由人工恢复")
-                if product["group_id"] in excluded or _listing_group(product["group_name"]):
+                if product["group_id"] in excluded or (not rule and _listing_group(product["group_name"])):
                     raise WorkflowError(409, "此分组不属于前置 AI 处理流程")
                 if config.enabled:
                     _group_allowed(principal, manual)
@@ -192,8 +226,11 @@ class WorkflowService:
                 state = self.store.get_locked(db, product_id)
                 if state and state.get("status") == "routing":
                     raise WorkflowError(409, "商品正在转组，请稍后重试")
+                if state:
+                    _follow(state, product)
                 if not state or state.get("stageGroupId") != product["group_id"]:
-                    state = _new_state(product, state.get("history", []) if state else None)
+                    state = _new_state(product, state.get("history", []) if state else None,
+                                       state.get("ledgerHeads") if state else None)
                 if state.get("status") == "manual":
                     raise WorkflowError(409, "商品待人工处理，请先恢复")
                 if state.get("status") == "running":
@@ -201,6 +238,10 @@ class WorkflowService:
                     if expiry > now():
                         if state.get("attemptId") == attempt_id:
                             _owner(state, principal)
+                            item = ledger.head(state)
+                            if (rule or {}).get("kind") != state.get("ledgerKind") or (
+                                    item and item.get("claimPreviousId") != previous):
+                                raise WorkflowError(409, "相同领取编号的任务内容不一致")
                             return {**public_state(state), "attemptId": attempt_id, "version": version}
                         raise WorkflowError(409, "商品正在由其他处理任务使用")
                     if state.get("attemptId") == attempt_id:
@@ -208,16 +249,27 @@ class WorkflowService:
                     if self.store.reporting_enabled or state.get("reportTaskId"):
                         self.store.enqueue_locked(db, work_event(state, product, state["attemptId"], "waiting"), force=True)
                     _event(state, "expired", state.get("attemptId"), "处理任务超时，未计为商品失败")
-                if state.get("status") == "completed":
+                if not rule and state.get("status") == "completed":
                     raise WorkflowError(409, "本环节已完成，请先移动到下一环节")
-                if any(event.get("attemptId") == attempt_id and event.get("type") in {"failed", "paused", "completed"}
+                if any(event.get("attemptId") == attempt_id and event.get("type") in {"failed", "paused", "completed", "expired"}
                        for event in state.get("history", [])):
                     raise WorkflowError(409, "此处理任务已经结束，请使用新的任务编号")
+                if rule:
+                    if not self.store.ledger_source:
+                        raise WorkflowError(503, "商品库任务账本未启用")
+                    if state.get("ledgerKind") != rule["kind"]:
+                        state.update(failureCount=0, failureReason="", lastFailureAt=None)
+                    ledger.start(state, rule, self.store.ledger_source, previous, attempt_id)
+                else:
+                    state.pop("ledgerKind", None)
                 state.update(status="running", attemptId=attempt_id, actor=_actor(principal),
                              leaseUntil=(now() + LEASE).isoformat(timespec="seconds"), updatedAt=timestamp())
-                # A task identifies one product attempt, not the entire group.
+                ledger.observe(db, state, "running")
+                # A report is still per attempt, never per group.
                 if self.store.reporting_enabled:
-                    state.update(reportTaskId=str(uuid4()), reportStateSequence=0)
+                    item = ledger.head(state)
+                    state.update(reportTaskId=item["taskId"] if item and item["sequence"] == 1 else str(uuid4()),
+                                 reportStateSequence=0)
                     self.store.enqueue_locked(db, work_event(state, product, attempt_id, "working"))
                 else:
                     state.pop("reportTaskId", None)
@@ -226,7 +278,7 @@ class WorkflowService:
                 self.store.put_locked(db, state)
         return {**public_state(state), "attemptId": attempt_id, "version": version}
 
-    def heartbeat(self, product_id: str, attempt_id: str, principal: Principal) -> dict:
+    def heartbeat(self, product_id: str, attempt_id: str, principal: Principal, step: str | None = None) -> dict:
         with self.engine.begin() as conn:
             product = self._product(conn, product_id, principal)
             if not product:
@@ -234,9 +286,14 @@ class WorkflowService:
             with self.store.transaction() as db:
                 state = self.store.get_locked(db, product_id)
                 self._check_running(state, product, attempt_id, principal)
+                item = ledger.head(state)
+                if step is not None and not item:
+                    raise WorkflowError(422, "仅已指定类型的任务可上报步骤")
                 previous_lease = state.get("leaseUntil")
                 state["leaseUntil"] = (now() + LEASE).isoformat(timespec="seconds")
                 state["updatedAt"] = timestamp()
+                if item and (state["leaseUntil"] != previous_lease or step and item["step"] != step):
+                    ledger.observe(db, state, "running", step=step)
                 if (self.store.reporting_enabled or state.get("reportTaskId")) and state["leaseUntil"] != previous_lease:
                     self.store.enqueue_locked(db, work_event(state, product, attempt_id, "working"), force=True)
                 self.store.put_locked(db, state)
@@ -247,14 +304,21 @@ class WorkflowService:
         if not state or state.get("status") != "running" or state.get("attemptId") != attempt_id:
             raise WorkflowError(409, "处理任务已结束或已被替换")
         _owner(state, principal)
+        if ledger.head(state) and not principal.has("product.read"):
+            raise WorkflowError(403, "需要读取商品权限")
+        _follow(state, product)
         if state.get("stageGroupId") != product["group_id"]:
             raise WorkflowError(409, "商品分组已变化，请重新读取")
         if datetime.fromisoformat(state["leaseUntil"]) <= now():
             raise WorkflowError(409, "处理任务已过期，请重新领取")
 
     def finish(self, product_id: str, attempt_id: str, outcome: str, reason: str,
-               next_group: str | None, principal: Principal, expected_version: str | None = None) -> dict:
+               next_group: str | None, principal: Principal, expected_version: str | None = None,
+               decision: str | None = None, reason_code: str | None = None) -> dict:
         move = False
+        receipt = {}
+        signature = ledger.digest([product_id, attempt_id, outcome, reason, next_group, expected_version,
+                                   decision, reason_code])
         with self.engine.begin() as conn:
             product = self._product(conn, product_id, principal)
             if not product:
@@ -269,7 +333,13 @@ class WorkflowService:
                         raise WorkflowError(403, "该处理任务由其他 Token 领取")
                     if duplicate["type"] != outcome:
                         raise WorkflowError(409, "该处理任务已经以其他结果结束")
-                    move = state.get("status") == "routing"
+                    if duplicate.get("ledger"):
+                        if not principal.has("product.read"):
+                            raise WorkflowError(403, "需要读取商品权限")
+                        if duplicate["ledger"]["evidence"] != signature:
+                            raise WorkflowError(409, "同一次处理已经收到不同的结果")
+                        receipt = duplicate["ledger"]["receipt"]
+                    move = state.get("status") == "routing" and duplicate is state["history"][-1]
                 else:
                     self._check_running(state, product, attempt_id, principal)
                     report_attempt = self.store.reporting_enabled or bool(state.get("reportTaskId"))
@@ -282,8 +352,21 @@ class WorkflowService:
                     reason = clean_reason(reason)
                     if outcome in {"failed", "paused"} and not reason:
                         raise WorkflowError(422, "请填写失败原因")
+                    item = ledger.head(state)
+                    if (decision or reason_code) and not item:
+                        raise WorkflowError(422, "未指定任务类型")
+                    if reason_code and outcome == "completed":
+                        raise WorkflowError(422, "完成不能带失败原因分类")
+                    state["updatedAt"] = timestamp()
+                    if item:
+                        stage = "retry" if outcome == "paused" else outcome
+                        category = reason_code or {"paused": "system", "failed": "missing_data"}.get(outcome)
+                        ledger.observe(db, state, stage, outcome=decision, reason=category, evidence=signature)
+                        receipt = ledger.fields(state)
                     _event(state, outcome, attempt_id, reason)
-                    state.update(attemptId=None, leaseUntil=None, updatedAt=timestamp())
+                    if receipt:
+                        state["history"][-1]["ledger"] = dict(evidence=signature, receipt=receipt)
+                    state.update(attemptId=None, leaseUntil=None)
                     if outcome == "paused":
                         state.update(status="paused", failureReason=reason)
                     elif outcome == "failed":
@@ -319,7 +402,7 @@ class WorkflowService:
         if move:
             self.reconcile(product_id)
             state = self.store.read([product_id]).get(product_id, state)
-        return public_state(state)
+        return {**public_state(state), **receipt}
 
     def resume(self, product_id: str, destination: str, principal: Principal) -> dict:
         with self.engine.begin() as conn:
@@ -374,7 +457,7 @@ class WorkflowService:
                         state.update(status="manual", manualGroupId=product["group_id"], pendingMove=None,
                                      routingError=None, updatedAt=timestamp())
                     else:
-                        state = _new_state(product, state.get("history", []))
+                        state = _new_state(product, state.get("history", []), state.get("ledgerHeads"))
                     moved = True
                 elif product["group_id"] != move.get("sourceGroupId"):
                     state.update(status="conflict", conflictGroupId=product["group_id"],

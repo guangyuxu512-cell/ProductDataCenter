@@ -31,6 +31,7 @@ async def lifespan(app: FastAPI):
     runner = None
     workflow_recovery = None
     workflow_reporting = None
+    workflow_ledger = None
     workflow_snapshot = None
     listing_consumer = None
     if settings.reporting_enabled is None:
@@ -50,6 +51,12 @@ async def lifespan(app: FastAPI):
         workflow_recovery = WorkflowRecovery(WorkflowService(get_database_engine(), WorkflowStore(
             settings.configured_ai_workflow(), reporting_enabled=settings.reporting_enabled)))
         workflow_recovery.start()
+    if settings.ai_ledger_token_file and settings.configured_ai_workflow():
+        from app.modules.ai_workflow.ledger import LedgerDispatcher
+        from app.modules.ai_workflow.store import WorkflowStore
+        workflow_ledger = LedgerDispatcher(WorkflowStore(settings.configured_ai_workflow(),
+                                            ledger_source=settings.listing_ledger_source), settings)
+        workflow_ledger.start()
     if settings.reporting_enabled and settings.configured_ai_workflow():
         from app.modules.ai_workflow.reporting import ReportingDispatcher
         from app.modules.ai_workflow.store import WorkflowStore
@@ -79,6 +86,8 @@ async def lifespan(app: FastAPI):
             workflow_recovery.stop()
         if workflow_snapshot:
             workflow_snapshot.stop()
+        if workflow_ledger:
+            workflow_ledger.stop()
         if workflow_reporting:
             workflow_reporting.stop()
         if listing_consumer:
