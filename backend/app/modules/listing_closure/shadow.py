@@ -3,7 +3,6 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import logging
-from pathlib import Path
 from threading import Thread
 from time import monotonic
 from uuid import UUID
@@ -113,28 +112,10 @@ class ListingShadow:
         return True
 
     def _request(self):
+        from ..ledger_client import ledger_request
         settings = self.consumer.settings
-        base = _https_base(settings.listing_ledger_base_url, allow_path=True)
-        path = Path(settings.listing_ledger_token_file)
-        if path.is_symlink() or not path.is_file() or path.stat().st_size > 2048:
-            raise ClosureError(503, "账本授权不可用")
-        credential = path.read_text(encoding="utf-8").strip()
-        if not credential or not credential.isascii() or not credential.isprintable() or " " in credential:
-            raise ClosureError(503, "账本授权不可用")
-
-        def request(method, suffix, **kwargs):
-            with self.consumer.client.stream(method, base+"/api/v1/task-ledger"+suffix,
-                    headers={"Authorization":"Bearer "+credential}, **kwargs) as response:
-                if response.status_code != 200:
-                    raise ClosureError(response.status_code, "账本暂未确认")
-                body = bytearray()
-                for chunk in response.iter_bytes():
-                    body.extend(chunk)
-                    if len(body) > (2*1024*1024 if self.receipt_mode else 128*1024):
-                        raise ClosureError(502, "账本响应异常")
-                return json.loads(body)
-
-        return request
+        return ledger_request(self.consumer.client, settings, settings.listing_ledger_token_file,
+                              2*1024*1024 if self.receipt_mode else 128*1024)
 
     def _planned(self, prefix, authority, library):
         settings = self.consumer.settings

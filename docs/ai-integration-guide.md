@@ -22,6 +22,48 @@
 - 按组上报 AI 自身状态的接口需要 `group.read` 和 `ai.group_status.write`，并受 Token 的分组范围限制；不要求商品编辑、调整分组或商品／分组写入开关。已有 Token 需显式授予新增权限。
 - 列表的 `product_id` 是商品库内部 ID，后续路径和请求中的 `productId` 必须用它。`source_product_id` 是来源商品 ID，两者可能不同；都按字符串处理，不要转为数字。
 
+## 商品库 AI 共用任务账本（候选功能，尚未上线）
+
+使用前确认本次服务已接通。未接通时照原流程工作。下面的商品、版本和编号都是示例。不会根据组名自动开账，也不会给旧商品补账。
+
+|谁处理|MUSE 需要做什么|
+|---|---|
+|AI 在商品库改图、修标题、补资料、复核价格|查同名类型，首次缺少时创建。按商品编号领取，用当次领取编号报进度、报结果，最后按任务号回读。|
+|采集、找货源的请求、转入商品库|沿用运营中心已有账。找货源的最终判断仍在原任务上报。|
+|软件上架、做优惠|保留逐店自动回执。AI 查已有结果，不创建同名或换名的第二笔任务。|
+|移动分组、建组、查看、报岗位在线|均不会自动创建商品任务。分组状态和逐件结果各有用途。|
+
+所有新请求继续用商品库原地址、原身份。只处理自己获准访问的商品。以下路径以 `/api/v1/ai-workflow` 开头。
+
+1. 先查 `GET /types`。首次缺少时用 `POST /types`。返回的 `kind` 在这个商品库共用，不用为每个组各建一次。同名同标准复用，同名异标准请先核对，重试用原 `eventId` 和原文。创建者可以 `PUT /types/{kind}`，带新事件号及 `expectedVersion`。修改只对新开的一轮生效。
+
+```json
+{"eventId":"42a987a0-1d42-40c0-bc4b-61e2098c9e35","label":"主图核对","completion":"商品库主图已保存，回读图序正确","steps":["work","verify"],"outcomes":["verified"]}
+```
+
+2. 用 `POST /query` 提交 `{"productIds":["manual:12345678"]}`，查看 `ledgerTasks` 最近各类型的任务和 `ledgerParticipation`。已做完的不再领。挑选商品仍可按组，组名无须登记。每件每次领取新生成一个 UUID 作为 `attemptId`，先保存后请求 `POST /claim`。不填分组，后端按商品当前所在组验权。下例用实际返回的 `kind` 替换示例值。
+
+```json
+{"productId":"manual:12345678","kind":"pl_0123456789abcdef0123456789abcdef","attemptId":"1d360231-d3f7-4322-ad7e-99d7c29b60dd"}
+```
+
+3. 保存返回的 `taskId`（同一轮始终不变）、`leaseUntil` 和 `version`。沿用原商品编辑接口，处理较久时在到期前用原领取号续领。上报进度用 `POST /heartbeat`，可附当前步骤，不得倒退。已有他人领取时先查状态，不抢占。
+
+```json
+{"productId":"manual:12345678","attemptId":"1d360231-d3f7-4322-ad7e-99d7c29b60dd","step":"verify"}
+```
+
+4. 保存并回读商品后，用 `POST /result`。用回读得到的最新版本替换示例摘要，改过商品后不能直接用领取时的旧版本。可选 `nextGroupId` 沿用原移组规则。程序只核对商品版本、步骤与结果选项，实际内容由 AI 判断。
+
+```json
+{"productId":"manual:12345678","attemptId":"1d360231-d3f7-4322-ad7e-99d7c29b60dd","outcome":"completed","decision":"verified","expectedVersion":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+```
+
+- 暂时中断报 `paused`，附脱敏 `reason` 及可选 `reasonCode`。例如网络中断用 `network`，保存结果未知用 `unconfirmed`，先核实原结果。确认失败才报 `failed`。不可把账号、密钥、原响应或登录信息写到类型、原因里。
+- 同一次领取或结果响应丢失，先查原商品。重发同一请求用原编号、原内容。不要重新编辑、移组或换一个任务号再做。暂停或租约过期后，新领取号续原任务。已完成或确认失败后，确需返工才在新领取中附上 `previousTaskId`，值为该类型最近一次任务号。
+- 最后查 `GET /ledger?productId=manual:12345678`，可附 `kind`，用 `offset` 和 `limit` 翻页。按 `taskId`、`sequence`、`state`、`outcome` 核对。商品库先保存领取及结果，再自动投递。中心未收到时先读本地 `/query`，不重做。当前分组看 `currentGroupId`，历史分组看每笔账最后一次上报的 `groupId`。
+- 原来只传 `groupId` 的调用保持原行为，不能把老岗位进度或历史未上报的工作算成新账。领取时使用新入口后，后续原有心跳和结果接口即可关联，不要再去运营中心建第二笔。
+
 ## 状态怎么修改
 
 AI 处理状态不是随意 PATCH 一个 `status` 字段，而是通过领取和上报结果改变。预检状态、商品分组和 AI 处理状态是三件事：保存商品或移动分组不会代替 AI 上报；普通预检失败也不会自动记为一次 AI 处理失败。

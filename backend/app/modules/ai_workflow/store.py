@@ -46,9 +46,10 @@ class WorkflowConfigConflict(Exception):
 
 
 class WorkflowStore:
-    def __init__(self, path: Path | None, *, reporting_enabled: bool = False):
+    def __init__(self, path: Path | None, *, reporting_enabled: bool = False, ledger_source: str | None = None):
         self.path = Path(path) if path else None
         self.reporting_enabled = reporting_enabled
+        self.ledger_source = ledger_source
 
     def _open(self, create: bool):
         if self.path is None or self.path.is_symlink():
@@ -75,7 +76,7 @@ class WorkflowStore:
                            "status TEXT NOT NULL, payload TEXT NOT NULL, updated_at TEXT NOT NULL)")
                 db.execute("CREATE INDEX IF NOT EXISTS workflow_pending_moves ON workflow_state(status) "
                            "WHERE status='routing'")
-                if self.reporting_enabled:
+                if self.reporting_enabled or self.ledger_source:
                     db.execute("CREATE TABLE IF NOT EXISTS workflow_reporting_outbox ("
                                "sequence INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, "
                                "payload TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', "
@@ -83,6 +84,7 @@ class WorkflowStore:
                                "lease_id TEXT, lease_until REAL, last_error TEXT, accepted_at TEXT)")
                     db.execute("CREATE INDEX IF NOT EXISTS workflow_reporting_order "
                                "ON workflow_reporting_outbox(status,sequence)")
+                if self.reporting_enabled:
                     db.execute("CREATE TABLE IF NOT EXISTS workflow_reporting_snapshot_meta ("
                                "collection TEXT PRIMARY KEY, sequence INTEGER NOT NULL, last_sample_at REAL NOT NULL, "
                                "blocked_reason TEXT)")

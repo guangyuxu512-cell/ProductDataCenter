@@ -72,6 +72,8 @@ class Settings(BaseSettings):
     listing_closure_reader_token_file: Path | None = Field(default=None, repr=False)
     # Product AI handoffs are service-owned metadata, never part of UU packages.
     ai_workflow_file: Path | None = None
+    # Separate service identity. Do not reuse or expand the listing writer.
+    ai_ledger_token_file: Path | None = Field(default=None, repr=False)
     # Reporting is opt-in and independent of product/RPA credentials.
     reporting_enabled: bool | None = False
     reporting_base_url: str | None = Field(default=None, repr=False)
