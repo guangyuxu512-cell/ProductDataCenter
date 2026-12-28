@@ -868,6 +868,50 @@ def test_manual_product_can_be_edited_and_read_by_rpa(engine, tmp_path):
             conn.execute(text("DELETE FROM products WHERE product_id=:id"), {"id": product_id})
 
 
+def test_video_filter_on_intake_legacy_read_and_edit(engine):
+    from app.modules.products.errors import ProductRequestError
+    from app.modules.products.schemas import ProductEdit
+
+    repo = ProductRepository(engine)
+    video = "https://v3-dy-o.zjcdn.com/v?mime_type=video_mp4"
+    photos = ["https://example.invalid/a", "https://example.invalid/b.jpg"]
+    edit = ProductEdit(expectedVersion="0" * 64, mainImages=[video, *photos], detailImages=[photos[1]])
+    pid = repo.create_manual("主图过滤", edit=edit)
+    try:
+        def main():
+            return json.loads(repo.export_rows([pid])[0]["uu_text"])["goodsInfo"]["goodsImageList"]
+
+        def check_reads(expected):
+            item = repo.list(parse_product_list_options({"productId": pid}))["items"][0]
+            detail = repo.detail(pid)
+            for product in (item, detail["product"]):
+                assert product["main_image_url"] == expected[0] and product["main_image_count"] == 2
+            assert [i["source_url"] for i in detail["images"] if i["image_type"] == "main"] == expected
+            assert [i["source_url"] for i in detail["images"] if i["image_type"] == "detail"] == [photos[1]]
+
+        assert main() == photos
+        check_reads(photos)
+        with engine.begin() as conn:
+            conn.execute(text("""INSERT INTO product_images(product_id,image_type,sort_order,rel_path,source_url)
+                VALUES (:id,'main',2,'',:url)"""), {"id": pid, "url": photos[0]})
+            conn.execute(text("""UPDATE product_images SET source_url=:url
+                WHERE product_id=:id AND image_type='main' AND sort_order=0"""), {"id": pid, "url": video})
+            conn.execute(text("""UPDATE products SET main_image_count=3,
+                uu_json=jsonb_set(uu_json,'{goodsInfo,goodsImageList}',CAST(:images AS jsonb))
+                WHERE product_id=:id"""), {"id": pid, "images": json.dumps([video, *reversed(photos)])})
+        check_reads(photos[::-1])
+        version = repo.edit_snapshot(pid)["version"]
+        with pytest.raises(ProductRequestError, match="全部是视频"):
+            repo.save_edit(pid, ProductEdit(expectedVersion=version, mainImages=[video]))
+        assert main() == [video, *reversed(photos)]
+        repo.save_edit(pid, ProductEdit(expectedVersion=version, mainImages=[photos[0], video, photos[1]]))
+        assert main() == photos
+        check_reads(photos)
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM products WHERE product_id=:id"), {"id": pid})
+
+
 def _workflow_reporting_events(store):
     db = store._open(False)
     try:

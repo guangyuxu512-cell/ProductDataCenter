@@ -15,8 +15,14 @@ from .queries import ProductListOptions, build_product_list_queries, group_scope
 from .pdd_categories import source_category_path
 from .source_attributes import source_attributes
 from .manual import manual_package
+from .main_images import is_video, main_images
 from .editing import _sku_key, _validate_pdd_spec_images, apply_edit, move_spec_image_group
 from .errors import ProductEditConflict, ProductNotFound, ProductRequestError, ProductSourceConflict
+
+
+def _set_cover(product: dict, urls: list) -> None:
+    product["main_image_url"] = next((url for url in urls if url), None)
+    product["main_image_count"] = len(urls)
 
 
 def _source_identity_conflict(error: IntegrityError) -> bool:
@@ -273,6 +279,16 @@ class ProductRepository:
         ) as conn, conn.begin():
             items = conn.exec_driver_sql(*listing.dbapi()).mappings().all()
             total = conn.exec_driver_sql(*count.dbapi()).scalar_one() if count else None
+            # Legacy collectors may write directly into the shared database.
+            # Keep the indexed page query and resolve affected covers in one batch.
+            affected = [item["product_id"] for item in items if is_video(item["main_image_url"])]
+            covers = {pid: [] for pid in affected}
+            if affected:
+                for pid, url in conn.execute(text("""SELECT product_id, source_url FROM product_images
+                        WHERE product_id=ANY(CAST(:ids AS text[])) AND image_type='main'
+                        ORDER BY product_id, sort_order"""), {"ids": affected}):
+                    if not is_video(url):
+                        covers[pid].append(url)
             # Only inspect packages belonging to this already filtered page. Keep
             # the source category separate from the confirmed Douyin target.
             target_ids = [item["product_id"] for item in items
@@ -299,6 +315,8 @@ class ProductRepository:
             result = []
             for item in items:
                 product = self._display_source_category(item)
+                if item["product_id"] in covers:
+                    _set_cover(product, covers[item["product_id"]])
                 self._use_sku_prices_when_missing(product, prices.get(item["product_id"]))
                 product["target_category_path"] = targets.get(item["product_id"], "")
                 result.append(product)
@@ -372,6 +390,11 @@ class ProductRepository:
             self._use_sku_prices_when_missing(product, (min(prices), max(prices)) if prices else None)
             images = conn.execute(text("""SELECT image_type, sort_order, rel_path, source_url
                 FROM product_images WHERE product_id=:id ORDER BY image_type, sort_order"""), {"id": product_id}).mappings().all()
+            visible = [row for row in images if row["image_type"] != "main" or not is_video(row["source_url"])]
+            if len(visible) != len(images):
+                urls = [row["source_url"] for row in visible if row["image_type"] == "main"]
+                _set_cover(product, urls)
+                images = visible
             product["target_category_path"] = " → ".join(part["name"] for part in target_category)
             selected_category = source_category_id if product["source_platform"] == "douyin" else target_category[-1]["id"] if target_category else None
             return {"product": product, "skus": skus, "images": images,
@@ -534,6 +557,11 @@ class ProductRepository:
                 "specGroups": spec_groups, "specImagesEditable": spec_images_editable, "skus": sku_rows}
 
     def save_edit(self, product_id: str, edit, conn: Connection | None = None, mark_modified: bool = True, allowed_groups=None) -> dict:
+        if edit.mainImages:
+            images = main_images(edit.mainImages)
+            if not images and mark_modified:
+                raise ProductRequestError("提交的主图全部是视频，请提供商品图片")
+            edit = edit.model_copy(update={"mainImages": images})
         with (nullcontext(conn) if conn is not None else self.engine.begin()) as conn:
             scope, params = group_scope_sql(allowed_groups)
             row = conn.execute(text("""SELECT source_platform, uu_json::text AS package, title_status

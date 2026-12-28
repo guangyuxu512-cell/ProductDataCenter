@@ -8,6 +8,7 @@ from zipfile import ZIP_STORED, ZipFile
 
 from app.modules.product_images.urls import canonical_package_text
 from .errors import ExportUnavailable
+from .main_images import filter_package_main_images
 
 
 def resolve_data_file(root: Path, relative: str) -> Path | None:
@@ -47,13 +48,15 @@ def current_uu_bytes(row: dict, remaining: int, public_base: str | None = None,
                 value = json.dumps(package, ensure_ascii=False, separators=(",", ":"))
         except (ValueError, TypeError):
             raise ExportUnavailable("UU 数据格式异常，无法导出") from None
+    try:
+        package = json.loads(value)
+    except (ValueError, UnicodeError):
+        raise ExportUnavailable("UU 数据格式异常，无法导出") from None
+    if filter_package_main_images(package):
+        value = json.dumps(package, ensure_ascii=False, separators=(",", ":"))
     content = value.encode("utf-8")
     if len(content) > remaining:
         raise ExportUnavailable("导出资料过大，请减少商品数量")
-    try:
-        json.loads(content)
-    except (ValueError, UnicodeError):
-        raise ExportUnavailable("UU 数据格式异常，无法导出") from None
     return content, "database"
 
 
