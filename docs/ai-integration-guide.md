@@ -217,7 +217,11 @@ AI 处理状态不是随意 PATCH 一个 `status` 字段，而是通过领取和
 
 确认类目需在商品编辑 PATCH 中提交完整的 `category` 路径数组，元素为平台真实返回的 `{ "id": "字符串ID", "name": "中文名" }`；不是提交 `categoryId` 或 `categoryConfirmed`。属性按真实 ID 提交 `attributes`，多选属性的 `values` 必须包含该属性要保留的全部值；规则、格式和示例见[商品编辑说明](ai-product-edit-api.md)。
 
-上传图片使用 `POST /api/v1/product-images`，请求体为**图片二进制本身**，`Content-Type` 根据文件设置为 `image/jpeg`、`image/png`、`image/gif` 或 `image/webp`，不是 JSON 或 multipart。返回的 `url` 可再写入商品；上传本身不会修改商品。主图／详情图提交 `mainImages`／`detailImages` 时传要保留的完整有序 URL 数组；规格图使用 `specImages` 及其 `specId`。只改目标商品，不要覆盖其他图片或 SKU。
+上传图片使用 `POST /api/v1/product-images`，请求体为**图片二进制本身**，`Content-Type` 根据文件设置为 `image/jpeg`、`image/png`、`image/gif` 或 `image/webp`。返回的 `url` 可再写入商品。上传本身不会修改商品。主图／详情图提交 `mainImages`／`detailImages` 时传要保留的完整有序 URL 数组。规格图使用 `specImages` 及其 `specId`。只改目标商品，不要覆盖其他图片或 SKU。
+
+新建和编辑时，商品库从主图中排除明确声明视频类型（如 `mime_type=video_mp4`）或带常见视频扩展名的链接，保留图片原始地址和顺序。新建时全部是视频会留下空主图，待补图。编辑时仅提交视频会报错，原主图保留。显式传空数组仍表示清空主图。商品库不会通过下载任意外部地址来判别媒体类型。
+
+生成思余上架临时包前，重新读取 `GET /api/v1/products/{id}` 的 `images`，只取 `image_type=main`、按 `sort_order` 排序的图片，并从 `/edit` 获取当前版本。使用 3 至 5 张不同的有效主图，不足时先补图。临时包的 `mainImageUrls` 会覆盖商品库主图，旧包中含视频或版本已变更时需重新生成。
 
 修改现有 SKU 价格或库存时，在商品 PATCH 中传 `skus`，每项使用编辑快照中的完整 `specIds` 精确定位，并提交要修改的 `price`、`stock` 等字段。新增或重排规格使用独立的 `specStructure` 格式，不可与 `skus`、`specImages` 同次提交；以现有快照及接口校验为准，不编造规格组合。
 

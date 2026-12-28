@@ -15,6 +15,7 @@ from app.core.security.access import require_api_access, require_permission
 from app.core.security.scoped_tokens import Principal
 from app.modules.central.client import CentralApplicationClient, CentralConnectionError, eligible_douyin_shops
 from app.modules.products.api import get_service
+from app.modules.products.main_images import is_video
 from app.modules.products.queries import EXACT_PRODUCT_ID_PATTERN
 from app.modules.products.schemas import ProductIds
 from app.modules.products.service import ProductService
@@ -60,6 +61,8 @@ class PredictManualBody(BaseModel):
 
 
 def _usable_image_url(value) -> str:
+    if is_video(value):
+        return ""
     if isinstance(value, dict):
         value = value.get("url")
     if isinstance(value, str) and 0 < len(value) <= 10000:
