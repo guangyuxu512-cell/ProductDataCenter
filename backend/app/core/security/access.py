@@ -8,6 +8,8 @@ from app.core.config import get_settings
 from app.core.security.scoped_tokens import (LEGACY_RPA, MASTER, Principal, TokenInvalid,
                                              TokenStore, TokenStoreUnavailable)
 
+from app.core.security.unified_access import unified_access
+
 bearer = HTTPBearer(auto_error=False)
 
 
@@ -23,6 +25,8 @@ def require_api_access(
         raise HTTPException(401, "访问未授权", headers={"WWW-Authenticate": "Bearer"})
     if compare_digest(credentials.credentials.encode(), expected.encode()):
         principal = MASTER
+    elif credentials.credentials.startswith("syai_"):
+        principal = unified_access(credentials.credentials)
     elif credentials.credentials.startswith("pdc_"):
         try:
             principal = TokenStore(settings.configured_scoped_token_store()).authenticate(credentials.credentials)
@@ -68,6 +72,10 @@ def require_rpa_access(
         raise HTTPException(401, "访问未授权", headers={"WWW-Authenticate": "Bearer"})
     if compare_digest(credentials.credentials.encode(), expected.encode()):
         principal = LEGACY_RPA
+    elif credentials.credentials.startswith("syai_"):
+        principal = unified_access(credentials.credentials)
+        if not principal.has("rpa.read"):
+            raise HTTPException(403, "没有读取权限")
     elif credentials.credentials.startswith("pdc_"):
         try:
             principal = TokenStore(settings.configured_scoped_token_store()).authenticate(credentials.credentials)
