@@ -206,7 +206,7 @@ class ProductRepository:
         if sourcing is not None:
             package['_productDataCenterSourcing'] = sourcing.model_dump(mode='json')
         if transfer_ref is not None:
-            package['_productDataCenterTransferRef'] = transfer_ref.model_dump(mode='json')
+            package['_productDataCenterTransferRef'] = transfer_ref.model_dump(mode='json', exclude_none=True)
         if source_platform == "jushuitan" and edit is not None and edit.category:
             package["_productDataCenterJushuitanSource"] = {
                 "category": [item.model_dump() for item in edit.category],
@@ -526,6 +526,8 @@ class ProductRepository:
         goods = package.get("goodsInfo") if isinstance(package, dict) else None
         sku_map = goods.get("skuInfoMap", {}) if isinstance(goods, dict) else {}
         sku_rows = []
+        reference = package.get("_productDataCenterTransferRef") or {}
+        costs = reference.get("goodsCosts") if reference.get("costVersion") == 1 else None
         if isinstance(rows, list) and isinstance(sku_map, dict):
             for item in rows:
                 if not isinstance(item, dict) or not isinstance(item.get("spec_detail_ids"), list):
@@ -540,7 +542,8 @@ class ProductRepository:
                 sku_rows.append({"skuId": str(source_id), "specIds": ids, "price": str(item.get("price") or ""),
                     "stock": stock.get("stock_num") if isinstance(stock, dict) else None,
                     "enabled": item.get("sku_status") if isinstance(item.get("sku_status"), bool) else None,
-                    "merchantCode": str(item.get("merchant_code") or "")})
+                    "merchantCode": str(item.get("merchant_code") or ""),
+                    **({"goodsCost": costs.get(item.get("merchant_code"))} if costs is not None else {})})
         spec_images_editable = True
         if row["source_platform"] in {"pinduoduo", "pdd"}:
             try:
@@ -553,6 +556,7 @@ class ProductRepository:
                 spec_images_editable = False
         return {"version": hashlib.sha256(row["package"].encode("utf-8")).hexdigest(),
                 **_snapshot_category_attributes(package, row["source_platform"], row),
+                **({"costVersion": 1} if costs is not None else {}),
                 "specImageGroup": str(first.get("name") or ""), "specImages": spec_images,
                 "specGroups": spec_groups, "specImagesEditable": spec_images_editable, "skus": sku_rows}
 

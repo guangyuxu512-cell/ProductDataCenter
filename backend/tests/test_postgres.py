@@ -3169,3 +3169,49 @@ def test_shared_ledger_product_claim_handoff_and_retry(engine, tmp_path, monkeyp
             conn.execute(text("DELETE FROM products WHERE product_id=:p"), {"p": product})
             conn.execute(text("DELETE FROM product_groups WHERE group_id::text=ANY(CAST(:ids AS text[]))"),
                          {"ids": groups})
+
+
+def test_cost_only_transfer_preserves_stock_and_cost_on_read_and_edit(engine):
+    from uuid import uuid4
+    from pydantic import ValidationError
+    from app.modules.products.errors import ProductRequestError
+    from app.modules.products.schemas import ManualProductCreate, ProductEdit
+    from app.modules.prechecks.sku_rules import plan_sku_rules
+
+    seed = uuid4().hex
+    codes = {"sku-a": "10.00", "sku-b": "17.00"}
+    ref = dict(candidateId=str(uuid4()), captureVersion="c"*64, draftHash="d"*64, costVersion=1, goodsCosts=codes)
+    structure = dict(groups=[dict(sourceIndex=None, name="颜色",
+                     values=[dict(id="local-"+k, name=k, url="") for k in codes])],
+                     skus=[dict(sourceSpecIds=None, specIds=["local-"+k], stock="9", price="", merchantCode=k,
+                                enabled=True) for k in codes])
+    payload = dict(title="逐店测试", sourcePlatform="douyin", sourceProductId="4123456789123456789", draftSeed=seed,
+                   transferRef=ref, edit=dict(title="逐店测试", expectedVersion="0"*64, specStructure=structure))
+    with pytest.raises(ValidationError):
+        ManualProductCreate.model_validate(dict(payload, transferRef={**ref, "goodsCosts": {"sku-a": "10.00"}}))
+    body = ManualProductCreate.model_validate(payload)
+    repo = ProductRepository(engine)
+    pid = repo.create_manual(body.title, body.draftSeed, body.edit, source_product_id=body.sourceProductId,
+                             transfer_ref=body.transferRef)
+    detail = repo.detail(pid)
+    snapshot = repo.edit_snapshot(pid)
+    assert detail["transferRef"] == ref
+    assert all(row["current_price"] is None for row in detail["skus"])
+    assert {s["merchantCode"]:s["goodsCost"] for s in snapshot["skus"]} == codes
+    rule = {"productSpecRule":{"supportPropertyDiy":True,"requiredSpecDetails":[
+        dict(sellPropertyName="颜色",required=False,supportDiy=True,propertyValues=[])]}}
+    plan = plan_sku_rules(snapshot, rule)
+    assert not plan["issues"]
+    assert all(not row["price"] and row["goodsCost"] == codes[row["merchantCode"]]
+               for row in plan["snapshot"]["skus"])
+    def change(**values):
+        return repo.save_edit(pid,ProductEdit(expectedVersion=snapshot["version"],
+                              skus=[dict(specIds=snapshot["skus"][0]["specIds"],**values)]))
+    for invalid in [dict(price="99.00"),dict(merchantCode="sku-b")]:
+        with pytest.raises(ProductRequestError):
+            change(**invalid)
+        assert repo.edit_snapshot(pid)["version"] == snapshot["version"]
+    change(stock=13)
+    updated = repo.edit_snapshot(pid)
+    assert updated["skus"][0]["stock"] == 13
+    assert updated["skus"][0]["goodsCost"]=="10.00" and not updated["skus"][0]["price"]

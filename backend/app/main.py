@@ -77,6 +77,7 @@ async def lifespan(app: FastAPI):
             settings.configured_listing_closure()), settings.listing_closure_library_base_url), settings)
         listing_consumer.log_agent = getattr(app.state, "log_agent", None)
         listing_consumer.start()
+        app.state.listing_consumer = listing_consumer
     try:
         yield
     finally:

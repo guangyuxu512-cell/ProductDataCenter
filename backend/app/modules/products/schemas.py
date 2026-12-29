@@ -1,6 +1,6 @@
 from datetime import datetime
 from decimal import Decimal
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -413,11 +413,14 @@ class SourcingInfo(BaseModel):
 
 
 class OperationsTransferRef(BaseModel):
-    """Idempotency reference only; supplier data stays in operations."""
+    """Stable transfer identity, optionally with goods cost. Freight stays in Operations."""
     model_config = ConfigDict(extra='forbid')
     candidateId: UUID
     captureVersion: str = Field(pattern=r'^[a-f0-9]{64}$')
     draftHash: str = Field(pattern=r'^[a-f0-9]{64}$')
+    costVersion: Literal[1] | None = None
+    goodsCosts: dict[Annotated[str, Field(min_length=1, max_length=200)],
+                     Annotated[str, Field(pattern=r"^[0-9]{1,15}\.[0-9]{2}$")]] | None = None
 
 
 class ManualProductCreate(BaseModel):
@@ -460,6 +463,12 @@ class ManualProductCreate(BaseModel):
         if self.transferRef is not None:
             if self.sourcing is not None or self.sourcePlatform != 'douyin' or not self.sourceProductId or not self.edit or not self.edit.specStructure:
                 raise ValueError('转入标识需要对应已采集的商品规格')
+            costs = self.transferRef.goodsCosts
+            if self.transferRef.costVersion is not None or costs is not None:
+                rows = self.edit.specStructure.skus
+                if (self.transferRef.costVersion != 1 or not costs or len(costs) != len(rows)
+                        or any(row.price for row in rows) or {row.merchantCode for row in rows} != set(costs)):
+                    raise ValueError('逐店定价的每个商家编码必须有唯一货款，售价请留空')
         if self.sourceShopName is not None and self.sourcePlatform != "jushuitan":
             raise ValueError("来源店铺名称目前只支持聚水潭采集")
         if self.edit is not None and self.draftSeed is None:

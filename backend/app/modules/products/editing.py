@@ -135,6 +135,10 @@ def _edit_skus(data: dict, changes) -> None:
             rows.remove(row)
             del sku_map[key]
             continue
+        if (data.get("_productDataCenterTransferRef") or {}).get("costVersion") == 1:
+            existing_code = row.get("merchant_code")
+            if change.price is not None or (change.merchantCode is not None and existing_code and change.merchantCode != existing_code):
+                raise ProductRequestError("该商品按店铺定价，请保留原商家编码与货款对应关系")
         if change.price is not None:
             amount = format(change.price.quantize(Decimal("0.01")), "f")
             row["price"] = amount
@@ -329,7 +333,9 @@ def _edit_spec_structure(data: dict, structure) -> None:
             values["merchantCode"] = draft.merchantCode
         if draft.enabled is not None and draft.enabled != old_enabled:
             values["enabled"] = draft.enabled
-        if old_key is None and ("price" not in values or "stock" not in values):
+        ref = data.get("_productDataCenterTransferRef") or {}
+        cost_only = ref.get("costVersion") == 1 and draft.merchantCode in (ref.get("goodsCosts") or {})
+        if old_key is None and (("price" not in values and not cost_only) or "stock" not in values):
             raise ProductRequestError("新增 SKU 必须填写价格和库存")
         if len(values) > 1:
             changes.append(SkuEdit(**values))
@@ -514,6 +520,12 @@ def apply_edit(source: dict, platform: str, edit: ProductEdit) -> dict:
             _edit_spec_structure(data, edit.specStructure)
         if edit.skus is not None:
             _edit_skus(data, edit.skus)
+        ref = data.get("_productDataCenterTransferRef") or {}
+        if ref.get("costVersion") == 1 and (edit.specStructure is not None or edit.skus is not None):
+            rows = data["goodsSkuInfo"]["spec_detail"]["value"]
+            codes = {row.get("merchant_code") for row in rows}
+            if len(codes) != len(rows) or not codes.issubset(ref.get("goodsCosts") or {}):
+                raise ProductRequestError("规格与原货款不对应，请核对商家编码")
         if edit.specImageGroupIndex is not None:
             move_spec_image_group(data, edit.specImageGroupIndex)
         _edit_shared_text_images(data, goods, edit)

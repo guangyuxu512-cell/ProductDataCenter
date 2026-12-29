@@ -162,6 +162,15 @@ def detail(product_id: str, service: Service, principal: Actor):
     return service.detail(product_id) if principal.groups is None else service.detail(product_id, allowed_groups=principal.groups)
 
 
+@router.get("/products/{product_id}/listing-quote",
+            dependencies=[Depends(require_permission("product.read")), Depends(require_permission("product.update"))])
+def listing_quote(product_id: str, jstShopId: str, request: Request, response: Response, service: Service, principal: Actor):
+    from .shop_quote import fetch_quote
+    response.headers["Cache-Control"] = "no-store"
+    data = detail(product_id, service, principal)
+    return fetch_quote(getattr(request.app.state, "listing_consumer", None), product_id, jstShopId, data.get("transferRef"))
+
+
 @router.get("/products/{product_id}/sku-identities", dependencies=[Depends(require_permission("product.read"))])
 def sku_identities(product_id: str, response: Response, service: Service, principal: Actor):
     response.headers["Cache-Control"] = "no-store"
