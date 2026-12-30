@@ -43,24 +43,67 @@ def fields(state):
     return {k: item[k] for k in ("kind", "taskId", "sequence", "step", "ruleVersion")}
 
 
+# The top-level working copy is retained for existing callers and untyped in-flight
+# jobs. Park only its attempt-specific fields when another type becomes current.
+_WORK_FIELDS = ("status", "actor", "attemptId", "leaseUntil", "reportTaskId", "reportStateSequence",
+                "failureCount", "failureReason", "lastFailureAt", "updatedAt")
+
+
+def focus(state, kind):
+    if kind == state.get("ledgerKind"):
+        return
+    current = head(state)
+    if current:
+        current["workV1"] = {k: state[k] for k in _WORK_FIELDS if k in state}
+    for key in _WORK_FIELDS:
+        state.pop(key, None)
+    state.update(ledgerKind=kind, status="pending", failureCount=0, failureReason="")
+    if item := head(state):
+        state.update(item.pop("workV1", {}))
+
+
+def select_attempt(state, attempt_id):
+    if state.get("attemptId") == attempt_id or state.get("status") == "routing":
+        return
+    for kind, item in state.get("ledgerHeads", {}).items():
+        if item.get("workV1", {}).get("attemptId") == attempt_id:
+            focus(state, kind)
+            return
+
+
+def tasks(state, at):
+    for item in state.get("ledgerHeads", {}).values():
+        row = {k: item[k] for k in ("kind", "taskId", "state", "step", "sequence", "ruleVersion", "label")
+               if k in item}
+        details = state if item is head(state) else item.get("workV1", {})
+        if row["state"] in ("review", "failed", "retry") and details.get("failureReason"):
+            row["reason"] = details["failureReason"]
+        if row["state"] == "running":
+            lease = details.get("leaseUntil")
+            row["leaseUntil"] = lease
+            if lease and datetime.fromisoformat(lease) <= at:
+                row["state"] = "retry"
+        yield row
+
+
 def start(state, rule, source, previous, attempt_id):
     from .service import WorkflowError
     kind = rule["kind"]
     entries = state.setdefault("ledgerHeads", {})
     existing = entries.get(kind)
     if "pinnedTaskId" in rule and (not existing or existing["taskId"] != rule["pinnedTaskId"]
-                                   or existing["state"] not in ("retry", "running")):
+                                   or existing["state"] not in ("retry", "review", "running")):
         raise WorkflowError(409, "任务已变化，请回读最新结果")
     if existing and existing["source"] != source:
         raise WorkflowError(409, "商品库来源已变化，请核对原账本")
-    if existing and existing["state"] in ("retry", "running"):
+    if existing and existing["state"] in ("retry", "review", "running"):
         if previous or attempt_id == existing["attemptId"]:
             raise WorkflowError(409, "原任务待续办，请使用新的领取编号")
     else:
         if previous != (existing and existing["taskId"]):
             raise WorkflowError(409, "请回读该类型上轮结果，确需返工时带上原任务号")
         entries[kind] = dict(taskId=str(uuid4()), source=source, kind=kind, ruleVersion=rule["version"],
-                             steps=rule["steps"], outcomes=rule["outcomes"], previousTaskId=previous,
+                             label=rule.get("label", ""), steps=rule["steps"], outcomes=rule["outcomes"], previousTaskId=previous,
                              previousEventId=f'{previous}:{existing["sequence"]}' if existing else None,
                              sequence=0, step=rule["steps"][0])
     entries[kind]["claimPreviousId"] = previous

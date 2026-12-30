@@ -83,3 +83,15 @@ def test_rules_api_requires_authentication_and_saves_only_configuration(tmp_path
         assert saved.status_code == 200 and saved.json()["version"] == 1
         assert client.put("/api/v1/prechecks/group-rules", headers=headers, json=payload).status_code == 409
         assert client.get("/api/v1/prechecks/group-rules", headers=headers).json() == saved.json()
+
+def test_shared_ledger_leaves_existing_precheck_rules_intact_but_never_moves(tmp_path):
+    from app.modules.prechecks.runner import PrecheckRunner
+
+    path = tmp_path / "routes.sqlite"
+    rules = GroupRuleStore(path)
+    original = rules.save(GroupRules(rules=[rule(source="all", passed=str(uuid4()))]))
+    old = Settings(_env_file=None, enable_group_writes=True, precheck_group_rules_file=path)
+    assert PrecheckRunner(None, old).queue.group_rules is not None
+    settings = old.model_copy(update={"ai_ledger_token_file": tmp_path / "test-only"})
+    assert PrecheckRunner(None, settings).queue.group_rules is None
+    assert rules.read() == original

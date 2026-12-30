@@ -65,6 +65,20 @@ class GrantTests(TestCase):
             access.require_permission("product.update")(principal)
         self.assertEqual(denied.exception.status_code, 403)
 
+    def test_shop_history_checks_window_and_product_for_same_identity(self):
+        principal = client.unified_access(self.raw)
+        window = uuid4().hex
+        self.grant.update(scope=[window], permissions=["task.read"])
+        client.require_listing_window(self.raw, principal, window)
+        self.assertEqual(self.connection.request.call_args.args, ("GET", "/api/v1/ai/me?service=listing"))
+        for change in (dict(scope=[uuid4().hex]), dict(permissions=["window.read"]), dict(id=uuid4().hex)):
+            previous = self.grant
+            self.grant = dict(previous, **change)
+            with self.assertRaises(Failure) as refused:
+                client.require_listing_window(self.raw, principal, window)
+            self.assertEqual(refused.exception.status_code, 403)
+            self.grant = previous
+
     def test_legacy_key_never_leaves_process(self):
         self.raw = "old"
         self.blocked(401)

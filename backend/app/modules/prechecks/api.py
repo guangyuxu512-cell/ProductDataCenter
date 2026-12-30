@@ -41,6 +41,8 @@ def get_group_rules(principal: Annotated[Principal, Depends(require_api_access)]
 
 @router.put("/group-rules", response_model=GroupRules, dependencies=[Depends(require_group_writes)])
 def set_group_rules(body: GroupRules, principal: Annotated[Principal, Depends(require_api_access)]):
+    if get_settings().ai_ledger_token_file:
+        raise HTTPException(409, "任务进度由统一账本记录，分组仅用于分类")
     _rules_authority(principal)
     ids = {value for rule in body.rules for value in (rule.source, rule.passed, rule.incomplete)
            if value not in {"all", "ungrouped", "keep"}}

@@ -284,26 +284,37 @@ class ClosureStore:
             moves = [dict(row) for row in db.execute("SELECT * FROM closure_moves WHERE batch_id=?", (batch_id,))]
             return {"batch": dict(batch), "products": products, "attempts": attempts, "moves": moves}
 
-    def latest_products(self, product_ids):
+    def latest_products(self, product_ids, shop_id=None, library_base=None):
         if not product_ids:
             return []
         marks = ",".join("?" for _ in product_ids)
+        # Filter before ranking. A later batch at shop B must not hide shop A.
+        target = ""
+        values = list(product_ids)
+        if shop_id:
+            target = """ AND EXISTS (SELECT 1 FROM closure_attempts t
+                WHERE t.product_id=p.product_id AND t.shop_id=? AND t.batch_id=p.batch_id)"""
+            values.append(shop_id)
+        if library_base:
+            target += " AND b.library_base=?"
+            values.append(library_base.rstrip("/"))
         with self.transaction() as db:
             products = db.execute(f"""
               SELECT * FROM (
                 SELECT p.product_id,p.batch_id,b.sale_type,b.library_base,
                   ROW_NUMBER() OVER(PARTITION BY p.product_id ORDER BY b.rowid DESC) AS position
                 FROM closure_products p JOIN closure_batches b USING(batch_id)
-                WHERE p.product_id IN ({marks})
+                WHERE p.product_id IN ({marks}){target}
               ) WHERE position=1
-            """, product_ids).fetchall()
+            """, values).fetchall()
             if not products:
                 return []
             clauses = " OR ".join("(a.batch_id=? AND a.product_id=?)" for _ in products)
             params = [value for row in products for value in (row["batch_id"],row["product_id"])]
-            attempts = db.execute(f"SELECT a.* FROM closure_attempts a WHERE ({clauses}) AND a.attempt_no=("
+            shop_filter = " AND a.shop_id=?" if shop_id else ""
+            attempts = db.execute(f"SELECT a.* FROM closure_attempts a WHERE ({clauses}){shop_filter} AND a.attempt_no=("
                 "SELECT MAX(x.attempt_no) FROM closure_attempts x WHERE x.batch_id=a.batch_id AND x.product_id=a.product_id AND x.shop_id=a.shop_id) "
-                "ORDER BY a.product_id,a.shop_id", params).fetchall()
+                "ORDER BY a.product_id,a.shop_id", [*params, shop_id] if shop_id else params).fetchall()
             moves = db.execute("SELECT * FROM closure_moves WHERE " + " OR ".join("(batch_id=? AND product_id=?)" for _ in products), params).fetchall()
             by_product, by_move = {}, {(row["batch_id"],row["product_id"]): row for row in moves}
             for row in attempts:

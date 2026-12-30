@@ -27,7 +27,8 @@ def _check_product(conn, product_id, group, version, principal):
 
 
 class ClosureService:
-    def __init__(self, engine, store: ClosureStore, library_base=None):
+    def __init__(self, engine, store: ClosureStore, library_base=None, *, categories_only=False):
+        self.categories_only = categories_only
         self.engine, self.store, self.library_base = engine, store, library_base
 
     def register(self, batch: Batch, principal):
@@ -46,7 +47,7 @@ class ClosureService:
                     for item in sorted(batch.products, key=lambda value: value.productId):
                         _check_product(conn, item.productId, str(item.groupId), item.productVersion, principal)
                     rules = self.store.rules_locked(db)
-                    if rules.enabled:
+                    if rules.enabled and not self.categories_only:
                         for group_id in (rules.publishedGroupId, rules.attributeFailedGroupId):
                             try:
                                 _group_allowed(principal, str(group_id))
@@ -112,8 +113,37 @@ class ClosureService:
                 "WHERE p.product_id=ANY(CAST(:ids AS text[]))" + scope), {"ids": product_ids, **params})]
         return visible
 
-    def query(self, product_ids, principal):
-        return self.store.latest_products(self._visible(product_ids, principal))
+    def query(self, product_ids, principal, shop_id=None):
+        return self.store.latest_products(self._visible(product_ids, principal), shop_id, self.library_base)
+
+    def shop_history(self, consumer, product_ids, principal, window, shop):
+        visible = set(self._visible(product_ids, principal))
+        ids = [pid for pid in product_ids if pid in visible]
+        if not ids:
+            return []
+        states = consumer.shop_history(window, shop, ids)
+        if principal.groups is not None:
+            visible = set(self._visible(ids, principal))
+            ids = [pid for pid in ids if pid in visible]
+        previous = {row["productId"]: row for row in self.store.latest_products(ids, shop, self.library_base)}
+        result = []
+        for pid in ids:
+            state = states[pid]
+            entry = {"productId": pid}
+            if batch := previous.get(pid):
+                attempt, = batch["shops"]
+                entry.update(batchId=batch["batchId"], attemptId=attempt["attemptId"])
+                outcome = attempt["outcome"]
+                if outcome in ("pending", "waiting") or attempt["submissionState"] == "unknown":
+                    if state in ("no_record", "failed"):
+                        state = "uncertain"
+                elif state in ("no_record", "failed", "success") and outcome in (
+                        "published", "warehouse_saved", "draft_saved"):
+                    state = outcome
+                elif state == "no_record" and outcome in ("failed", "attribute_failed"):
+                    state = "failed"
+            result.append(dict(entry, state=state))
+        return result
 
     def identities(self, product_ids, principal):
         from .identities import lookup
@@ -154,6 +184,8 @@ class ClosureService:
         return None
 
     def schedule_moves(self, limit=25):
+        if self.categories_only:
+            return 0
         with self.store.transaction() as db:
             rules = self.store.rules_locked(db)
             if not rules.enabled:

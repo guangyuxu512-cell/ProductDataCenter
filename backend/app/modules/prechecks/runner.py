@@ -61,7 +61,7 @@ def _worker_request(product_id: str, detail: dict, repository):
 
 class PrecheckRunner:
     def __init__(self, engine, settings):
-        rules_path = settings.configured_precheck_group_rules() if settings.enable_group_writes else None
+        rules_path = settings.configured_precheck_group_rules() if settings.enable_group_writes and not settings.ai_ledger_token_file else None
         workflow_path = settings.configured_ai_workflow() if settings.enable_group_writes else None
         self.queue = PrecheckQueue(engine, GroupRuleStore(rules_path) if rules_path else None,
                                    WorkflowStore(workflow_path) if workflow_path else None)
