@@ -101,7 +101,7 @@ const specImageEnabled = ref(false)
 const specImagesEditable = ref(true)
 const specImages = computed(() => specGroups.value[imageGroupIndex.value]?.values ?? [])
 function copyGroups(groups: SpecGroup[]) { return groups.map((group) => ({ ...group, values: group.values.map((item) => ({ ...item })) })) }
-type SkuDraft = { skuId: string; sourceSpecIds: string[] | null; specIds: string[]; price: string; stock: string; enabled: boolean | null; merchantCode: string; deleted: boolean }
+type SkuDraft = { goodsCost?: string; skuId: string; sourceSpecIds: string[] | null; specIds: string[]; price: string; stock: string; enabled: boolean | null; merchantCode: string; deleted: boolean }
 const skuDrafts = ref<SkuDraft[]>([])
 const initialSkuDrafts = ref<SkuDraft[]>([])
 const selectedParts = ref<CategoryTreeItem[] | null>(null)
@@ -868,7 +868,7 @@ const draftIssues = computed<PrecheckIssue[]>(() => {
   const active = activeSkuDrafts.value
   if (!active.length) issues.push({ code: 'sku_missing', message: 'SKU 规格未填写', tab: 'sku', fieldId: 'skus' })
   else active.forEach((item, index) => {
-    if (!skuPriceValid(item.price)) issues.push({ code: 'sku_price_invalid', message: `第 ${index + 1} 个 SKU 价格无效`,
+    if (item.goodsCost == null && !skuPriceValid(item.price)) issues.push({ code: 'sku_price_invalid', message: `第 ${index + 1} 个 SKU 价格无效`,
       tab: 'sku', fieldId: 'price', skuIndex: index, skuId: item.skuId })
   })
   if (props.categoryLookupEnabled && !selectedCategory.value) {
@@ -1037,8 +1037,9 @@ const skuColumns = computed<DataTableColumns<ProductSku>>(() => {
       ]) }]
   return [
     ...specColumns,
-    { title: '价格', key: 'price', width: 130, render: (row) => {
+    { title: skuDrafts.value.some(item => item.goodsCost != null) ? '货款成本' : '价格', key: 'price', width: 130, render: (row) => {
       const draft = skuDraft(row)
+      if (draft?.goodsCost != null) return h('span', { title: '上架时按各店定价，货款不含运费' }, '¥' + draft.goodsCost)
       const index = visibleSkus.value.findIndex((item) => item.draftKey === row.draftKey)
       return h('div', { 'data-precheck-field': 'price', 'data-precheck-sku-index': String(index),
         'data-precheck-sku-id': row.draftKey }, [
@@ -1055,7 +1056,7 @@ const skuColumns = computed<DataTableColumns<ProductSku>>(() => {
     { title: 'SKU ID', key: 'skuId', minWidth: 170, render: (row) => row.sourceSkuId ?? '—' },
     { title: '商家编码', key: 'merchantCode', width: 150, render: (row) => {
       const draft = skuDraft(row)
-      return h(AppInput, { modelValue: draft?.merchantCode ?? '', disabled: !canEdit.value || !draft,
+      return h(AppInput, { modelValue: draft?.merchantCode ?? '', disabled: !canEdit.value || !draft || draft.goodsCost != null,
         ariaLabel: 'SKU 商家编码', 'onUpdate:modelValue': (value: string) => { if (draft) draft.merchantCode = value } })
     } },
     { title: 'SKU 状态', key: 'skuStatus', width: 110, render: (row) => {

@@ -178,7 +178,7 @@ def check_product(product_id: str, service: ProductService, central: CentralAppl
     skus = detail["skus"]
     if not skus:
         _add_issue(result, "sku_missing", "SKU 规格未填写", "sku", fieldId="skus")
-    else:
+    elif (detail.get("transferRef") or {}).get("costVersion") != 1:
         for index, sku in enumerate(skus):
             try:
                 price = Decimal(str(sku["current_price"]))
