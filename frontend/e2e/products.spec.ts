@@ -430,10 +430,13 @@ test('同一商品两项待人工只显示一行，意见仅交回所选原任�
     return route.fulfill({ json: { productId: firstId, ledgerTasks: tasks } })
   })
   page.on('request', request => { if (request.url().endsWith('/products/group')) answers.push('unexpected move') })
+  await page.setViewportSize({ width: 1366, height: 768 })
   await page.goto('/#/products')
   await page.getByRole('button', { name: '待人工', exact: true }).click()
   await expect(page.locator('.n-data-table-tbody tr')).toHaveCount(1)
   await expect(page.getByText(/请确认主图/).first()).toBeVisible()
+  const reason = page.locator('.product-library-ai-status > span')
+  await expect.poll(() => reason.evaluate(el => Math.round(el.clientHeight / parseFloat(getComputedStyle(el).lineHeight)))).toBe(2)
   await page.getByRole('button', { name: '处理', exact: true }).click()
   const dialog = page.getByRole('dialog')
   const confirm = dialog.getByRole('button', { name: '交回原任务' })
@@ -507,10 +510,19 @@ test('商品列表显示真实来源店铺并区分 AI 无记录，常用宽屏�
   await expect(first.getByRole('button', { name: `${firstId} 预检通过` })).toBeVisible()
   await expect(first.getByRole('button', { name: `${firstId} AI 暂无记录` })).toBeVisible()
   await expect(second.getByRole('button', { name: `${secondId} AI 待处理` })).toBeVisible()
-  for (const width of [1440, 1600, 1920]) {
+  const columnWidth = (name: string) => page.getByRole('columnheader', { name, exact: true })
+    .evaluate(cell => cell.getBoundingClientRect().width)
+  for (const width of [1366, 1440, 1600, 1920, 2560]) {
     await page.setViewportSize({ width, height: 900 })
     const scroll = page.locator('.data-table .n-scrollbar-container').first()
     await expect.poll(() => scroll.evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1)
+    await expect.poll(() => columnWidth('商品信息')).toBeLessThanOrEqual(400)
+    expect(await first.locator('.product-info-cell__id-text').evaluate(id => id.scrollWidth - id.clientWidth)).toBeLessThanOrEqual(1)
+    if (width >= 1920) {
+      for (const name of ['分组 / 类目', '预检结果', 'AI 进度']) {
+        await expect.poll(() => columnWidth(name)).toBeGreaterThan(200)
+      }
+    }
   }
   await first.getByRole('button', { name: `${firstId} AI 暂无记录` }).click()
   await expect(page.getByRole('dialog').filter({ hasText: 'AI 处理记录' })).toContainText('商品可能以前已由人工或其他系统处理')
