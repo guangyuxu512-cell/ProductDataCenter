@@ -19,6 +19,7 @@ import { listingSummary } from '../model/listing-closure'
 import ProductPreviewDialog from './ProductPreviewDialog.vue'
 import ProductGroupManager from './ProductGroupManager.vue'
 import PrecheckGroupRulesDialog from './PrecheckGroupRulesDialog.vue'
+import { workflowProgress } from '../model/workflow-progress'
 import AiWorkflowRulesDialog from './AiWorkflowRulesDialog.vue'
 import AiWorkflowDetailDialog from './AiWorkflowDetailDialog.vue'
 import ListingClosureRulesDialog from './ListingClosureRulesDialog.vue'
@@ -421,18 +422,12 @@ function renderAiStatus(id: string) {
     if (!capabilities.data.value?.aiWorkflow) return '未启用'
     return aiWorkflow.isFetching.value ? '加载中' : '暂无记录'
   }
-  const labels = { pending: '待处理', running: '处理中', paused: '已暂停', routing: '转组中',
-    manual: '待人工', completed: '已完成', conflict: '待核对', excluded: '不参与', untracked: '暂无记录' }
-  const tone = item.status === 'manual' || item.status === 'paused' || item.status === 'conflict' ? 'warning'
-    : item.status === 'running' ? 'running' : item.status === 'completed' ? 'ready' : 'idle'
-  const excluded = item.participation === 'excluded' && item.status !== 'excluded' ? '（已排除）' : ''
-  const failures = item.failureCount ? ` · ${item.failureCount}${item.maxFailures ? `/${item.maxFailures}` : '次'}` : ''
-  const statusLabel = item.status === 'pending' && item.hasStageRecord === false ? '暂无记录' : labels[item.status]
-  const label = `AI ${statusLabel}${excluded}${failures}`
+  const { tone, label: progress } = workflowProgress(item)
+  const label = 'AI ' + progress
   const button = h('button', { type: 'button', class: ['product-library-precheck', 'product-library-ai-status', `product-library-precheck--${tone}`],
     'aria-label': `${id} ${label}`, onClick: () => { aiDetailId.value = id } }, [h('span', label)])
   return h(NTooltip, { placement: 'top-start' }, { trigger: () => button,
-    default: () => [item.hasStageRecord === false ? '当前环节没有本流程的记录，不代表商品以前未处理' : `原分组：${item.stageGroupName}`,
+    default: () => [item.hasStageRecord === false ? '当前环节没有本流程的记录，不代表商品以前未处理' : `当前分类：${item.stageGroupName}`,
       item.failureReason, item.routingError].filter(Boolean).join('；') })
 }
 
@@ -507,8 +502,8 @@ const columns = computed<DataTableColumns<ProductRow>>(() => [
           <AppButton size="small" :disabled="!selected.length || busy" @click="download(selected)">批量导出</AppButton>
           <AppButton size="small" :disabled="!selected.length || busy || !capabilities.data.value?.productEdit" @click="removeProducts(selected)">批量删除</AppButton>
           <AppButton size="small" :disabled="!selected.length || precheckRunning || !capabilities.data.value?.autoPrecheck" @click="startPrecheck">批量预检</AppButton>
-          <AppButton size="small" :disabled="!capabilities.data.value?.autoGroupRules || !capabilities.data.value?.autoPrecheck" @click="rulesOpen = true">自动分组</AppButton>
-          <AppButton size="small" :disabled="!capabilities.data.value?.aiWorkflowManage" @click="aiRulesOpen = true">AI 处理规则</AppButton>
+          <AppButton v-if="capabilities.data.value?.autoGroupRules" size="small" :disabled="!capabilities.data.value?.autoPrecheck" @click="rulesOpen = true">自动分组</AppButton>
+          <AppButton v-if="capabilities.data.value?.aiWorkflowManage" size="small" @click="aiRulesOpen = true">AI 处理规则</AppButton>
           <AppButton v-if="capabilities.data.value?.listingClosureManage" size="small" @click="listingRulesOpen = true">上架分组规则</AppButton>
           <span v-if="precheckIds.length" class="product-library-precheck-progress">{{ precheckCompleted }}/{{ precheckIds.length }}</span>
           <AppButton size="small" :disabled="!selected.length || busy || !canWriteGroups" @click="openMove(selected)">移动分组</AppButton>

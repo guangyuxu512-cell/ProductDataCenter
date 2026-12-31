@@ -71,9 +71,14 @@ class ClosureConsumer:
         return relay, library, token, source, authority
 
     def _get(self, relay, token, path, params):
+        return self._read(relay, token, path, "GET", params=params)
+
+    def _read(self, relay, token, path, method, **kwargs):
         try:
-            with self.client.stream("GET", relay + "/listing-api/v1/" + path, params=params,
+            with self.client.stream(method, relay + "/listing-api/v1/" + path, **kwargs,
                     headers={"Authorization": "Bearer " + token}) as response:
+                if response.status_code == 403 and path == "trace/shop-history":
+                    raise ClosureError(403, "当前商品库或店铺不在窗口的授权范围")
                 if response.status_code != 200:
                     raise ClosureError(503, "上架回执暂不可读取")
                 content = bytearray()
@@ -84,6 +89,19 @@ class ClosureConsumer:
                 return json.loads(content)
         except (httpx.HTTPError, ValueError, UnicodeError):
             raise ClosureError(503, "上架回执暂不可读取") from None
+
+    def shop_history(self, window, shop, ids):
+        relay, library, token, _, _ = self._connection()
+        body = dict(windowId=window, shopId=shop, productIds=ids, libraryBase=library)
+        data = self._read(relay, token, "trace/shop-history", "POST", json=body)
+        rows = data.get("items") if isinstance(data, dict) else None
+        states = {"published", "draft_saved", "warehouse_saved", "success", "uncertain", "failed", "no_record"}
+        if (not isinstance(rows, list) or data.get("shopId") != shop or len(rows) != len(ids)
+                or any(not isinstance(row, dict) or row.get("productId") != pid or not isinstance(row.get("state"), str)
+                       or row["state"] not in states
+                       for row, pid in zip(rows, ids))):
+            raise ClosureError(502, "逐店上架记录不完整，请重新核实")
+        return {row["productId"]: row["state"] for row in rows}
 
     def sync_identity(self):
         relay, library, token, _, authority = self._connection()

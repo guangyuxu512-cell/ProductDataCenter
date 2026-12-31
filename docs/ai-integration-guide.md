@@ -18,13 +18,13 @@
 - 商品管理接口使用 `Authorization: Bearer <自己的商品库 Token>`；JSON 请求使用 `Content-Type: application/json`。不要把 Token 写到 URL、代码仓库或日志中。
 - `GET /api/v1/capabilities` 可查看当前 Token 的 `permissions`、`groupIds` 和功能开关。`productEdit` 是多个商品权限的综合结果，不能单凭它判断单个权限是否存在。
 - 读取商品需要 `product.read`，读取分组需要 `group.read`；编辑商品需要 `product.update`；调整商品分组需要 `group.assign`；上传需要 `image.upload`；读取和发起预检分别需要 `precheck.read`、`precheck.run`；查类目和属性表需要 `category.read`。写入还受服务器开关及 Token 分组范围限制。
-- AI 工作流的领取、心跳、结果上报和人工恢复需要 `product.update`、`group.assign`，以及商品和分组写入开关。若 Token 限定分组，启用自动转人工时需覆盖**当前组和人工目标组**；完成时指定下一组还需覆盖下一组。
+- 旧版按组领取、结果上报和人工恢复需要 `product.update`、`group.assign`，以及商品和分组写入开关。若 Token 限定分组，启用自动转人工时需覆盖**当前组和人工目标组**；完成时指定下一组还需覆盖下一组。
 - 按组上报 AI 自身状态的接口需要 `group.read` 和 `ai.group_status.write`，并受 Token 的分组范围限制；不要求商品编辑、调整分组或商品／分组写入开关。已有 Token 需显式授予新增权限。
 - 列表的 `product_id` 是商品库内部 ID，后续路径和请求中的 `productId` 必须用它。`source_product_id` 是来源商品 ID，两者可能不同；都按字符串处理，不要转为数字。
 
 ## 商品库 AI 共用任务账本（候选功能，尚未上线）
 
-使用前确认本次服务已接通。未接通时照原流程工作。下面的商品、版本和编号都是示例。不会根据组名自动开账，也不会给旧商品补账。
+统一账本下，AI 创建类型、领取和上报需要 `product.read`、`product.update` 及商品写入权限。分组仍决定可访问范围。主动改变分类还需 `group.assign` 和分组写入权限。进度变化不会自动移动商品。使用前确认本次服务已接通。未接通时照原流程工作。下面的商品、版本和编号都是示例。不会根据组名自动开账，也不会给旧商品补账。
 
 |谁处理|MUSE 需要做什么|
 |---|---|
@@ -35,7 +35,7 @@
 
 所有新请求继续用商品库原地址、原身份。只处理自己获准访问的商品。以下路径以 `/api/v1/ai-workflow` 开头。
 
-1. 先查 `GET /types`。首次缺少时用 `POST /types`。返回的 `kind` 在这个商品库共用，不用为每个组各建一次。同名同标准复用，同名异标准请先核对，重试用原 `eventId` 和原文。创建者可以 `PUT /types/{kind}`，带新事件号及 `expectedVersion`。修改只对新开的一轮生效。
+1. 先查 `GET /types`。`automatic` 中的上架、优惠由对应软件自动记账。AI 只在 `items` 中选自己处理的工作。首次缺少时用 `POST /types`。返回的 `kind` 在这个商品库共用，不用为每个组各建一次。同名同标准复用，同名异标准请先核对，重试用原 `eventId` 和原文。创建者可以 `PUT /types/{kind}`，带新事件号及 `expectedVersion`。修改只对新开的一轮生效。
 
 ```json
 {"eventId":"42a987a0-1d42-40c0-bc4b-61e2098c9e35","label":"主图核对","completion":"商品库主图已保存，回读图序正确","steps":["work","verify"],"outcomes":["verified"]}
@@ -53,18 +53,33 @@
 {"productId":"manual:12345678","attemptId":"1d360231-d3f7-4322-ad7e-99d7c29b60dd","step":"verify"}
 ```
 
-4. 保存并回读商品后，用 `POST /result`。用回读得到的最新版本替换示例摘要，改过商品后不能直接用领取时的旧版本。可选 `nextGroupId` 沿用原移组规则。程序只核对商品版本、步骤与结果选项，实际内容由 AI 判断。
+4. 保存并回读商品后，用 `POST /result`。用回读得到的最新版本替换示例摘要，改过商品后不能直接用领取时的旧版本。平时不传 `nextGroupId`。只有确实要改分类且有权限时才传。程序只核对商品版本、步骤与结果选项，实际内容由 AI 判断。
 
 ```json
 {"productId":"manual:12345678","attemptId":"1d360231-d3f7-4322-ad7e-99d7c29b60dd","outcome":"completed","decision":"verified","expectedVersion":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
 ```
 
 - 暂时中断报 `paused`，附脱敏 `reason` 及可选 `reasonCode`。例如网络中断用 `network`，保存结果未知用 `unconfirmed`，先核实原结果。确认失败才报 `failed`。不可把账号、密钥、原响应或登录信息写到类型、原因里。
-- 同一次领取或结果响应丢失，先查原商品。重发同一请求用原编号、原内容。不要重新编辑、移组或换一个任务号再做。暂停或租约过期后，新领取号续原任务。已完成或确认失败后，确需返工才在新领取中附上 `previousTaskId`，值为该类型最近一次任务号。
+- 同一次领取或结果响应丢失，先查原商品。重发同一请求用原编号、原内容。不要重新编辑、移组或换一个任务号再做。待核实报 `review`，附原因，先核实原结果。暂停、待核实或租约过期后，新领取号续原任务。不同类型可同时领取同一商品，同一类型只有一个有效领取人。已完成或确认失败后，确需返工才在新领取中附上 `previousTaskId`，值为该类型最近一次任务号。
 - 最后查 `GET /ledger?productId=manual:12345678`，可附 `kind`，用 `offset` 和 `limit` 翻页。按 `taskId`、`sequence`、`state`、`outcome` 核对。商品库先保存领取及结果，再自动投递。中心未收到时先读本地 `/query`，不重做。当前分组看 `currentGroupId`，历史分组看每笔账最后一次上报的 `groupId`。
-- 原来只传 `groupId` 的调用保持原行为，不能把老岗位进度或历史未上报的工作算成新账。领取时使用新入口后，后续原有心跳和结果接口即可关联，不要再去运营中心建第二笔。
+- 老调用仍可按 `groupId` 对接旧任务。新流程都传 `kind`，不能把老岗位进度或历史未上报的工作算成新账。领取时使用新入口后，后续原有心跳和结果接口即可关联，不要再去运营中心建第二笔。
 
-## 状态怎么修改
+### 逐店查重（候选版本）
+
+按当前授权查询窗口，使用窗口接口返回的 `windowId` 和该窗口实际的聚水潭 `shopId`。以商品库内部编号为准，不用显示窗口号、供方编号或来源商品号替代。
+
+向商品库 `POST /api/v1/listing-closure/shop-history?windowId=<窗口ID>&shopId=<店铺ID>` 发送 `{"productIds":["manual:12345678"]}`。沿用商品库 `product.read`、`listing.read` 和上架窗口 `task.read`。商品库按当前可见分组过滤。被过滤、请求异常或响应缺项时，不能推断该商品从未上架。授权窗口也可以调用中转 `POST /listing-api/v1/windows/{windowId}/listing-history`，请求体同时传字符串 `shopId` 和 `productIds` 数组。
+
+|返回状态|做法|
+|---|---|
+|`published`、`warehouse_saved`、`draft_saved`、`success`|分别代表已核实发布、入仓、存草稿、已成功提交。默认跳过该店该商品。|
+|`uncertain`|正在提交或结果不明。先核实原任务，不重新提交。|
+|`failed`|已有明确失败记录。按原因决定是否重试。|
+|`no_record`|现有记录中没有证据。不能据此保证平台上从未上过。|
+
+查询只读，不建账、不改组、不补写历史。原 `/api/v1/listing-closure/query` 可用 `shopId` 查该店最近批次，旧商品防重请用 `shop-history`。
+
+## 旧版按组流程的状态怎么修改
 
 AI 处理状态不是随意 PATCH 一个 `status` 字段，而是通过领取和上报结果改变。预检状态、商品分组和 AI 处理状态是三件事：保存商品或移动分组不会代替 AI 上报；普通预检失败也不会自动记为一次 AI 处理失败。
 

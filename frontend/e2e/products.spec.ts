@@ -2732,3 +2732,29 @@ test('SKU 表按规格分组展示，价格定位和保存仍对应原 SKU', asy
   expect(payload?.skus).toEqual([{ specIds: ['12', '21'], price: '45.00' }])
   expect(payload).not.toHaveProperty('specStructure')
 })
+
+test('同一分类多任务显示各自进度，统一账本关闭旧自动移组入口', async ({ page }) => {
+  await fixtures(page)
+  await page.route('**/api/v1/capabilities', route => route.fulfill({ json: {
+    groupWrites: true, aiWorkflow: true, productEdit: true, permissions: ['product.read', 'product.update'],
+  } }))
+  await page.route('**/api/v1/products?*', route => route.fulfill({ json: {
+    items: [{ ...product(firstId), group_name: '收纳' }], total: 1, totalIncluded: true, limit: 20, offset: 0,
+  } }))
+  await page.route('**/api/v1/ai-workflow/query', route => route.fulfill({ json: { items: [{
+    productId: firstId, stageGroupName: '收纳', status: 'review', history: [],
+    ledgerTasks: [
+      { label: '改图', taskId: 'image-1', state: 'completed' },
+      { label: '补属性', taskId: 'attr-1', state: 'review', reason: '材质待核实' },
+    ],
+  }] } }))
+  await page.goto('/#/products')
+  const row = page.locator('.n-data-table-tbody tr').filter({ hasText: firstId })
+  await row.getByRole('button', { name: firstId + ' AI 已完成 1 · 待核实 1' }).click()
+  const dialog = page.getByRole('dialog').filter({ hasText: 'AI 处理记录' })
+  for (const value of ['当前分类 收纳', '改图 · 已完成', '补属性 · 待核实', '材质待核实', 'image-1', 'attr-1'])
+    await expect(dialog).toContainText(value)
+  await dialog.getByRole('button', { name: '关闭', exact: true }).last().click()
+  for (const name of ['自动分组', 'AI 处理规则', '上架分组规则'])
+    await expect(page.getByRole('button', { name, exact: true })).toHaveCount(0)
+})

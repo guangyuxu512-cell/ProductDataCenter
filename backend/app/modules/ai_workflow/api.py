@@ -51,7 +51,7 @@ class Result(Claim):
     decision: str | None = None
     reasonCode: Literal["system", "network", "missing_data", "rule", "rejected", "verify", "expired",
                         "unconfirmed", "conflict"] | None = None
-    outcome: Literal["failed", "paused", "completed"]
+    outcome: Literal["failed", "paused", "review", "completed"]
     reason: str = Field(default="", max_length=1000)
     nextGroupId: UUID | None = None
     expectedVersion: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
@@ -91,9 +91,13 @@ def _service() -> WorkflowService:
     return WorkflowService(get_database_engine(), _store())
 
 
-def _write_authority(principal: Principal) -> None:
-    if not principal.has("product.update") or not principal.has("group.assign"):
-        raise HTTPException(403, "AI 处理需要编辑商品和调整分组权限")
+def _write_authority(principal: Principal, *, move: bool = False) -> None:
+    if not principal.has("product.update"):
+        raise HTTPException(403, "AI 处理需要编辑商品权限")
+    if move:
+        require_group_writes()
+        if not principal.has("group.assign"):
+            raise HTTPException(403, "没有调整分组权限")
 
 
 def _manage_authority(principal: Principal) -> None:
@@ -126,6 +130,8 @@ def read_config(principal: Actor):
 
 @router.put("/config", dependencies=[Depends(require_group_writes)])
 def save_config(body: WorkflowConfig, principal: Actor):
+    if get_settings().ai_ledger_token_file:
+        raise HTTPException(409, "任务进度由统一账本记录，分组仅用于分类")
     _manage_authority(principal)
     ids = {str(x) for x in body.excludedGroupIds}
     if body.manualGroupId:
@@ -187,7 +193,6 @@ class EditDefinition(Definition):
 
 
 def _catalog(principal, kind=None):
-    _write_authority(principal)
     settings = get_settings()
     result = _call(ledger.remote, settings, "GET", "/types", params={"kind": kind} if kind else {})
     if result.get("source") != settings.listing_ledger_source:
@@ -221,7 +226,6 @@ def edit(kind: Kind, body: EditDefinition, principal: Actor):
 @router.get("/ledger", dependencies=[Depends(require_permission("product.read"))])
 def ledger_read(principal: Actor, productId: str, response: Response, kind: Kind | None = None,
                 offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100)):
-    _write_authority(principal)
     service = _service()
     _call(service.location, productId, principal)
     settings = get_settings()
@@ -243,9 +247,9 @@ def _observed(request, body, result):
     return result
 
 
-@router.post("/claim", dependencies=[Depends(require_group_writes), Depends(require_product_writes)])
+@router.post("/claim", dependencies=[Depends(require_product_writes)])
 def claim(body: Start, principal: Actor, request: Request):
-    _write_authority(principal)
+    _write_authority(principal, move=not body.kind)
     service = _service()
     rule = None
     if body.kind:
@@ -268,15 +272,15 @@ def claim(body: Start, principal: Actor, request: Request):
                      check_group=not body.kind))
 
 
-@router.post("/heartbeat", dependencies=[Depends(require_group_writes), Depends(require_product_writes)])
+@router.post("/heartbeat", dependencies=[Depends(require_product_writes)])
 def heartbeat(body: Progress, principal: Actor, request: Request):
     _write_authority(principal)
     return _observed(request, body, _call(_service().heartbeat, body.productId, str(body.attemptId), principal, body.step))
 
 
-@router.post("/result", dependencies=[Depends(require_group_writes), Depends(require_product_writes)])
+@router.post("/result", dependencies=[Depends(require_product_writes)])
 def result(body: Result, principal: Actor, request: Request):
-    _write_authority(principal)
+    _write_authority(principal, move=bool(body.nextGroupId) or not get_settings().ai_ledger_token_file)
     if body.outcome != "completed" and body.nextGroupId is not None:
         raise HTTPException(422, "只有处理完成时可以选择下一分组")
     if body.outcome == "completed" and body.expectedVersion is None:
@@ -286,9 +290,9 @@ def result(body: Result, principal: Actor, request: Request):
                      body.decision, body.reasonCode))
 
 
-@router.post("/resume", dependencies=[Depends(require_group_writes), Depends(require_product_writes)])
+@router.post("/resume", dependencies=[Depends(require_product_writes)])
 def resume(body: Resume, principal: Actor):
-    _write_authority(principal)
+    _write_authority(principal, move=True)
     if body.destination not in {"origin", "ungrouped"}:
         try:
             UUID(body.destination)

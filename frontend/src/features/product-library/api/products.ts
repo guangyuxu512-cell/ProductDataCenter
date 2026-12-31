@@ -64,17 +64,33 @@ export async function fetchListingReadiness(productIds: string[], signal?: Abort
 }
 
 export interface AiWorkflowEvent {
+  label?: string
+  taskId?: string
+  kind?: string
   type: string
   groupId: string | null
   groupName: string
   reason: string
   at: string
 }
+export interface LedgerTask {
+  reason?: string
+  leaseUntil?: string | null
+  kind: string
+  label?: string
+  taskId: string
+  state: 'running' | 'retry' | 'review' | 'completed' | 'failed'
+  step: string
+  sequence: number
+  ruleVersion: number
+}
+
 export interface AiWorkflowState {
+  ledgerTasks?: LedgerTask[]
   productId: string
   stageGroupId: string | null
   stageGroupName: string
-  status: 'pending' | 'running' | 'paused' | 'routing' | 'manual' | 'completed' | 'conflict' | 'excluded' | 'untracked'
+  status: 'pending' | 'running' | 'paused' | 'routing' | 'manual' | 'completed' | 'conflict' | 'excluded' | 'untracked' | 'review' | 'failed'
   participation?: 'active' | 'excluded'
   hasStageRecord?: boolean
   maxFailures?: number

@@ -3145,7 +3145,9 @@ def test_shared_ledger_product_claim_handoff_and_retry(engine, tmp_path, monkeyp
             post("claim", dict(four, kind="listing"), 422)
             task2 = post("claim", dict(four, kind=other["kind"]))["taskId"]
             assert task2 != task
-            assert post("result", completed)["taskId"] == task
+            replay = post("result", completed)
+            assert replay["taskId"] == task and replay["status"] == "completed" and not replay["leaseUntil"]
+            assert post("query", {"productIds": [product]})["items"][0]["status"] == "running"
             post("result", dict(four, outcome="failed", reason="素材不完整"))
             rework = dict(productId=product, kind=rule["kind"], previousTaskId=task, attemptId=str(uuid4()))
             task3 = post("claim", rework)["taskId"]
@@ -3215,3 +3217,73 @@ def test_cost_only_transfer_preserves_stock_and_cost_on_read_and_edit(engine):
     updated = repo.edit_snapshot(pid)
     assert updated["skus"][0]["stock"] == 13
     assert updated["skus"][0]["goodsCost"]=="10.00" and not updated["skus"][0]["price"]
+
+
+def test_category_only_parallel_kinds_no_move_or_double_result(engine, tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import timedelta
+    from uuid import uuid4
+    from app.core.security.scoped_tokens import Principal
+    from app.modules.ai_workflow import service
+    from app.modules.ai_workflow.store import WorkflowConfig, WorkflowStore
+
+    repo = ProductRepository(engine)
+    products = ProductService(repo, Settings(_env_file=None, enable_group_writes=True, enable_product_writes=True))
+    groups = [str(products.save_group(name + uuid4().hex[:8])["group"]["groupId"])
+              for name in ("已上架", "厨房", "旧待人工")]
+    product = repo.create_manual("多工序并行", group_id=groups[0])
+    actors = [Principal(str(i), frozenset({"product.read", "product.update"}), frozenset(groups)) for i in range(8)]
+    store = WorkflowStore(tmp_path / "work.db", reporting_enabled=True, ledger_source="pdc")
+    store.save_config(WorkflowConfig(enabled=True, manualGroupId=groups[2], excludedGroupIds=[groups[0]]))
+    workflow = service.WorkflowService(engine, store)
+    rules = [dict(kind="pl_" + uuid4().hex, version=1, label=name, steps=["work", "verify"],
+                  outcomes=["verified"]) for name in ("改图", "完善属性")]
+    clock = service.now()
+    monkeypatch.setattr(service, "now", lambda: clock)
+
+    def claim(i):
+        try:
+            return workflow.claim(product, None, str(uuid4()), actors[i], rule=rules[i % 2], check_group=False)
+        except service.WorkflowError as exc:
+            assert exc.status == 409
+    try:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            replies = list(pool.map(claim, range(8)))
+        a, b = [(actors[i], r) for i, r in enumerate(replies) if r]
+        assert a[1]["kind"] != b[1]["kind"]
+        assert workflow.query([product], actors[0])[0]["autoRoutingEnabled"] is False
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE products SET group_id=CAST(:g AS uuid) WHERE product_id=:p"),
+                         {"g": groups[1], "p": product})
+        assert workflow.heartbeat(product, a[1]["attemptId"], a[0], "verify")["taskId"] == a[1]["taskId"]
+        with pytest.raises(service.WorkflowError, match="其他"):
+            workflow.heartbeat(product, a[1]["attemptId"], b[0])
+        review = workflow.finish(product, b[1]["attemptId"], "review", "待核实", None, b[0])
+        assert review["taskId"] == b[1]["taskId"]
+        def done():
+            return workflow.finish(product, a[1]["attemptId"], "completed", "", None, a[0], a[1]["version"])
+        assert done()["taskId"] == done()["taskId"] == a[1]["taskId"]
+        rule = next(r for r in rules if r["kind"] == b[1]["kind"])
+        renewed = workflow.claim(product, None, str(uuid4()), actors[6], rule=rule, check_group=False)
+        assert renewed["taskId"] == b[1]["taskId"]
+        clock += service.LEASE + timedelta(seconds=1)
+        assert {i["state"] for i in workflow.query([product], actors[0])[0]["ledgerTasks"]} == {"completed", "retry"}
+        next_claim = workflow.claim(product, None, str(uuid4()), actors[7], rule=rule, check_group=False)
+        workflow.finish(product, next_claim["attemptId"], "failed", "缺资料", None, actors[7])
+        current = workflow.query([product], actors[0])[0]
+        assert current["stageGroupId"] == groups[1] and current["participation"] == "active"
+        assert {i["state"] for i in current["ledgerTasks"]} == {"completed", "failed"}
+        assert {i["label"] for i in current["ledgerTasks"]} == {"改图", "完善属性"}
+        assert next(i for i in current["ledgerTasks"] if i["state"] == "failed")["reason"] == "缺资料"
+        assert current["history"][-1]["taskId"] == b[1]["taskId"]
+        with store.transaction() as db:
+            events = [json.loads(row[0])["event"] for row in db.execute(
+                "SELECT payload FROM workflow_reporting_outbox WHERE status='ledger' ORDER BY sequence")]
+        assert len({v["taskId"] for v in events}) == 2
+        assert sum(v["state"] == "completed" for v in events) == 1
+        assert [v["state"] for v in events if v["taskId"] == b[1]["taskId"]] == [
+            "running", "review", "running", "running", "failed"]
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM products WHERE product_id=:p"), {"p": product})
+            conn.execute(text("DELETE FROM product_groups WHERE group_id=ANY(CAST(:g AS uuid[]))"), {"g": groups})

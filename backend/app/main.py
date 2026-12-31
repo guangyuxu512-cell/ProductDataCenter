@@ -74,7 +74,7 @@ async def lifespan(app: FastAPI):
         from app.modules.listing_closure.service import ClosureService
         from app.modules.listing_closure.store import ClosureStore
         listing_consumer = ClosureConsumer(ClosureService(get_database_engine(), ClosureStore(
-            settings.configured_listing_closure()), settings.listing_closure_library_base_url), settings)
+            settings.configured_listing_closure()), settings.listing_closure_library_base_url, categories_only=bool(settings.ai_ledger_token_file)), settings)
         listing_consumer.log_agent = getattr(app.state, "log_agent", None)
         listing_consumer.start()
         app.state.listing_consumer = listing_consumer

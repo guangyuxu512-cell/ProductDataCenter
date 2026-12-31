@@ -39,7 +39,7 @@ def capabilities(principal: Annotated[Principal, Depends(require_api_access)]):
     settings = get_settings()
     can = principal.has
     return Capabilities(groupWrites=settings.enable_group_writes and all(can(p) for p in ("group.create", "group.update", "group.delete", "group.assign")),
-                        autoGroupRules=settings.enable_group_writes and principal.groups is None
+                        autoGroupRules=not settings.ai_ledger_token_file and settings.enable_group_writes and principal.groups is None
                         and settings.configured_precheck_group_rules() is not None
                         and all(can(p) for p in ("group.read", "group.assign", "precheck.run", "precheck.group_rules")),
                         productEdit=settings.enable_product_writes and all(can(p) for p in ("product.read", "product.create", "product.update", "product.delete", "image.upload")),
@@ -50,9 +50,9 @@ def capabilities(principal: Annotated[Principal, Depends(require_api_access)]):
                         sourceProductIdentity=True,
                         jushuitanSupplierName=True,
                         aiWorkflow=settings.configured_ai_workflow() is not None and can("product.read"),
-                        aiWorkflowManage=settings.configured_ai_workflow() is not None and settings.enable_group_writes
+                        aiWorkflowManage=not settings.ai_ledger_token_file and settings.configured_ai_workflow() is not None and settings.enable_group_writes
                         and principal.groups is None and all(can(p) for p in ("group.read", "group.assign", "precheck.group_rules")),
-                        listingClosureManage=settings.listing_closure_enabled and settings.configured_listing_closure() is not None
+                        listingClosureManage=not settings.ai_ledger_token_file and settings.listing_closure_enabled and settings.configured_listing_closure() is not None
                         and settings.enable_group_writes and principal.groups is None
                         and all(can(p) for p in ("group.read", "group.assign", "listing.manage")),
                         listingClosureRead=settings.listing_closure_enabled and settings.configured_listing_closure() is not None

@@ -500,3 +500,81 @@ def test_idle_observer_checks_high_water_marks_and_retries_after_errors():
     observer.once = Mock(side_effect=[ClosureError(503, "retry"), False, False, True])
     observer.run()
     assert observer.once.call_count == 4
+
+
+def test_shop_filter_precedes_latest_batch_and_category_mode_never_routes(tmp_path):
+    store = ClosureStore(tmp_path / "scope.sqlite")
+    first, _ = plan(store, ("11", "12"))
+    second, _ = plan(store, ("13",))
+    assert store.latest_products([PRODUCT])[0]["batchId"] == str(second.batchId)
+    row, = store.latest_products([PRODUCT], "11", BASE)
+    assert row["batchId"] == str(first.batchId)
+    assert [s["shopId"] for s in row["shops"]] == ["11"]
+    assert store.latest_products([PRODUCT], "11", "https://other.example") == []
+    assert store.latest_products([PRODUCT], "14", BASE) == []
+    assert not ClosureService(None, store, BASE, categories_only=True).schedule_moves()
+
+
+def test_shop_history_merges_local_pending_and_remote_legacy_within_scope(tmp_path, monkeypatch):
+    store = ClosureStore(tmp_path / "local.sqlite")
+    plan(store, ("11",))
+    reader = tmp_path / "consumer"
+    reader.write_text("test-only", encoding="utf-8")
+    settings = Settings(_env_file=None, listing_closure_relay_base_url="https://relay.example",
+                        listing_closure_library_base_url=BASE, listing_closure_reader_token_file=reader)
+    service = ClosureService(None, store, BASE, categories_only=True)
+    window, old, hidden, moved = uuid4().hex, "manual:12345679", "manual:12345680", "manual:12345681"
+    principal = Principal(uuid4().hex, frozenset(["listing.read","product.read"]), frozenset([str(uuid4())]))
+    visible = [PRODUCT, old, moved]
+    monkeypatch.setattr(service, "_visible", lambda ids, principal: visible)
+    data = dict(shopId="11", items=[dict(productId=PRODUCT,state="no_record"),
+                                   dict(productId=old,state="draft_saved"),dict(productId=moved,state="failed")])
+    def handler(req):
+        assert req.method == "POST" and req.url.path == "/listing-api/v1/trace/shop-history"
+        assert json.loads(req.content) == dict(libraryBase=BASE, windowId=window, shopId="11", productIds=[PRODUCT,old,moved])
+        visible.remove(moved)
+        return httpx.Response(200, json=data)
+    consumer = ClosureConsumer(service, settings, transport=httpx.MockTransport(handler))
+    with consumer.client:
+        rows = service.shop_history(consumer,[PRODUCT,old,hidden,moved],principal,window,"11")
+        assert [(r["productId"],r["state"]) for r in rows] == [(PRODUCT,"uncertain"),(old,"draft_saved")]
+        for invalid in (dict(shopId="12"), dict(items=[]), dict(items=[{"state":[],"productId":pid}
+                                                                        for pid in [PRODUCT,old,moved]])):
+            visible.append(moved)
+            data.update(invalid)
+            with pytest.raises(ClosureError) as err:
+                service.shop_history(consumer,[PRODUCT,old,hidden,moved],principal,window,"11")
+            assert err.value.status == 502
+            data["shopId"] = "11"
+
+def test_history_http_rejects_missing_window_access_before_calling_relay(monkeypatch):
+    from types import SimpleNamespace
+    from app.modules.listing_closure import api
+    from fastapi import HTTPException
+    app = create_application()
+    window = uuid4().hex
+    route = "/api/v1/listing-closure/shop-history?windowId=" + window + "&shopId=11"
+    principal = Principal(uuid4().hex, frozenset({"listing.read","product.read"}))
+    app.dependency_overrides[require_api_access] = lambda: principal
+    history = [{"productId": PRODUCT, "state": "draft_saved"}]
+    calls = []
+    def lookup(consumer, ids, actor, requested, shop):
+        calls.append((actor.token_id, requested, shop, ids))
+        return history
+    allowed = False
+    def verify(raw, actor, requested):
+        assert actor == principal and requested == window
+        if not allowed:
+            raise HTTPException(403)
+    monkeypatch.setattr(api,"require_listing_window",verify)
+    with TestClient(app) as client:
+        app.state.listing_consumer = SimpleNamespace(service=SimpleNamespace(shop_history=lookup))
+        body = {"productIds":[PRODUCT]}
+        assert client.post(route,json=body).status_code == 403
+        auth = {"Authorization":"Bearer syai_" + "a"*43}
+        assert client.post(route,json=body,headers=auth).status_code == 403
+        assert calls == []
+        allowed = True
+        response = client.post(route,json=body,headers=auth)
+        assert response.status_code == 200 and response.json() == dict(shopId="11", items=history)
+        assert calls == [(principal.token_id, window, "11", [PRODUCT])]
