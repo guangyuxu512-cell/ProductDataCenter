@@ -261,6 +261,61 @@ test('采集商品优先显示来源 ID，聚水潭来源可筛选和打开', as
   await expect(dialog).not.toContainText('手动创建')
 })
 
+test('筛选在按钮右侧同排展开，小窗口改用右侧抽屉，列表不下移且筛选条件保留', async ({ page }) => {
+  const { listRequests } = await fixtures(page)
+  await page.setViewportSize({ width: 1920, height: 900 })
+  await page.goto('/#/products')
+  const toggle = page.getByRole('button', { name: '筛选', exact: true })
+  const panel = page.getByRole('region', { name: '筛选条件' })
+  const table = page.getByRole('columnheader', { name: '商品信息' })
+  await expect(table).toBeVisible()
+  const initialTop = await table.evaluate(node => node.getBoundingClientRect().top)
+  await toggle.click()
+  for (const width of [1920, 1440, 1366]) {
+    await page.setViewportSize({ width, height: 900 })
+    const button = (await toggle.boundingBox())!
+    const fields = (await panel.boundingBox())!
+    const refresh = (await page.getByRole('button', { name: '刷新', exact: true }).boundingBox())!
+    expect(fields.x).toBeGreaterThanOrEqual(button.x + button.width)
+    expect(fields.x + fields.width).toBeLessThanOrEqual(refresh.x)
+    expect(fields.y).toBeCloseTo(button.y, 0)
+    expect(fields.height).toBeLessThanOrEqual(button.height)
+    expect(await table.evaluate(node => node.getBoundingClientRect().top)).toBe(initialTop)
+  }
+  await panel.getByLabel('来源平台').click()
+  await page.locator('.n-base-select-option:visible').filter({ hasText: '拼多多' }).click()
+  await expect.poll(() => listRequests.at(-1)?.searchParams.get('platform')).toBe('pinduoduo')
+  const enterTime = async (placeholder: string, value: string) => {
+    const input = panel.getByPlaceholder(placeholder)
+    await input.click()
+    await input.fill(value)
+    await input.press('Enter')
+    await input.press('Tab')
+  }
+  await enterTime('采集开始时间', '2026-12-08 10:20:30')
+  await page.setViewportSize({ width: 900, height: 620 })
+  const drawer = page.locator('.n-drawer')
+  await expect(drawer).toBeVisible()
+  await expect(drawer).toContainText('拼多多')
+  await expect(drawer.getByPlaceholder('采集开始时间')).toHaveValue('2026-12-08 10:20:30')
+  await enterTime('采集结束时间', '2026-12-07 12:05:30')
+  await drawer.getByRole('button', { name: '应用筛选' }).click()
+  await expect(page.getByText('采集开始时间不能晚于结束时间')).toBeVisible()
+  await enterTime('采集结束时间', '2026-12-31 12:05:30')
+  await drawer.getByRole('button', { name: '应用筛选' }).click()
+  await expect(drawer).toBeHidden()
+  await expect.poll(() => listRequests.at(-1)?.searchParams.get('capturedToTime')).toBe('2026-12-31T12:05:30')
+  expect(listRequests.at(-1)?.searchParams.get('capturedFromTime')).toBe('2026-12-08T10:20:30')
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+  await toggle.click()
+  await panel.getByRole('button', { name: '重置' }).click()
+  await expect.poll(() => listRequests.at(-1)?.searchParams.get('platform') || '').toBe('')
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await expect(page.locator('.library-toolbar')).toContainText('全部平台')
+  await toggle.click()
+  await expect(panel).toBeHidden()
+})
+
 test('聚水潭来源类目与抖店目标类目分开显示和保存', async ({ page }) => {
   await fixtures(page)
   const id = 'manual:12345678901234567890'
@@ -479,6 +534,11 @@ test('AI 状态读取失败可重试，排除分组仍可查看历史', async ({
 
 test('商品列表显示真实来源店铺并区分 AI 无记录，常用宽屏无需横滚', async ({ page }) => {
   await fixtures(page)
+  const groupName = '摩托车/电动车/自行车用品'
+  const groups = Array.from({ length: 26 }, (_, i) => ({
+    groupId: String(i), name: i === 0 ? groupName : `分类 ${i}`, productCount: 123,
+  }))
+  await page.route('**/api/v1/product-groups', route => route.fulfill({ json: { groups } }))
   const secondId = String(BigInt(firstId) + 1n)
   const baseState = { stageGroupId: null, stageGroupName: '百货【已优化】', status: 'pending',
     participation: 'active', failureCount: 0, failureReason: '', lastFailureAt: null, manualGroupId: null,
@@ -512,17 +572,23 @@ test('商品列表显示真实来源店铺并区分 AI 无记录，常用宽屏�
   await expect(second.getByRole('button', { name: `${secondId} AI 待处理` })).toBeVisible()
   const columnWidth = (name: string) => page.getByRole('columnheader', { name, exact: true })
     .evaluate(cell => cell.getBoundingClientRect().width)
+  const group = page.getByRole('button', { name: groupName, exact: true })
+  await expect(group.locator('small')).toHaveText('123')
   for (const width of [1366, 1440, 1600, 1920, 2560]) {
     await page.setViewportSize({ width, height: 900 })
     const scroll = page.locator('.data-table .n-scrollbar-container').first()
     await expect.poll(() => scroll.evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1)
     await expect.poll(() => columnWidth('商品信息')).toBeLessThanOrEqual(400)
     expect(await first.locator('.product-info-cell__id-text').evaluate(id => id.scrollWidth - id.clientWidth)).toBeLessThanOrEqual(1)
-    if (width >= 1920) {
-      for (const name of ['分组 / 类目', '预检结果', 'AI 进度']) {
-        await expect.poll(() => columnWidth(name)).toBeGreaterThan(200)
-      }
-    }
+    const railWidth = await page.locator('.library-rail').evaluate(nav => nav.clientWidth)
+    expect(railWidth).toBeGreaterThanOrEqual(width >= 1920 ? 260 : 210)
+    expect(await group.getByText(groupName).evaluate(label =>
+      label.scrollWidth <= label.clientWidth + 1 && label.scrollHeight <= label.clientHeight + 1
+      && label.getBoundingClientRect().right <= label.nextElementSibling!.getBoundingClientRect().left)).toBe(true)
+    expect(await columnWidth('来源 / 采集时间')).toBeGreaterThanOrEqual(178)
+    expect(await columnWidth('预检结果')).toBeLessThanOrEqual(161)
+    expect(await columnWidth('AI 进度')).toBeLessThanOrEqual(153)
+    if (width >= 1920) expect(await columnWidth('分组 / 类目')).toBeGreaterThan(200)
   }
   await first.getByRole('button', { name: `${firstId} AI 暂无记录` }).click()
   await expect(page.getByRole('dialog').filter({ hasText: 'AI 处理记录' })).toContainText('商品可能以前已由人工或其他系统处理')
@@ -640,12 +706,15 @@ test('中控布局、内部滚动、详情、复制和分页总数复用', async
   await expect(page.locator('.n-data-table-tbody tr').first().getByText('19.99–29.99')).toBeVisible()
   const metrics = await page.evaluate(() => {
     const sidebar = document.querySelector('.library-rail')!.getBoundingClientRect()
+    const brand = document.querySelector('.library-top strong')!.getBoundingClientRect()
     const topbar = document.querySelector('.library-top')!.getBoundingClientRect()
     const outer = document.querySelector('.library-content')!
-    return { sidebar: sidebar.width, topbar: topbar.height, outerHeight: outer.clientHeight,
+    return { sidebar: sidebar.width, brand: brand.width, topbar: topbar.height, outerHeight: outer.clientHeight,
       outerScroll: outer.scrollHeight, scrollWidth: document.documentElement.scrollWidth, width: innerWidth }
   })
-  expect(metrics.sidebar).toBe(172); expect(metrics.topbar).toBe(52)
+  expect(metrics.sidebar).toBeGreaterThanOrEqual(216)
+  expect(metrics.sidebar).toBe(metrics.brand)
+  expect(metrics.topbar).toBe(52)
   expect(metrics.scrollWidth).toBeLessThanOrEqual(metrics.width)
   expect(metrics.outerScroll).toBeLessThanOrEqual(metrics.outerHeight + 1)
   await page.evaluate(() => { Object.defineProperty(navigator, 'clipboard', { configurable: true,

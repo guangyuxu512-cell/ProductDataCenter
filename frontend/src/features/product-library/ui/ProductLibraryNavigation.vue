@@ -55,7 +55,7 @@ const folders = computed(() => [
       <AppButton v-for="group in folders" :key="group.groupId" tone="text" block
         :aria-label="group.name" :aria-pressed="activeGroup === group.groupId" @click="$emit('group', group.groupId)">
         <LayoutGrid v-if="!group.groupId" :size="15" /><Folder v-else :size="15" />
-        <NEllipsis :tooltip="true">{{ group.name }}</NEllipsis>
+        <NEllipsis class="group-name" :line-clamp="2">{{ group.name }}</NEllipsis>
         <small>{{ group.count?.toLocaleString() ?? '—' }}</small>
       </AppButton>
     </nav>
@@ -117,12 +117,22 @@ small { font-size: 12px; font-variant-numeric: tabular-nums; font-weight: 500; o
 .rail-heading button { padding: var(--space-1); }
 .library-rail nav { overflow-y: auto; scrollbar-width: thin; }
 .library-rail :deep(nav button), .manage {
-  height: 36px;
+  min-height: 36px;
+  height: auto;
+  padding-block: var(--space-1);
   padding-inline: var(--space-2);
   margin-bottom: var(--space-1);
   color: var(--text-secondary);
 }
 .library-rail :deep(.n-button__content) { min-width: 0; width: 100%; gap: var(--space-2); justify-content: start; }
+.library-rail :deep(.group-name) {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: var(--line-height-compact);
+  text-align: left;
+  text-wrap: balance;
+}
 .library-rail :deep(svg), small { flex-shrink: 0; }
 .library-rail small { margin-left: auto; }
 .library-rail :deep(nav button[aria-pressed=true]) {

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, h, ref, watch } from 'vue'
 import { useQuery } from '@tanstack/vue-query'
+import { createReusableTemplate, useMediaQuery } from '@vueuse/core'
 import { useRoute } from 'vue-router'
 import { NDatePicker, NEllipsis, NFormItem, NSpin, NTooltip, useMessage, type DataTableColumns } from 'naive-ui'
 import { ProductInfoCell } from '@/entities/product'
@@ -8,7 +9,7 @@ import { PlatformDisplay } from '@/entities/platform'
 import { Plus, RefreshCw, SlidersHorizontal } from '@lucide/vue'
 import { DataTable, FilterBar, FilterField, FormDialog,
   ManagementListSection, PaginationBar, TableToolbar } from '@/shared/components'
-import { AppButton, AppInput, AppOverlayHost, AppSelect } from '@/shared/ui'
+import { AppButton, AppDrawer, AppInput, AppOverlayHost, AppSelect } from '@/shared/ui'
 import { useProductLibrary } from '../model/useProductLibrary'
 import { capturedTime, OPERATIONS_SOURCE, platformCode, priceRange } from '../model/format'
 import { deleteProducts, exportProducts, fetchAiWorkflow, fetchAutoPrechecks, fetchListingReadiness, fetchListingClosureProducts, moveProducts, queuePrechecks, resolveProductCategories } from '../api/products'
@@ -34,6 +35,8 @@ const keyword = ref(''), capturedFrom = ref<string | null>(null), capturedTo = r
 const managerOpen = ref(false), moveOpen = ref(false), moveTarget = ref('ungrouped'), moveIds = ref<string[]>([]), busy = ref(false)
 const aiDetailId = ref<string | null>(null)
 const filtering = ref(false)
+const useFilterDrawer = useMediaQuery('(max-width: 1365px)')
+const [DefineFilters, LibraryFilters] = createReusableTemplate()
 const listingClosureId = ref<string | null>(null)
 const manualOpen = ref(false), manualSeed = ref('')
 const manualProduct = ref<LibraryProduct | null>(null)
@@ -162,6 +165,7 @@ function search() {
     message.error('采集开始时间不能晚于结束时间'); return
   }
   Object.assign(filters, { query: keyword.value, capturedFrom: capturedFrom.value ?? '', capturedTo: capturedTo.value ?? '', page: 1 })
+  if (useFilterDrawer.value) filtering.value = false
   void refresh()
 }
 
@@ -446,7 +450,7 @@ const columns = computed<DataTableColumns<ProductRow>>(() => [
     h(NEllipsis, { tooltip: true }, () => row.group_name || '未分组'),
     h(NEllipsis, { tooltip: true, class: 'library-sub' }, () => categoryPath(row)),
   ]) },
-  { title: '来源 / 采集时间', key: 'source_platform', width: '16.5%', render: row => {
+  { title: '来源 / 采集时间', key: 'source_platform', width: 'var(--library-source-width, auto)', render: row => {
     const code = platformCode(row.source_platform)
     const platform = code === 'jushuitan' ? '聚水潭' : code ? h(PlatformDisplay, { code }) : (row.source_platform || '—')
     return h('div', { class: 'library-stack' }, [
@@ -457,12 +461,13 @@ const columns = computed<DataTableColumns<ProductRow>>(() => [
       h('span', { class: 'library-sub' }, capturedTime(row.captured_at)),
     ])
   } },
-  { title: '当前价格', key: 'price', width: '10%', render: row => priceRange(row) },
-  { title: '预检结果', key: 'checks', render: row => h('div', { class: 'library-stack' }, [
+  { title: '当前价格', key: 'price', width: 'clamp(108px, 8vw, 176px)', render: row => priceRange(row) },
+  { title: '预检结果', key: 'checks', width: 'clamp(124px, 8vw, 160px)', render: row => h('div', { class: 'library-stack' }, [
     capabilities.data.value?.autoPrecheck ? renderPrecheckStatus(row.product_id) : null,
     renderListingCheck(row.product_id), renderListingStatus(row.product_id),
   ]) },
-  { title: filters.review ? '待人工原因' : 'AI 进度', key: 'ai_workflow', render: row =>
+  { title: filters.review ? '待人工原因' : 'AI 进度', key: 'ai_workflow',
+    width: filters.review ? 'clamp(140px, 11vw, 232px)' : 'clamp(120px, 7.5vw, 152px)', render: row =>
     h('div', { class: 'library-stack' }, [renderAiStatus(row.product_id), renderClosureStatus(row.product_id)]) },
   { title: '操作', key: 'actions', width: 144, fixed: 'right', align: 'center', render: (row) => h('div', { class: 'product-library-actions' }, [
     filters.review ? h(AppButton, { tone: 'link', size: 'small', onClick: () => { aiDetailId.value = row.product_id } },
@@ -483,12 +488,32 @@ const columns = computed<DataTableColumns<ProductRow>>(() => [
       :counts="summaries.data.value" :counts-error="summaries.isError.value"
       @manage="managerOpen = true" @group="selectGroup" @view="selectView" />
     <main class="library-content">
-      <TableToolbar>
-        <AppInput v-model="keyword" placeholder="搜索商品标题、ID、店铺或类目" aria-label="商品搜索"
+      <DefineFilters>
+        <FilterBar class="library-filters" :class="{ 'library-filters--drawer': useFilterDrawer }">
+          <FilterField width="xs"><AppSelect v-model="filters.platform" :options="platformOptions" aria-label="来源平台" /></FilterField>
+          <FilterField width="md">
+            <NDatePicker type="datetime" :formatted-value="capturedFrom" value-format="yyyy-MM-dd'T'HH:mm:ss"
+              format="yyyy-MM-dd HH:mm:ss" placeholder="采集开始时间" clearable
+              @update:formatted-value="capturedFrom = typeof $event === 'string' ? $event : null" />
+          </FilterField>
+          <FilterField width="md">
+            <NDatePicker type="datetime" :formatted-value="capturedTo" value-format="yyyy-MM-dd'T'HH:mm:ss"
+              format="yyyy-MM-dd HH:mm:ss" placeholder="采集结束时间" clearable
+              @update:formatted-value="capturedTo = typeof $event === 'string' ? $event : null" />
+          </FilterField>
+          <template #actions>
+            <AppButton @click="resetFilters">重置</AppButton>
+            <AppButton @click="search">应用筛选</AppButton>
+          </template>
+        </FilterBar>
+      </DefineFilters>
+      <TableToolbar class="library-toolbar">
+        <AppInput v-model="keyword" class="library-search" placeholder="搜索商品标题、ID、店铺或类目" aria-label="商品搜索"
           clearable @keyup.enter="search" @update:model-value="!$event && filters.query && (filters.query = '')" />
         <AppButton @click="search">查询</AppButton>
         <AppButton :aria-expanded="filtering" :tone="filters.platform || filters.capturedFrom || filters.capturedTo ? 'primary' : 'secondary'"
           @click="filtering = !filtering"><SlidersHorizontal :size="15" />筛选</AppButton>
+        <LibraryFilters v-if="filtering && !useFilterDrawer" />
         <template #actions>
           <AppButton aria-label="刷新" title="刷新" @click="refresh"><RefreshCw :size="15" /></AppButton>
           <AppButton tone="primary" :disabled="busy || !capabilities.data.value?.productEdit" @click="openManual">
@@ -496,20 +521,9 @@ const columns = computed<DataTableColumns<ProductRow>>(() => [
           </AppButton>
         </template>
       </TableToolbar>
-      <FilterBar v-if="filtering" density="compact">
-      <FilterField width="sm"><AppSelect v-model="filters.platform" :options="platformOptions" aria-label="来源平台" /></FilterField>
-      <FilterField width="md">
-        <NDatePicker type="datetime" :formatted-value="capturedFrom" value-format="yyyy-MM-dd'T'HH:mm:ss"
-          format="yyyy-MM-dd HH:mm:ss" placeholder="采集开始时间" clearable
-          @update:formatted-value="capturedFrom = typeof $event === 'string' ? $event : null" />
-      </FilterField>
-      <FilterField width="md">
-        <NDatePicker type="datetime" :formatted-value="capturedTo" value-format="yyyy-MM-dd'T'HH:mm:ss"
-          format="yyyy-MM-dd HH:mm:ss" placeholder="采集结束时间" clearable
-          @update:formatted-value="capturedTo = typeof $event === 'string' ? $event : null" />
-      </FilterField>
-      <template #actions><AppButton @click="resetFilters">重置</AppButton><AppButton @click="search">应用筛选</AppButton></template>
-      </FilterBar>
+      <AppDrawer v-if="useFilterDrawer" v-model:show="filtering" title="筛选" size="sm">
+        <LibraryFilters />
+      </AppDrawer>
       <ManagementListSection density="compact">
       <TableToolbar v-if="selected.length || precheckRunning" density="compact">
         <span v-if="selected.length">已选 {{ selected.length }} 项</span>
@@ -524,7 +538,7 @@ const columns = computed<DataTableColumns<ProductRow>>(() => [
       <DataTable class="product-library-table" :columns="columns" :data="rows" :loading="list.isFetching.value && (!backgroundRefreshing || list.isPlaceholderData.value)"
         :inert="(list.isFetching.value && (!backgroundRefreshing || list.isPlaceholderData.value)) || undefined"
         :error="list.error.value && !list.data.value ? errorText(list.error.value) : null" :row-key="(row: ProductRow) => row.product_id"
-        :checked-row-keys="selected" :scroll-x="1160" viewport="fill" appearance="list" show-header-when-empty
+        :checked-row-keys="selected" :scroll-x="1104" viewport="fill" appearance="list" show-header-when-empty
          :empty-description="filters.review ? '没有待人工商品' : '暂无商品'" @update:checked-row-keys="selected = $event.map(String)" @retry="refresh" />
       <PaginationBar :inert="(list.isFetching.value && (!backgroundRefreshing || list.isPlaceholderData.value)) || undefined" :page="filters.page" :page-size="filters.pageSize" :item-count="total" density="compact"
         @update:page="filters.page = $event" @update:page-size="filters.pageSize = $event; filters.page = 1" />
@@ -566,7 +580,7 @@ const columns = computed<DataTableColumns<ProductRow>>(() => [
 
 <style scoped>
 .product-library-workspace {
-  --library-rail: 172px;
+  --library-rail: clamp(216px, 16vw, 280px);
   --layout-topbar-height: 52px;
   position: relative;
   isolation: isolate;
@@ -588,15 +602,28 @@ const columns = computed<DataTableColumns<ProductRow>>(() => [
   min-height: 0;
 }
 .library-content :deep(.management-list-section) { padding: 0; border: 0; box-shadow: none; }
-.library-content :deep(.table-toolbar__leading .app-field) { width: clamp(180px, 24vw, 400px); }
+.library-toolbar :deep(.table-toolbar__leading) { flex: 1; min-width: 0; gap: var(--space-2); }
+.library-toolbar .library-search { width: clamp(180px, 24vw, 400px); }
+.library-filters { flex: none; padding: 0; border: 0; gap: var(--space-2); }
+.library-filters :deep(.filter-bar__fields) { flex-wrap: nowrap; gap: var(--space-2); }
+.library-filters:not(.library-filters--drawer) :deep(.filter-field--md) { flex-basis: 196px; width: 196px; }
+.library-filters--drawer, .library-filters--drawer :deep(.filter-bar__fields) {
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-3);
+}
+.library-filters--drawer :deep(.filter-field) { flex: auto; width: 100%; }
 .library-content :deep(.table-toolbar .n-button__content) { gap: var(--space-2); }
 .library-content :deep(.library-stack) { display: grid; gap: var(--space-1); grid-template-columns: minmax(0, 1fr); }
-.library-content :deep(.library-stack button) { text-align: left; }
+.library-content :deep(.library-stack button) { text-align: left; white-space: normal; }
 .library-content :deep(.library-sub) { color: var(--text-secondary); font-size: 12px; }
 .library-content :deep(.library-source) { display: flex; align-items: center; gap: var(--space-2); }
 .library-content :deep(.library-source > :first-child) { flex: none; }
+@media (max-width: 1480px) {
+  .product-library-workspace { --library-source-width: 180px; }
+}
 @media (max-width: 960px) {
-  .product-library-workspace { --library-rail: 148px; }
+  .product-library-workspace { --library-rail: 180px; }
   .library-content { overflow: auto; }
   .library-content :deep(.table-toolbar) { flex-wrap: wrap; }
 }
