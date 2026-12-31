@@ -439,14 +439,14 @@ function productSaved(id: string, revision?: number | null) {
 
 const columns = computed<DataTableColumns<ProductRow>>(() => [
   { type: 'selection', width: 40, fixed: 'left' },
-  { title: '商品信息', key: 'title', minWidth: 244, fixed: 'left', render: row => h(ProductInfoCell, {
+  { title: '商品信息', key: 'title', width: 'clamp(280px, 19vw, 400px)', fixed: 'left', render: row => h(ProductInfoCell, {
     title: row.title, productId: row.source_product_id || row.product_id, imageUrl: row.main_image_url, density: 'compact',
   }) },
-  { title: '分组 / 类目', key: 'group_name', width: 164, render: row => h('div', { class: 'library-stack' }, [
+  { title: '分组 / 类目', key: 'group_name', render: row => h('div', { class: 'library-stack' }, [
     h(NEllipsis, { tooltip: true }, () => row.group_name || '未分组'),
     h(NEllipsis, { tooltip: true, class: 'library-sub' }, () => categoryPath(row)),
   ]) },
-  { title: '来源 / 采集时间', key: 'source_platform', width: 192, render: row => {
+  { title: '来源 / 采集时间', key: 'source_platform', width: '16.5%', render: row => {
     const code = platformCode(row.source_platform)
     const platform = code === 'jushuitan' ? '聚水潭' : code ? h(PlatformDisplay, { code }) : (row.source_platform || '—')
     return h('div', { class: 'library-stack' }, [
@@ -457,14 +457,14 @@ const columns = computed<DataTableColumns<ProductRow>>(() => [
       h('span', { class: 'library-sub' }, capturedTime(row.captured_at)),
     ])
   } },
-  { title: '当前价格', key: 'price', width: 112, render: row => priceRange(row) },
-  { title: '预检结果', key: 'checks', width: 144, render: row => h('div', { class: 'library-stack' }, [
+  { title: '当前价格', key: 'price', width: '10%', render: row => priceRange(row) },
+  { title: '预检结果', key: 'checks', render: row => h('div', { class: 'library-stack' }, [
     capabilities.data.value?.autoPrecheck ? renderPrecheckStatus(row.product_id) : null,
     renderListingCheck(row.product_id), renderListingStatus(row.product_id),
   ]) },
-  { title: filters.review ? '待人工原因' : 'AI 进度', key: 'ai_workflow', width: 145, render: row =>
+  { title: filters.review ? '待人工原因' : 'AI 进度', key: 'ai_workflow', render: row =>
     h('div', { class: 'library-stack' }, [renderAiStatus(row.product_id), renderClosureStatus(row.product_id)]) },
-  { title: '操作', key: 'actions', width: 118, fixed: 'right', align: 'center', render: (row) => h('div', { class: 'product-library-actions' }, [
+  { title: '操作', key: 'actions', width: 144, fixed: 'right', align: 'center', render: (row) => h('div', { class: 'product-library-actions' }, [
     filters.review ? h(AppButton, { tone: 'link', size: 'small', onClick: () => { aiDetailId.value = row.product_id } },
       () => canResumeAi.value ? '处理' : '查看') : null,
     h(AppButton, { tone: 'link', size: 'small', onClick: () => { detailId.value = row.product_id } }, () => '编辑'),
@@ -609,7 +609,6 @@ const columns = computed<DataTableColumns<ProductRow>>(() => [
 }
 .product-library-table :deep(.n-data-table-th),
 .product-library-table :deep(.n-data-table-td) { padding-left:var(--space-2); padding-right:var(--space-2); }
-.product-library-table :deep(.product-library-actions) { gap:var(--space-2); }
 .library-content .product-library-table :deep(:is(.n-data-table-th,.n-data-table-td):not(:first-child,:last-child)) {
   text-align: left;
 }
@@ -629,7 +628,14 @@ const columns = computed<DataTableColumns<ProductRow>>(() => [
 .library-content .product-library-table :deep(.product-library-precheck span) { font-size: 13px; }
 
 :global(.product-library-ai-status) { max-width:100%; overflow:hidden; }
-:global(.product-library-ai-status > span) { overflow:hidden; text-overflow:ellipsis; }
+:global(.product-library-ai-status > span) {
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:normal;
+  overflow-wrap:anywhere;
+  text-wrap:balance;
+  text-align:left;
+}
 :global(.product-library-precheck) { display:inline-flex; align-items:center; gap:4px; min-width:0; padding:0; border:0; background:transparent; font:inherit; white-space:nowrap; }
 :global(.product-library-precheck:not(:disabled)) { cursor:pointer; }
 :global(.product-library-precheck--idle) { color:var(--text-secondary); }
