@@ -57,6 +57,7 @@ export interface LibraryProduct {
   platform: ProductSourcePlatform
   title: string
   shopName?: string
+  fromOperations?: boolean
   skuCount?: number
   mainImageCount?: number
   detailImageCount?: number

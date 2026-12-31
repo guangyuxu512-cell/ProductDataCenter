@@ -1,17 +1,15 @@
 """Claim and finish automatic checks without modifying product packages."""
 from copy import deepcopy
 import json
-import logging
 from sqlalchemy import Engine, text
 from app.modules.products.queries import group_scope_sql
 from app.modules.products.title import title_units
-from .group_rules import GroupRuleStore, GroupRules, RulesUnavailable, destination
+from .ledger import PrecheckReceipts
 
 
 _WAITING_WORKER_RESULT = "worker_result_pending"
 _WAITING_WORKER_DEVICE = "worker_dispatch_unavailable"
 SESSION_READ_INCOMPLETE_MESSAGE = "读取本机店铺会话未完成"
-log = logging.getLogger(__name__)
 
 
 def present_result(result):
@@ -20,6 +18,8 @@ def present_result(result):
         return result
     value = deepcopy(result)
     value.pop("_worker_receipt", None)
+    value.pop("groupRoutingMoved", None)
+    value.pop("groupRoutingError", None)
     issues = value.get("issues")
     details = value.get("issueDetails")
     def obsolete(message):
@@ -54,10 +54,9 @@ def present_result(result):
 
 
 class PrecheckQueue:
-    def __init__(self, engine: Engine, group_rules: GroupRuleStore | None = None, workflow_store=None):
+    def __init__(self, engine: Engine, *, receipts: PrecheckReceipts | None = None):
         self.engine = engine
-        self.group_rules = group_rules
-        self.workflow_store = workflow_store
+        self.receipts = receipts
 
     def claim(self, limit: int) -> list[dict]:
         with self.engine.begin() as conn:
@@ -100,69 +99,16 @@ class PrecheckQueue:
                  "updatedAt": row["updated_at"]} for row in rows]
 
     def complete(self, claim: dict, result: dict) -> bool:
-        if self.group_rules is not None:
-            try:
-                with self.group_rules.snapshot() as config:
-                    return self._complete(claim, result, config)
-            except RulesUnavailable:
-                # A settings failure must not invent a routing decision or
-                # prevent the product's actual validation result being saved.
-                log.warning("自动分组规则读取失败；商品未自动移动")
-                result = {**result, "groupRoutingError": "自动分组规则读取失败"}
-        return self._complete(claim, result, GroupRules())
-
-    def _complete(self, claim: dict, result: dict, config: GroupRules) -> bool:
-        # A product edit locks the product before the precheck row via the
-        # collector trigger. Take the same lock order when a rule may move it.
-        eligible = any(rule.enabled for rule in config.rules) and present_result(result).get("status") in {
-            "ready", "needs_completion", "needs_category"}
+        # Only an accepted revision may produce a receipt. No rules or product writes.
         with self.engine.begin() as conn:
-            target = None
-            if eligible:
-                product = conn.execute(text("SELECT group_id::text FROM products WHERE product_id=:product_id FOR UPDATE"),
-                                       claim).first()
-                if product is not None:
-                    protected = False
-                    if self.workflow_store is not None:
-                        try:
-                            workflow_config = self.workflow_store.config()
-                            workflow = self.workflow_store.read([claim["product_id"]]).get(claim["product_id"])
-                            manual = str(workflow_config.manualGroupId) if workflow_config.manualGroupId else None
-                            tracked_groups = set()
-                            if workflow:
-                                if workflow.get("status") == "routing":
-                                    pending = workflow.get("pendingMove") or {}
-                                    tracked_groups.update((pending.get("sourceGroupId"), pending.get("targetGroupId")))
-                                elif workflow.get("status") == "manual":
-                                    tracked_groups.add(workflow.get("manualGroupId"))
-                                elif workflow.get("status") == "conflict":
-                                    tracked_groups.add(workflow.get("conflictGroupId"))
-                                else:
-                                    tracked_groups.add(workflow.get("stageGroupId"))
-                            protected = bool(manual and product[0] == manual) or product[0] in tracked_groups
-                        except Exception:
-                            # Never move potentially in-progress/manual work if
-                            # its service-owned state cannot be checked.
-                            protected = True
-                            result = {**result, "groupRoutingError": "AI 处理状态暂不可用"}
-                    if not protected:
-                        target = destination(config, product[0], present_result(result)["status"])
-                if target and target != "ungrouped":
-                    exists = conn.execute(text("SELECT group_id FROM product_groups WHERE group_id::text=:target FOR KEY SHARE"),
-                                          {"target": target}).first()
-                    if exists is None:
-                        target = None
-                        result = {**result, "groupRoutingError": "自动分组目标不存在"}
-            if target:
-                result = {**result, "groupRoutingMoved": True}
-            done = conn.execute(text("""UPDATE product_prechecks SET state='done', result=CAST(:result AS jsonb),
+            saved = conn.execute(text("""UPDATE product_prechecks SET state='done', result=CAST(:result AS jsonb),
                 lease_until=NULL, last_error=NULL, updated_at=now()
-                WHERE product_id=:product_id AND revision=:revision AND attempts=:attempts AND state='running'"""),
-                {**claim, "result": json.dumps(result, ensure_ascii=False)}).rowcount
-            if done and target:
-                conn.execute(text("UPDATE products SET group_id=CAST(:target AS uuid) WHERE product_id=:product_id"),
-                             {"product_id": claim["product_id"], "target": None if target == "ungrouped" else target})
-        return bool(done)
+                WHERE product_id=:product_id AND revision=:revision AND attempts=:attempts AND state='running'
+                RETURNING updated_at, (SELECT group_id::text FROM products WHERE product_id=:product_id) AS category"""),
+                {**claim, "result": json.dumps(result, ensure_ascii=False)}).first()
+        if saved and self.receipts:
+            self.receipts.record(claim, present_result(result), saved.updated_at, saved.category)
+        return saved is not None
 
     def wait_for_worker(self, claim: dict) -> bool:
         """Wait for a pushed result; reclaim only if it has not arrived."""

@@ -39,9 +39,6 @@ def capabilities(principal: Annotated[Principal, Depends(require_api_access)]):
     settings = get_settings()
     can = principal.has
     return Capabilities(groupWrites=settings.enable_group_writes and all(can(p) for p in ("group.create", "group.update", "group.delete", "group.assign")),
-                        autoGroupRules=not settings.ai_ledger_token_file and settings.enable_group_writes and principal.groups is None
-                        and settings.configured_precheck_group_rules() is not None
-                        and all(can(p) for p in ("group.read", "group.assign", "precheck.run", "precheck.group_rules")),
                         productEdit=settings.enable_product_writes and all(can(p) for p in ("product.read", "product.create", "product.update", "product.delete", "image.upload")),
                         export=can("product.export"), categoryLookup=settings.douyin_category_lookup_enabled and precheck_execution_enabled(settings) and can("category.read"),
                         autoPrecheck=settings.auto_precheck_enabled and can("precheck.read") and can("precheck.run"),
@@ -50,11 +47,8 @@ def capabilities(principal: Annotated[Principal, Depends(require_api_access)]):
                         sourceProductIdentity=True,
                         jushuitanSupplierName=True,
                         aiWorkflow=settings.configured_ai_workflow() is not None and can("product.read"),
-                        aiWorkflowManage=not settings.ai_ledger_token_file and settings.configured_ai_workflow() is not None and settings.enable_group_writes
-                        and principal.groups is None and all(can(p) for p in ("group.read", "group.assign", "precheck.group_rules")),
-                        listingClosureManage=not settings.ai_ledger_token_file and settings.listing_closure_enabled and settings.configured_listing_closure() is not None
-                        and settings.enable_group_writes and principal.groups is None
-                        and all(can(p) for p in ("group.read", "group.assign", "listing.manage")),
+                        workflowReview=settings.configured_ai_workflow() is not None and can("product.read"),
+                        reviewWrite=settings.enable_product_writes and can("product.read") and can("product.update"),
                         listingClosureRead=settings.listing_closure_enabled and settings.configured_listing_closure() is not None
                         and all(can(p) for p in ("listing.read", "product.read")),
                         permissions=sorted(principal.permissions), groupIds=sorted(principal.groups) if principal.groups is not None else None)
@@ -62,6 +56,17 @@ def capabilities(principal: Annotated[Principal, Depends(require_api_access)]):
 
 @router.get("/products", response_model=ProductPage, dependencies=[Depends(require_permission("product.read"))])
 def products(request: Request, service: Service, principal: Actor):
+    workflow = request.query_params.get("workflow")
+    if workflow:
+        if workflow != "review":
+            raise HTTPException(422, "商品任务筛选无效")
+        from app.modules.ai_workflow.store import WorkflowStore, WorkflowStoreUnavailable
+        try:
+            review_ids = WorkflowStore(get_settings().configured_ai_workflow()).review_ids()
+        except WorkflowStoreUnavailable:
+            raise HTTPException(503, "待人工记录暂不可读，请稍后重试") from None
+        return service.list_options(replace(parse_product_list_options(request.query_params),
+            allowed_groups=tuple(principal.groups) if principal.groups is not None else None, review_ids=review_ids))
     if principal.groups is None:
         return service.list(request.query_params)
     options = replace(parse_product_list_options(request.query_params), allowed_groups=tuple(principal.groups))
@@ -118,14 +123,6 @@ def rename_group(group_id: UUID, body: GroupName, service: Service, principal: A
 @router.delete("/product-groups/{group_id}", response_model=DeleteGroupResponse, dependencies=[Depends(require_permission("group.delete")), Depends(require_group_writes)])
 def delete_group(group_id: UUID, service: Service, principal: Actor):
     require_group(principal, group_id)
-    from app.modules.ai_workflow.store import WorkflowStore, WorkflowStoreUnavailable
-    workflow_path = get_settings().configured_ai_workflow()
-    if workflow_path:
-        try:
-            if WorkflowStore(workflow_path).config().manualGroupId == group_id:
-                raise HTTPException(409, "该分组用于待人工处理，请先修改 AI 处理规则")
-        except WorkflowStoreUnavailable:
-            raise HTTPException(503, "AI 处理规则暂不可用，无法安全删除分组") from None
     return service.delete_group(group_id)
 
 

@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
-import type { AiWorkflowState, ProductPatch } from '../src/features/product-library/api/products'
+import type { ProductPatch } from '../src/features/product-library/api/products'
 
 const firstId = '3760269504500859111'
 const image = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120"><rect width="120" height="120" fill="#e2e8f0"/><rect x="30" y="25" width="60" height="75" rx="8" fill="#94a3b8"/></svg>')
@@ -68,7 +68,29 @@ async function confirmImageLink(page: Page, value: string) {
   await page.getByRole('dialog').last().getByRole('button', { name: '确定', exact: true }).click()
 }
 
-test('逐店上架只计已确认在售，点击显示各店结果和冲突', async ({ page }) => {
+test('转入商品在列表和详情标明运营中心，其他商品仍显示原店铺', async ({ page }) => {
+  await fixtures(page)
+  const id = 'manual:913579'
+  const transferred = { ...product(id), shop_name: '', from_operations: true, source_product_id: firstId }
+  await page.route('**/api/v1/products?*', route => route.fulfill({ json: {
+    items: [transferred, product('3760269504500859112')], total: 2, totalIncluded: true, limit: 20, offset: 0,
+  } }))
+  await page.route('**/api/v1/products/' + encodeURIComponent(id), route => route.fulfill({ json: {
+    product: transferred, skus: [], images: [],
+  } }))
+  await page.goto('/#/products')
+  const rows = page.locator('.n-data-table-tbody tr')
+  const label = rows.first().getByText('运营中心转入', { exact: true })
+  await expect(label).toBeVisible()
+  expect(await label.evaluate(el => el.scrollWidth <= el.clientWidth &&
+    el.getBoundingClientRect().right <= el.closest('td')!.getBoundingClientRect().right)).toBe(true)
+  await expect(rows.first()).not.toContainText('未采集')
+  await expect(rows.nth(1).locator('.library-source')).toContainText('测试店铺')
+  await rows.first().getByRole('button', { name: '编辑', exact: true }).click()
+  await expect(page.getByRole('dialog').getByText('运营中心转入', { exact: true })).toBeVisible()
+})
+
+test('逐店上架只计已确认在售，不再提示旧转组冲突', async ({ page }) => {
   await fixtures(page)
   await page.route('**/api/v1/capabilities', (route) => route.fulfill({ json: {
     groupWrites: true, export: true, productEdit: false, importProducts: false, listingClosureRead: true,
@@ -90,32 +112,23 @@ test('逐店上架只计已确认在售，点击显示各店结果和冲突', as
   await expect(dialog).toContainText('店铺 11：已确认在售')
   await expect(dialog).toContainText('平台必填属性缺失')
   await expect(dialog).toContainText('执行超时，待核对')
-  await expect(dialog).toContainText('商品分组已变化')
+  await expect(dialog).not.toContainText('商品分组已变化')
 })
 
-test('上架完成与属性失败使用独立分组规则', async ({ page }) => {
+test('即使旧后台仍声明移组能力，也不再提供自动转组入口或读取旧规则', async ({ page }) => {
   await fixtures(page)
-  const published = '00000000-0000-4000-8000-000000000001'
-  const repair = '00000000-0000-4000-8000-000000000002'
-  const config = { version: 1, enabled: true, publishedGroupId: published, attributeFailedGroupId: repair }
-  let saved: unknown = null
-  await page.route('**/api/v1/capabilities', (route) => route.fulfill({ json: {
-    groupWrites: true, export: true, productEdit: false, importProducts: false, listingClosureManage: true,
+  const called: string[] = []
+  page.on('request', request => { if (/group-rules|ai-workflow\/config|listing-closure\/rules/.test(request.url())) called.push(request.url()) })
+  await page.route('**/api/v1/capabilities', route => route.fulfill({ json: {
+    groupWrites: true, autoGroupRules: true, aiWorkflowManage: true, listingClosureManage: true, productEdit: true,
   } }))
-  await page.route('**/api/v1/product-groups', (route) => route.fulfill({ json: { groups: [
-    { groupId: published, name: '已上架', productCount: 0 }, { groupId: repair, name: '待修正', productCount: 0 },
-  ] } }))
-  await page.route('**/api/v1/listing-closure/rules', (route) => {
-    if (route.request().method() === 'PUT') saved = route.request().postDataJSON()
-    return route.fulfill({ json: config })
-  })
   await page.goto('/#/products')
-  await page.getByRole('button', { name: '上架分组规则' }).click()
-  const dialog = page.getByRole('dialog')
-  await expect(dialog.getByLabel('已上架分组')).toBeVisible()
-  await expect(dialog.getByLabel('属性待修正分组')).toBeVisible()
-  await dialog.getByRole('button', { name: '保存规则' }).click()
-  await expect.poll(() => saved).toEqual(config)
+  await expect(page.getByRole('button', { name: '新建商品' })).toBeEnabled()
+  for (const name of ['商品库', '自动分组', 'AI 处理规则', '上架分组规则'])
+    await expect(page.getByRole('button', { name, exact: true })).toHaveCount(0)
+  await page.locator('.n-data-table-tbody tr').first().locator('.n-checkbox').click()
+  await expect(page.getByRole('button', { name: '移动分组', exact: true })).toBeEnabled()
+  expect(called).toEqual([])
 })
 
 test('上架反馈在商品库定位真实缺项，并支持从上架工具直达商品', async ({ page }) => {
@@ -237,6 +250,7 @@ test('采集商品优先显示来源 ID，聚水潭来源可筛选和打开', as
   await expect(row).toContainText(sourceId)
   await expect(row).toContainText('聚水潭')
   await expect(row).not.toContainText(internalId)
+  await page.getByRole('button', { name: '筛选', exact: true }).click()
   await page.getByLabel('来源平台').click()
   await page.locator('.n-base-select-option:visible').filter({ hasText: '聚水潭' }).click()
   await expect.poll(() => selectedPlatform).toBe('jushuitan')
@@ -365,103 +379,72 @@ test('后台刷新显示新采集商品，不遮罩表格或丢失编辑草稿',
   await expect(dialog.getByRole('textbox', { name: '商品标题' })).toHaveValue('未保存的草稿')
 })
 
-test('配置自动分组规则并重新打开读回', async ({ page }) => {
-  await fixtures(page)
-  let config: { version: number; rules: Array<Record<string, unknown>> } = { version: 0, rules: [] }
-  await page.route('**/api/v1/capabilities', (route) => route.fulfill({ json: {
-    groupWrites: true, autoGroupRules: true, autoPrecheck: true, export: true, productEdit: false, importProducts: false,
+test('顶部切视图，左栏选分类，切换清除选择且待人工按分类查询', async ({ page }) => {
+  const { listRequests } = await fixtures(page)
+  const groupId = '00000000-0000-4000-8000-000000000001'
+  await page.route('**/api/v1/capabilities', route => route.fulfill({ json: { groupWrites: true, workflowReview: true } }))
+  await page.route('**/api/v1/ai-workflow/review-counts', route => route.fulfill({ json: {
+    ungrouped: 58, review: 1, byGroup: { [groupId]: 1 },
   } }))
-  await page.route('**/api/v1/prechecks/query', (route) => route.fulfill({ json: { items: [] } }))
-  await page.route('**/api/v1/prechecks/group-rules', (route) => {
-    if (route.request().method() === 'PUT') {
-      const body = route.request().postDataJSON() as typeof config
-      config = { version: body.version + 1, rules: body.rules }
-    }
-    return route.fulfill({ json: config })
-  })
   await page.goto('/#/products')
-  await page.getByRole('button', { name: '自动分组', exact: true }).click()
-  const dialog = page.getByRole('dialog').filter({ hasText: '预检自动分组' })
-  await expect(dialog.getByText('还没有自动分组规则。')).toBeVisible()
-  await dialog.getByRole('button', { name: '添加规则' }).click()
-  await dialog.getByLabel('来源商品').click()
-  await page.locator('.n-base-select-option:visible').filter({ hasText: '全部商品' }).click()
-  await dialog.getByLabel('预检通过后移动到').click()
-  await page.locator('.n-base-select-option:visible').filter({ hasText: '正价品' }).click()
-  await dialog.getByLabel('未通过后移动到').click()
-  await page.locator('.n-base-select-option:visible').filter({ hasText: /^未分组$/ }).click()
-  await dialog.getByRole('button', { name: '保存规则' }).click()
-  await expect.poll(() => config.version).toBe(1)
-  expect(config.rules[0]).toMatchObject({ source: 'all', passed: '00000000-0000-4000-8000-000000000001', incomplete: 'ungrouped' })
-  await page.getByRole('button', { name: '自动分组', exact: true }).click()
-  await expect(dialog.getByText('规则 1', { exact: true })).toBeVisible()
-  await expect(dialog).toContainText('正价品')
+  const button = (name: string) => page.getByRole('button', { name, exact: true })
+  await expect(button('全部商品')).toContainText('60')
+  await button('未分组').click()
+  await expect.poll(() => listRequests.at(-1)?.searchParams.get('groupId')).toBe('ungrouped')
+  await page.locator('.n-data-table-tbody tr').first().locator('.n-checkbox').click()
+  await expect(page.getByText('已选 1 项')).toBeVisible()
+  await button('待人工').click()
+  await expect(page.getByText('已选 1 项')).toHaveCount(0)
+  await expect(button('正价品')).toContainText('1')
+  await button('正价品').click()
+  await expect.poll(() => listRequests.at(-1)?.searchParams.get('groupId')).toBe(groupId)
+  expect(listRequests.at(-1)?.searchParams.get('workflow')).toBe('review')
+  await button('全部商品').click()
+  await expect.poll(() => listRequests.at(-1)?.searchParams.has('workflow')).toBe(false)
+  await expect(button('全部分组')).toHaveAttribute('aria-pressed', 'true')
 })
 
-test('配置 AI 转人工规则并查看原分组和失败原因，人工可恢复', async ({ page }) => {
+test('同一商品两项待人工只显示一行，意见仅交回所选原任务，不移动商品', async ({ page }) => {
   await fixtures(page)
-  const origin = '00000000-0000-4000-8000-000000000011'
-  const manual = '00000000-0000-4000-8000-000000000012'
-  const listing = '00000000-0000-4000-8000-000000000013'
-  const attributes = '00000000-0000-4000-8000-000000000014'
-  let config = { version: 0, enabled: false, maxFailures: 3, manualGroupId: null as string | null, excludedGroupIds: [] as string[] }
-  let state: AiWorkflowState = { productId: firstId, stageGroupId: origin, stageGroupName: '待改图', status: 'manual', failureCount: 3,
-    failureReason: '图片替换失败', lastFailureAt: '2026-11-23T01:00:00Z', manualGroupId: manual, routingError: null,
-    updatedAt: '2026-11-23T01:00:00Z', history: [{ type: 'failed', groupId: origin, groupName: '待改图',
-      reason: '图片替换失败', at: '2026-11-23T01:00:00Z' }] }
-  let destination = ''
-  await page.route('**/api/v1/capabilities', (route) => route.fulfill({ json: {
-    groupWrites: true, aiWorkflow: true, aiWorkflowManage: true, productEdit: true, export: true,
-    permissions: ['product.read', 'product.update', 'group.assign'],
+  const answers: unknown[] = []
+  const groupId = '00000000-0000-4000-8000-000000000001'
+  const tasks = [
+    { label: '补属性', taskId: 'aa000000-0000-4000-8000-000000000001', sequence: 2, state: 'review', reason: '请确认材质' },
+    { label: '改图', taskId: 'bb000000-0000-4000-8000-000000000002', sequence: 5, state: 'review', reason: '请确认主图' },
+  ]
+  await page.route('**/api/v1/capabilities', route => route.fulfill({ json: {
+    productEdit: true, aiWorkflow: true, workflowReview: true, reviewWrite: true, groupWrites: false,
   } }))
-  await page.route('**/api/v1/product-groups', (route) => route.fulfill({ json: { groups: [
-    { groupId: origin, name: '待改图', productCount: 0 }, { groupId: manual, name: '待人工处理', productCount: 1 },
-    { groupId: listing, name: '待上架', productCount: 0 }, { groupId: attributes, name: '待完善属性', productCount: 0 },
-  ] } }))
-  await page.route('**/api/v1/products?*', (route) => route.fulfill({ json: {
-    items: [{ ...product(firstId), group_id: state.status === 'manual' ? manual : origin,
-      group_name: state.status === 'manual' ? '待人工处理' : '待改图' }], total: 1, totalIncluded: true, limit: 20, offset: 0,
+  await page.route('**/api/v1/ai-workflow/review-counts', route => route.fulfill({ json: {
+    ungrouped: 0, review: 1, byGroup: { [groupId]: 1 },
   } }))
-  await page.route('**/api/v1/ai-workflow/query', (route) => route.fulfill({ json: { items: [state] } }))
-  await page.route('**/api/v1/ai-workflow/config', (route) => {
-    if (route.request().method() === 'PUT') {
-      config = { ...route.request().postDataJSON(), version: config.version + 1 }
-    }
-    return route.fulfill({ json: config })
+  await page.route('**/api/v1/products?*', route => route.fulfill({ json: {
+    items: [{ ...product(firstId), group_name: '正价品', group_id: groupId }], total: 1, totalIncluded: true,
+  } }))
+  await page.route('**/api/v1/ai-workflow/query', route => route.fulfill({ json: { items: [{
+    productId: firstId, stageGroupName: '正价品', ledgerTasks: tasks, status: 'review', history: [],
+  }] } }))
+  await page.route('**/api/v1/ai-workflow/resume', route => {
+    answers.push(route.request().postDataJSON())
+    tasks[1].state = 'retry'
+    return route.fulfill({ json: { productId: firstId, ledgerTasks: tasks } })
   })
-  await page.route('**/api/v1/ai-workflow/resume', (route) => {
-    destination = route.request().postDataJSON().destination
-    state = { ...state, status: 'pending', failureCount: 0, failureReason: '', manualGroupId: null }
-    return route.fulfill({ json: state })
-  })
+  page.on('request', request => { if (request.url().endsWith('/products/group')) answers.push('unexpected move') })
   await page.goto('/#/products')
-  const row = page.locator('.n-data-table-tbody tr').filter({ hasText: firstId })
-  await expect(page.getByRole('columnheader', { name: 'AI处理状态' })).toBeVisible()
-  await expect(row.getByRole('button', { name: `${firstId} AI 待人工 · 3次` })).toBeVisible()
-  await page.getByRole('button', { name: 'AI 处理规则', exact: true }).click()
-  const rules = page.getByRole('dialog').filter({ hasText: 'AI 处理规则' })
-  await rules.getByRole('switch', { name: '启用自动转人工' }).click()
-  await rules.locator('[aria-label="排除分组"]').click()
-  await page.locator('.n-base-select-option:visible').filter({ hasText: /^待改图$/ }).click()
-  await page.locator('.n-base-select-option:visible').filter({ hasText: /^待完善属性$/ }).click()
-  await rules.getByRole('button', { name: '保存规则' }).click()
-  await expect.poll(() => config.version).toBe(1)
-  expect(config).toMatchObject({ enabled: true, maxFailures: 3, manualGroupId: manual, excludedGroupIds: [listing, origin, attributes] })
-  await page.getByRole('button', { name: 'AI 处理规则', exact: true }).click()
-  await expect(rules).toContainText('待改图')
-  await expect(rules).toContainText('待完善属性')
-  await rules.locator('[aria-label="排除分组"]').getByText('待改图', { exact: true }).locator('..')
-    .getByRole('button', { name: 'close' }).click()
-  await rules.getByRole('button', { name: '保存规则' }).click()
-  await expect.poll(() => config.version).toBe(2)
-  expect(config.excludedGroupIds).toEqual([listing, attributes])
-  await row.getByRole('button', { name: `${firstId} AI 待人工 · 3次` }).click()
-  const detail = page.getByRole('dialog').filter({ hasText: 'AI 处理记录' })
-  await expect(detail).toContainText('原分组：待改图')
-  await expect(detail).toContainText('最近原因：图片替换失败')
-  await detail.getByRole('button', { name: '恢复处理' }).click()
-  await expect.poll(() => destination).toBe('origin')
-  await expect(detail).not.toBeVisible()
+  await page.getByRole('button', { name: '待人工', exact: true }).click()
+  await expect(page.locator('.n-data-table-tbody tr')).toHaveCount(1)
+  await expect(page.getByText(/请确认主图/).first()).toBeVisible()
+  await page.getByRole('button', { name: '处理', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  const confirm = dialog.getByRole('button', { name: '交回原任务' })
+  await expect(confirm).toBeDisabled()
+  await dialog.locator('[aria-label="要处理的任务"]').click()
+  await page.locator('.n-base-select-option:visible').filter({ hasText: '改图' }).click()
+  await dialog.getByRole('textbox', { name: '处理意见' }).fill('采用第二张图')
+  await confirm.click()
+  await expect(dialog).toHaveCount(0)
+  await expect(page.getByText('补属性 · 请确认材质', { exact: true }).first()).toBeVisible()
+  expect(answers).toEqual([{ productId: firstId, taskId: tasks[1].taskId, sequence: 5, answer: '采用第二张图' }])
 })
 
 test('AI 状态读取失败可重试，排除分组仍可查看历史', async ({ page }) => {
@@ -487,7 +470,7 @@ test('AI 状态读取失败可重试，排除分组仍可查看历史', async ({
   await row.getByRole('button', { name: `${firstId} AI 状态读取失败，重试` }).click()
   await row.getByRole('button', { name: `${firstId} AI 不参与` }).click()
   const detail = page.getByRole('dialog').filter({ hasText: 'AI 处理记录' })
-  await expect(detail).toContainText('当前状态：不参与')
+  await expect(detail).toContainText('处理进度 不参与')
   await expect(detail).toContainText('待改图 · 失败：图片处理失败')
 })
 
@@ -518,7 +501,7 @@ test('商品列表显示真实来源店铺并区分 AI 无记录，常用宽屏�
   await page.goto('/#/products')
   const first = page.locator('.n-data-table-tbody tr').filter({ hasText: firstId })
   const second = page.locator('.n-data-table-tbody tr').filter({ hasText: secondId })
-  await expect(page.getByRole('columnheader', { name: '来源店铺' })).toBeVisible()
+  await expect(page.getByRole('columnheader', { name: '来源 / 采集时间' })).toBeVisible()
   await expect(first.getByText('未采集', { exact: true })).toBeVisible()
   await expect(second.getByText('测试店铺', { exact: true })).toBeVisible()
   await expect(first.getByRole('button', { name: `${firstId} 预检通过` })).toBeVisible()
@@ -644,13 +627,13 @@ test('中控布局、内部滚动、详情、复制和分页总数复用', async
   await expect(page.getByRole('columnheader', { name: 'SKU', exact: true })).toHaveCount(0)
   await expect(page.locator('.n-data-table-tbody tr').first().getByText('19.99–29.99')).toBeVisible()
   const metrics = await page.evaluate(() => {
-    const sidebar = document.querySelector('.app-shell__sidebar')!.getBoundingClientRect()
-    const topbar = document.querySelector('.app-shell__topbar')!.getBoundingClientRect()
-    const outer = document.querySelector('.app-shell__content')!
+    const sidebar = document.querySelector('.library-rail')!.getBoundingClientRect()
+    const topbar = document.querySelector('.library-top')!.getBoundingClientRect()
+    const outer = document.querySelector('.library-content')!
     return { sidebar: sidebar.width, topbar: topbar.height, outerHeight: outer.clientHeight,
       outerScroll: outer.scrollHeight, scrollWidth: document.documentElement.scrollWidth, width: innerWidth }
   })
-  expect(metrics.sidebar).toBe(228); expect(metrics.topbar).toBe(54)
+  expect(metrics.sidebar).toBe(172); expect(metrics.topbar).toBe(52)
   expect(metrics.scrollWidth).toBeLessThanOrEqual(metrics.width)
   expect(metrics.outerScroll).toBeLessThanOrEqual(metrics.outerHeight + 1)
   await page.evaluate(() => { Object.defineProperty(navigator, 'clipboard', { configurable: true,
@@ -1614,7 +1597,7 @@ test('手动新建打开完整弹窗，仅保存时创建商品', async ({ page 
     ],
   } }))
   await page.goto('/#/products')
-  await page.getByRole('button', { name: '手动新建商品' }).click()
+  await page.getByRole('button', { name: '新建商品' }).click()
   const dialog = page.getByRole('dialog')
   await expect(dialog.getByRole('tab', { name: '图文信息' })).toBeVisible()
   await expect(dialog.getByRole('tab', { name: '商品属性' })).toBeVisible()
@@ -1667,7 +1650,7 @@ test('手动草稿可上传主图并预检类目，选择后才保存商品', as
       control: 'text', allowCustom: false, ruleStatus: 'confirmed' }],
   } }))
   await page.goto('/#/products')
-  await page.getByRole('button', { name: '手动新建商品' }).click()
+  await page.getByRole('button', { name: '新建商品' }).click()
   const dialog = page.getByRole('dialog')
   await dialog.getByRole('textbox', { name: '商品标题', exact: true }).fill('我的手动商品')
   await dialog.getByRole('tab', { name: '图文信息' }).click()
@@ -2750,9 +2733,9 @@ test('同一分类多任务显示各自进度，统一账本关闭旧自动移�
   }] } }))
   await page.goto('/#/products')
   const row = page.locator('.n-data-table-tbody tr').filter({ hasText: firstId })
-  await row.getByRole('button', { name: firstId + ' AI 已完成 1 · 待核实 1' }).click()
+  await row.getByRole('button', { name: firstId + ' AI 已完成 1 · 待人工 1' }).click()
   const dialog = page.getByRole('dialog').filter({ hasText: 'AI 处理记录' })
-  for (const value of ['当前分类 收纳', '改图 · 已完成', '补属性 · 待核实', '材质待核实', 'image-1', 'attr-1'])
+  for (const value of ['当前分组 收纳', '改图 · 已完成', '补属性 · 待人工', '材质待核实', 'image-1', 'attr-1'])
     await expect(dialog).toContainText(value)
   await dialog.getByRole('button', { name: '关闭', exact: true }).last().click()
   for (const name of ['自动分组', 'AI 处理规则', '上架分组规则'])

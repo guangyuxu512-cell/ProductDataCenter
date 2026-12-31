@@ -13,7 +13,7 @@
 - 商品图片预览可手动下载原图；第三方来源可能限制跨域读取，失败时会提示。详见 [图片下载说明](docs/image-preview-download-20261109.md)。
 - 商品编辑支持主图、详情图及可安全对应的规格图通过本地上传或链接更换；[图片更换说明](docs/image-replacement-20261109.md)列出来源与限制。
 - 商品编辑、统一预检、抖店类目/属性表单、NAS 持久图片上传和 RPA 只读数据包接口；生产启用状态以对应发布记录为准。
-- 预检可检查标题长度，并可配置通过或待完善后的自动分组；规则和权限见 [自动预检](docs/automatic-precheck.md)。
+- 预检完成后保留当前分类。启用统一账本时自动记录本轮结果。详见 [自动预检](docs/automatic-precheck.md)。
 - 采集入库可保存来源平台及原商品 ID，按平台检索和去重；已有商品的来源 ID 补写方法见 [来源商品 ID 接口](docs/source-product-identity-20261116.md)。
 
 商品复制、统一数据包格式、AI 改图、采集系统前端下线及 RPA 架构调整不在当前范围。删除、尺寸及多选完善见 [商品库操作及属性修复](docs/product-operations-20261105.md)；此前属性规则、默认品牌与公网图片访问见 [补修记录](docs/product-attribute-brand-image-public-fix-20261105.md)。
@@ -70,7 +70,7 @@ Remove-Item Env:GIT_LFS_SKIP_SMUDGE
 
 ## 验证与部署
 
-AI 使用商品库的请求格式见 [AI 接口说明](docs/ai-integration-guide.md)；商品处理状态、按环节失败计数和统一转人工规则见 [AI 商品处理说明](docs/ai-product-workflow.md)。此功能不接管待上架商品池或上架软件的多店随机选择。
+[AI 接口说明](docs/ai-integration-guide.md) 介绍按商品和任务类型领取、回报和逐店核对。[待人工与进度](docs/ai-product-workflow.md) 说明如何交回原任务、验证与回退。
 
 商品处理事件向统一汇总服务回传的配置、事务边界和隔离验证见 [商品处理汇总回传](docs/ai-workflow-reporting-20261202.md)。
 

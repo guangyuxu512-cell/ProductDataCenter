@@ -291,15 +291,22 @@ class ProductRepository:
                         covers[pid].append(url)
             # Only inspect packages belonging to this already filtered page. Keep
             # the source category separate from the confirmed Douyin target.
-            target_ids = [item["product_id"] for item in items
-                          if item["source_platform"] in {"jushuitan", "pinduoduo", "pdd"}]
-            targets = {}
-            if target_ids:
-                rows = conn.execute(text("""SELECT product_id, uu_json #> '{douyinTarget,category}' AS category
-                    FROM products WHERE product_id=ANY(CAST(:ids AS text[]))"""), {"ids": target_ids}).mappings()
+            package_ids = [item["product_id"] for item in items
+                           if item["source_platform"] in {"jushuitan", "pinduoduo", "pdd"}
+                           or item["product_id"].startswith("manual:")]
+            targets, transferred = {}, set()
+            if package_ids:
+                rows = conn.execute(text("""SELECT product_id,
+                    CASE WHEN source_platform <> 'douyin' THEN uu_json #> '{douyinTarget,category}' END AS category,
+                    COALESCE(uu_json #>> '{_productDataCenterTransferRef,candidateId}',
+                             uu_json #>> '{_productDataCenterSourcing,candidateId}') AS candidate
+                    FROM products WHERE product_id=ANY(CAST(:ids AS text[]))"""), {"ids": package_ids}).mappings()
                 for row in rows:
-                    parts, _ = _target_fields({"category": row["category"]})
-                    targets[row["product_id"]] = " → ".join(part["name"] for part in parts)
+                    if row["candidate"]:
+                        transferred.add(row["product_id"])
+                    if row["category"]:
+                        parts, _ = _target_fields({"category": row["category"]})
+                        targets[row["product_id"]] = " → ".join(part["name"] for part in parts)
             # Some collector packages have SKU prices but no product-level
             # summary. Read only this page's missing summaries in one query;
             # don't rewrite shared collector data or override a saved summary.
@@ -318,6 +325,7 @@ class ProductRepository:
                 if item["product_id"] in covers:
                     _set_cover(product, covers[item["product_id"]])
                 self._use_sku_prices_when_missing(product, prices.get(item["product_id"]))
+                product["from_operations"] = item["product_id"] in transferred
                 product["target_category_path"] = targets.get(item["product_id"], "")
                 result.append(product)
         return {"items": result,
@@ -369,6 +377,8 @@ class ProductRepository:
                 picture_block = levels[8]
                 sourcing = levels[9]
                 transfer_ref = levels[10]
+                product["from_operations"] = any(isinstance(ref, dict) and ref.get("candidateId")
+                                                 for ref in (transfer_ref, sourcing))
                 attributes = source_attributes(levels[4], levels[5])
                 if product["source_platform"] == "jushuitan":
                     target_category, target_attributes = _target_fields(levels[6])

@@ -17,6 +17,7 @@ class ProductRead(BaseModel):
     title: str
     title_status: str = ""
     shop_name: str = ""
+    from_operations: bool = False
     category_level_4: str = ""
     category_path: str = ""
     target_category_path: str = ""
@@ -164,6 +165,8 @@ class Capabilities(BaseModel):
     sourceProductIdentity: bool = False
     jushuitanSupplierName: bool = False
     aiWorkflow: bool = False
+    workflowReview: bool = False
+    reviewWrite: bool = False
     aiWorkflowManage: bool = False
     listingClosureManage: bool = False
     listingClosureRead: bool = False

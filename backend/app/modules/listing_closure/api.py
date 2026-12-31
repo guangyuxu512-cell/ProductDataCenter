@@ -22,7 +22,7 @@ Actor = Annotated[Principal, Depends(require_api_access)]
 
 def _service():
     settings = get_settings()
-    return ClosureService(get_database_engine(), ClosureStore(settings.configured_listing_closure()), settings.listing_closure_library_base_url, categories_only=bool(settings.ai_ledger_token_file))
+    return ClosureService(get_database_engine(), ClosureStore(settings.configured_listing_closure()), settings.listing_closure_library_base_url)
 
 
 def _call(function, *args):
@@ -30,11 +30,6 @@ def _call(function, *args):
         return function(*args)
     except ClosureError as error:
         raise HTTPException(error.status, str(error)) from None
-
-
-def _plan_authority(principal: Actor):
-    if not get_settings().ai_ledger_token_file and not principal.has("group.assign"):
-        raise HTTPException(403, "旧流程需要调整分组权限")
 
 
 def _active():
@@ -46,7 +41,7 @@ def _active():
 def read_rules(principal: Actor):
     if principal.groups is not None:
         raise HTTPException(403, "受分组限制的 Token 无权管理上架规则")
-    return _call(_service().store.rules)
+    return Rules()
 
 
 @router.get("/health", dependencies=[Depends(require_permission("listing.manage"))])
@@ -59,13 +54,11 @@ def read_health(principal: Actor):
 @router.put("/rules", dependencies=[Depends(require_group_writes), Depends(require_permission("listing.manage")),
                                     Depends(require_permission("group.assign"))])
 def save_rules(body: Rules, principal: Actor):
-    if get_settings().ai_ledger_token_file:
-        raise HTTPException(409, "任务进度由统一账本记录，分组仅用于分类")
-    return _call(_service().save_rules, body, principal)
+    raise HTTPException(409, "上架按商品和店铺记账，不再自动移组")
 
 
 @router.post("/batches", dependencies=[Depends(require_permission("listing.plan")),
-                                       Depends(require_permission("product.read")), Depends(_plan_authority)])
+                                       Depends(require_permission("product.read"))])
 def register_batch(body: Batch, principal: Actor):
     _active()
     return _call(_service().register, body, principal)
@@ -106,7 +99,7 @@ def product_identities(body: ProductIds, principal: Actor):
 
 
 @router.post("/retries", dependencies=[Depends(require_permission("listing.plan")),
-                                       Depends(require_permission("product.read")), Depends(_plan_authority)])
+                                       Depends(require_permission("product.read"))])
 def prepare_retry(body: Retry, principal: Actor):
     _active()
     return _call(_service().retry, body, principal)
@@ -116,4 +109,4 @@ def prepare_retry(body: Retry, principal: Actor):
                                            Depends(require_permission("product.read")), Depends(require_permission("group.assign"))])
 def retry_move(body: MoveRetry, principal: Actor):
     _active()
-    return _call(_service().retry_move, body, principal)
+    raise HTTPException(409, "自动移组已停用，请按店铺核对上架记录")

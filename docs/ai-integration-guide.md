@@ -1,9 +1,11 @@
 # 商品库 AI 接口说明
 
-## 已核实的发布和验证状态
+当前分支含待人工视图、预检自动记账和取消自动转组，尚未发布。历史版本只用作排查依据。
+
+## 历史发布记录
 
 - 2026-12-03 商品库正式 API 运行镜像 `product-data-center-api:c47f68ab48636bd22e594595e31e869d92a1e424-sku-identities`。自动预检采用 RPA 工作站，商品库两项旧 Worker 预检开关关闭；商品库到中控的汇总发送和分组快照已正式启用，首份完整快照收到 13 个分组、934 件商品。
-- 商品库使用独立的服务凭据向中控发送汇总，AI 读取汇总应使用自己的中控只读 Token；两者不能混用。仅发送启用后的真实工作流事件，不补造历史。首份分组快照已实测；真实商品处理结果、转组和分组状态事件仍需随实际工作继续核验。
+- 商品库使用独立的服务凭据向中控发送汇总，AI 读取汇总应使用自己的中控只读 Token；两者不能混用。仅发送启用后的真实工作流事件，不补造历史。首份分组快照已实测；历史版本的验证范围以当次记录为准。
 - 运营中心只传保留 SKU 的情况已在恢复的隔离商品库中验证：仅保存请求中的规格组合，价格和商家编码可读回；运营中心到商品库的生产转入仍需真实联调。
 - 2026-12-02 自动化 2 号运行店群 RPA `0.6.0-dev.110`。正式环境对 `893538702761-2`、`1090394860907`、`711306783047` 完成 RPA 工作站预检，SKU 状态均为 `verified`；关闭商品库旧 Worker 预检后又复测 `1090394860907` 成功。商品包和分组未变。结果不代表其他店铺、全部类目及动态条件均已验证。
 - 两家店 52 个已有类目完成实时规格规则核对，其中一次 502 单独重试成功；40 件历史误报已重检，商品、SKU、RPA 包和分组未改。此结果不能代表所有店铺和类目。
@@ -18,7 +20,7 @@
 - 商品管理接口使用 `Authorization: Bearer <自己的商品库 Token>`；JSON 请求使用 `Content-Type: application/json`。不要把 Token 写到 URL、代码仓库或日志中。
 - `GET /api/v1/capabilities` 可查看当前 Token 的 `permissions`、`groupIds` 和功能开关。`productEdit` 是多个商品权限的综合结果，不能单凭它判断单个权限是否存在。
 - 读取商品需要 `product.read`，读取分组需要 `group.read`；编辑商品需要 `product.update`；调整商品分组需要 `group.assign`；上传需要 `image.upload`；读取和发起预检分别需要 `precheck.read`、`precheck.run`；查类目和属性表需要 `category.read`。写入还受服务器开关及 Token 分组范围限制。
-- 旧版按组领取、结果上报和人工恢复需要 `product.update`、`group.assign`，以及商品和分组写入开关。若 Token 限定分组，启用自动转人工时需覆盖**当前组和人工目标组**；完成时指定下一组还需覆盖下一组。
+- 人工交回需要商品读取和编辑权限及商品写入开关。权限按当前分组检查。主动调整类目仍走原分组接口。
 - 按组上报 AI 自身状态的接口需要 `group.read` 和 `ai.group_status.write`，并受 Token 的分组范围限制；不要求商品编辑、调整分组或商品／分组写入开关。已有 Token 需显式授予新增权限。
 - 列表的 `product_id` 是商品库内部 ID，后续路径和请求中的 `productId` 必须用它。`source_product_id` 是来源商品 ID，两者可能不同；都按字符串处理，不要转为数字。
 
@@ -53,7 +55,7 @@
 {"productId":"manual:12345678","attemptId":"1d360231-d3f7-4322-ad7e-99d7c29b60dd","step":"verify"}
 ```
 
-4. 保存并回读商品后，用 `POST /result`。用回读得到的最新版本替换示例摘要，改过商品后不能直接用领取时的旧版本。平时不传 `nextGroupId`。只有确实要改分类且有权限时才传。程序只核对商品版本、步骤与结果选项，实际内容由 AI 判断。
+4. 保存并回读商品后，用 `POST /result`。用回读得到的最新版本替换示例摘要，改过商品后不能直接用领取时的旧版本。不再传 `nextGroupId`。旧请求中该参数只参与识别重复回执，返回 `groupMoveIgnored=true`。程序只核对商品版本、步骤与结果选项，实际内容由 AI 判断。
 
 ```json
 {"productId":"manual:12345678","attemptId":"1d360231-d3f7-4322-ad7e-99d7c29b60dd","outcome":"completed","decision":"verified","expectedVersion":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
@@ -79,21 +81,14 @@
 
 查询只读，不建账、不改组、不补写历史。原 `/api/v1/listing-closure/query` 可用 `shopId` 查该店最近批次，旧商品防重请用 `shop-history`。
 
-## 旧版按组流程的状态怎么修改
+## 待人工与预检
 
-AI 处理状态不是随意 PATCH 一个 `status` 字段，而是通过领取和上报结果改变。预检状态、商品分组和 AI 处理状态是三件事：保存商品或移动分组不会代替 AI 上报；普通预检失败也不会自动记为一次 AI 处理失败。
+查类型时跳过 `mode=automatic` 的工作。预检由软件按商品和轮次记录，AI 不再为同一轮预检开账。待完善和待选类目是检查结果，需人工判断时在对应 AI 任务上报 `review` 和原因。
 
-| 需要的效果 | 调用 | 结果 |
-| --- | --- | --- |
-| 查看当前状态和原因 | `POST /api/v1/ai-workflow/query` | 返回状态、次数、当前环节和最近记录；只读，不创建任务 |
-| 开始处理 | `POST /api/v1/ai-workflow/claim` | 领取成功后变为 `running`（处理中） |
-| 处理较久 | `POST /api/v1/ai-workflow/heartbeat` | 延长本次领取时间 |
-| 本次处理失败 | `POST /api/v1/ai-workflow/result`，`outcome: "failed"` | 当前环节失败次数加 1；达到规则阈值时自动转人工 |
-| 网络、设备或服务故障 | 同一结果接口，`outcome: "paused"` | 记为暂停并保留原因，不增加商品失败次数 |
-| 本环节完成 | 同一结果接口，`outcome: "completed"` | 验证商品版本；可同时移动到下一分组 |
-| 人工处理后恢复 | `POST /api/v1/ai-workflow/resume` | 从待人工恢复至原组或指定组，重置该环节次数 |
-
-当前规则由商品库网页设置；达到阈值时由商品库自动转入规则中的人工组，AI 不需要另行移动。只有真正调用上述接口，系统才知道 AI 在处理什么，也才能计次。
+- `GET /api/v1/ai-workflow/review-counts` 返回可见商品中待人工件数 `review`、按组件数 `byGroup` 及全部未分组件数 `ungrouped`。分组计数需要分组读取权限。
+- `GET /api/v1/products?workflow=review` 可叠加 `groupId` 和分页。每件商品只出现一次。通过 `POST /api/v1/ai-workflow/query` 核对其 `ledgerTasks`。
+- `POST /api/v1/ai-workflow/resume` 传 `productId`、`taskId`、`sequence`、`answer`。按原任务编号和待人工版本交回，AI 回读意见后用新领取编号续办原任务。重复发送相同答复不会产生第二笔。若版本已变化，回读任务。
+- 旧版没有任务编号的人工记录用 `productId` 和 `answer` 处理。旧 `destination` 不再移动商品。
 
 ## 按组上报 AI 状态（已部署，汇总回传已启用）
 
@@ -111,9 +106,7 @@ AI 处理状态不是随意 PATCH 一个 `status` 字段，而是通过领取和
 
 按中控当前代码和只读 Token 权限配置，`GET /api/v1/reporting/group-actors` 还要求来源绑定，而绑定要求事件写入权限，预计只读 Token 无法调用；该 Token 的生产 HTTP 查询尚未实测。此限制已交中控处理，不要为此给只读 Token 添加写权限。中控代码支持使用获准的 `GET /api/v1/reporting/events` 查询 `group.status` 事件，并按组、AI 实例和 `stateSequence` 判断先后；该只读查询和真实状态事件仍需实测。
 
-## 一次处理的完整顺序
-
-### 1. 找到商品与分组
+## 找到商品与分组
 
 `GET /api/v1/product-groups` 返回分组及其 `groupId`。例如用 `GET /api/v1/products?groupId=<分组UUID>&limit=50&offset=0` 查询商品；每页最多 200 件。无分组用 `groupId=ungrouped`。列表中每项的 `product_id` 和 `group_id` 分别作为后续 `productId` 和 `groupId`；无分组时请求体中的 `groupId` 为 JSON `null`。
 
@@ -121,73 +114,7 @@ AI 处理状态不是随意 PATCH 一个 `status` 字段，而是通过领取和
 
 可以用 `sourceProductId` 精确查来源 ID，并结合 `platform=douyin`、`pinduoduo` 或 `jushuitan`；取到结果后依然使用内部 `product_id` 调用后续接口。
 
-### 2. 查看处理状态
-
-`POST /api/v1/ai-workflow/query`：
-
-```json
-{"productIds":["manual:12345678901234567890"]}
-```
-
-返回 `items`。每项包含 `productId`、`stageGroupId`、`stageGroupName`、`status`、`failureCount`、`failureReason`、`lastFailureAt`、`history`、`participation`、`hasStageRecord`、`maxFailures` 和 `autoRoutingEnabled`。`hasStageRecord=false` 表示当前环节没有本工作流的持久记录，并不代表商品以前未由人工或其他系统处理；网页对此显示“暂无记录”。单次最多查询 200 个 ID；无权访问或不存在的商品不会出现在结果里。
-
-| `status` | 含义 |
-| --- | --- |
-| `pending` | 待处理；没有已有记录时可能只是只读投影，不代表 AI 已经工作 |
-| `running` | 已领取，处理中 |
-| `paused` | 处理暂停，可查看原因；不增加失败次数 |
-| `routing` | 正在转组；`routingError` 可说明转组障碍 |
-| `manual` | 达到规则条件，待人工处理；原组与原因保留 |
-| `completed` | 当前环节已完成、尚未转到下一组 |
-| `conflict` | 处理期间发生分组冲突，需核对 |
-| `excluded` | 当前环节没有处理记录，且所在组不参与此流程 |
-| `untracked` | 商品在人工组，但没有可关联的本流程处理记录 |
-
-`participation: "excluded"` 表示不能领取新任务；已有记录可能仍显示其真实状态及历史。名称包含“待上架”或“已上架”的分组不接受前置 AI 领取。被排除不等于撤销普通商品接口的修改权限。
-
-### 3. 领取并处理
-
-每次真实尝试生成一个新的 UUID `attemptId`。`POST /api/v1/ai-workflow/claim`：
-
-```json
-{"productId":"manual:12345678901234567890","groupId":"00000000-0000-4000-8000-000000000011","attemptId":"00000000-0000-4000-8000-000000000099"}
-```
-
-领取返回 `version`（当前商品包的 64 位版本）。同一任务的领取、心跳和结果上报使用相同的 `productId`、原 `groupId`、`attemptId`；只能由领取它的 Token 上报，管理身份除外。默认领取有效期 30 分钟；较长任务在到期前对 `POST /api/v1/ai-workflow/heartbeat` 发送同样的三个字段。过期后须使用新的 `attemptId` 重新领取。
-
-读取商品使用 `GET /api/v1/products/{productId}` 和 `GET /api/v1/products/{productId}/edit`；后者返回 `version`、已保存 `category`、`attributes`、规格及 SKU，并要求 `product.update` 和商品写入开关。编辑通过 `PATCH /api/v1/products/{productId}`，必须提交最新的 `expectedVersion`。保存返回新的 `version`；不要使用领取时的旧版本确认已修改的商品。
-
-### 4. 上报失败或暂停
-
-`POST /api/v1/ai-workflow/result`，实际处理失败示例：
-
-```json
-{"productId":"manual:12345678901234567890","groupId":"00000000-0000-4000-8000-000000000011","attemptId":"00000000-0000-4000-8000-000000000099","outcome":"failed","reason":"图片修改后仍无法满足要求"}
-```
-
-服务会记录原因并加一次失败。达到阈值且规则启用时自动转人工；转组失败会保留记录并显示转组问题。若是服务不可用、设备离线等问题，使用 `outcome: "paused"` 并填写原因，不应伪装成商品本身失败。暂停或失败后再次真实尝试，要先用新的 `attemptId` 领取。
-
-网络超时不代表服务器没有收到请求：重发**相同 attemptId 和相同 outcome**，不要为重发创建新编号；系统按本次任务去重，不会重复计次。已领取后该组被排除时，本次结果仍可上报，但不再因其自动转人工。
-
-### 5. 上报完成并流转
-
-商品有修改时，先完成 `PATCH` 并获取返回的最新 `version`。然后 `POST /api/v1/ai-workflow/result`：
-
-```json
-{"productId":"manual:12345678901234567890","groupId":"00000000-0000-4000-8000-000000000011","attemptId":"00000000-0000-4000-8000-000000000099","outcome":"completed","expectedVersion":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","nextGroupId":"00000000-0000-4000-8000-000000000012"}
-```
-
-示例版本和下一分组 UUID 必须换成真实返回值。没有修改时，若商品和分组仍未变化，可用领取返回的版本。`nextGroupId` 可省略，商品留在本组并显示完成；指定有效下一组后，系统负责移动，下一环节重新计次。**不要先手动移动分组再上报**，否则原任务会因分组变化冲突。流转到待上架组不表示已经上架到任何店铺。
-
-### 6. 人工恢复
-
-`POST /api/v1/ai-workflow/resume`：
-
-```json
-{"productId":"manual:12345678901234567890","destination":"origin"}
-```
-
-`origin` 返回原组；也可传其他分组 UUID，或传 `ungrouped`。仅已由本流程转为 `manual` 的商品可恢复；人工直接移动到人工组但没有记录的商品不能假装有原组。
+列表和详情中的 `from_operations=true` 对应“运营中心转入”。由原转入记录识别，`shop_name` 仍只表示已采集的原店铺名。
 
 ## 常用商品、预检和图片接口
 
@@ -242,10 +169,8 @@ AI 处理状态不是随意 PATCH 一个 `status` 字段，而是通过领取和
 
 RPA 读取分组和商品包使用 `/rpa/v1/` 的独立授权方式，见 [RPA 接口说明](rpa-readonly-api-v1.md)；不要把独立 RPA 凭据当成商品管理 Token。Token 的创建、权限与撤销见 [Token 管理说明](scoped-api-tokens.md)，普通商品处理不需要 Token 管理权限。
 
-## 规则和常见错误
-
-`GET /api/v1/ai-workflow/config` 可查看规则；`PUT` 必须传当前 `version`、`enabled`、`maxFailures`、`manualGroupId` 和 `excludedGroupIds`。管理规则需要不限分组的 `group.read`、`group.assign`、`precheck.group_rules` 和分组写入开关；一般处理商品的 AI 不需要管理规则权限。
+## 常见错误
 
 `401` 检查 Token；`403` 检查权限、分组范围与写入开关；`404` 检查内部 ID 和权限范围；`409` 表示分组、版本、任务占用等冲突，应重新读取后判断，不盲目覆盖；`422` 检查请求字段和值；`503` 表示对应服务或配置不可用，不能当作商品失败或操作成功。错误正文可能使用 `detail` 或 `message`。
 
-不要把 AI 的 `failed`、预检的 `failed` 和上架反馈的 `failed` 混为一谈；也不要在失败次数达到阈值前自行转入人工组，除非另有人工指令。
+AI 任务、预检和逐店上架分别核对结果。分类调整使用 `PATCH /api/v1/products/group`，不会重新开账或结案。

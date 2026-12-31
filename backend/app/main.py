@@ -29,7 +29,6 @@ async def lifespan(app: FastAPI):
     from app.core.config import get_settings
     settings = get_settings()
     runner = None
-    workflow_recovery = None
     workflow_reporting = None
     workflow_ledger = None
     workflow_snapshot = None
@@ -43,14 +42,6 @@ async def lifespan(app: FastAPI):
         from app.modules.prechecks.runner import PrecheckRunner
         runner = PrecheckRunner(get_database_engine(), settings)
         runner.start()
-    if settings.enable_group_writes and settings.configured_ai_workflow() and settings.database_url:
-        from app.core.database.session import get_database_engine
-        from app.modules.ai_workflow.recovery import WorkflowRecovery
-        from app.modules.ai_workflow.service import WorkflowService
-        from app.modules.ai_workflow.store import WorkflowStore
-        workflow_recovery = WorkflowRecovery(WorkflowService(get_database_engine(), WorkflowStore(
-            settings.configured_ai_workflow(), reporting_enabled=settings.reporting_enabled)))
-        workflow_recovery.start()
     if settings.ai_ledger_token_file and settings.configured_ai_workflow():
         from app.modules.ai_workflow.ledger import LedgerDispatcher
         from app.modules.ai_workflow.store import WorkflowStore
@@ -74,7 +65,7 @@ async def lifespan(app: FastAPI):
         from app.modules.listing_closure.service import ClosureService
         from app.modules.listing_closure.store import ClosureStore
         listing_consumer = ClosureConsumer(ClosureService(get_database_engine(), ClosureStore(
-            settings.configured_listing_closure()), settings.listing_closure_library_base_url, categories_only=bool(settings.ai_ledger_token_file)), settings)
+            settings.configured_listing_closure()), settings.listing_closure_library_base_url), settings)
         listing_consumer.log_agent = getattr(app.state, "log_agent", None)
         listing_consumer.start()
         app.state.listing_consumer = listing_consumer
@@ -83,8 +74,6 @@ async def lifespan(app: FastAPI):
     finally:
         if runner:
             runner.stop()
-        if workflow_recovery:
-            workflow_recovery.stop()
         if workflow_snapshot:
             workflow_snapshot.stop()
         if workflow_ledger:

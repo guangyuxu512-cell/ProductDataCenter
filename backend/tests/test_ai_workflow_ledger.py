@@ -84,3 +84,77 @@ def test_disabled_and_untrusted_ledger_never_contact_origin(tmp_path):
             with pytest.raises(ClosureError) as exc:
                 ledger.remote(settings, "GET", "/types", client=client)
             assert exc.value.status == 503
+
+
+def test_precheck_rounds_survive_local_failure_and_lost_ack_without_duplicating_ai(tmp_path, monkeypatch):
+    from app.modules.prechecks.ledger import PrecheckReceipts
+    from app.modules.ai_workflow.store import WorkflowStoreUnavailable
+
+    key = tmp_path / "key"
+    key.write_text(uuid4().hex, encoding="utf-8")
+    settings = Settings(_env_file=None, ai_ledger_token_file=key, listing_ledger_base_url="https://ops.invalid")
+    store = WorkflowStore(tmp_path / "workflow.sqlite", ledger_source="pdc")
+    receipts = PrecheckReceipts(store)
+    pid, other = "manual:11111111", "manual:22222222"
+    stamp = datetime.now(timezone.utc)
+    first = dict(product_id=pid, revision=1)
+    prepared = dict(status="ready", issues=[])
+    with monkeypatch.context() as fault:
+        def offline():
+            raise WorkflowStoreUnavailable()
+        fault.setattr(store, "transaction", offline)
+        receipts.record(first, prepared, stamp, None)
+    receipts.flush()
+    receipts.record(first, prepared, stamp, None)
+    receipts.record(dict(product_id=pid, revision=2), {"status": "needs_completion"}, stamp, None)
+    receipts.record(dict(product_id=other, revision=3), {"status": "failed"}, stamp, None)
+    with store.transaction() as db:
+        assert db.execute("SELECT count(*) FROM workflow_reporting_outbox WHERE status='precheck'").fetchone()[0] == 3
+        plan = " ".join(row[-1] for row in db.execute("EXPLAIN QUERY PLAN " + ledger.DELIVERY_SQL, (1, 1)))
+        assert "workflow_ledger_delivery" in plan and "workflow_precheck_round" in plan
+        assert "TEMP B-TREE" not in plan
+
+    kind = "pl_" + uuid4().hex
+    definitions, sent = [], []
+    def handle(request):
+        body = json.loads(request.content)
+        if request.url.path.endswith("/types"):
+            definitions.append(body["eventId"])
+            if len(definitions) == 1:
+                return httpx.Response(503)
+            return httpx.Response(200, json=dict(body, kind=kind, version=1, source="pdc"))
+        assert request.url.path.endswith("/events")
+        sent.append(body)
+        if len(sent) == 1:
+            raise httpx.ReadTimeout("lost")
+        return httpx.Response(200, json=dict(body, source="pdc"))
+
+    def drain():
+        dispatcher = ledger.LedgerDispatcher(WorkflowStore(store.path, ledger_source="pdc"),
+                                             settings, transport=httpx.MockTransport(handle))
+        try:
+            for _ in range(16):
+                if not dispatcher.deliver_once():
+                    return
+            pytest.fail("outbox loop")
+        finally:
+            dispatcher.client.close()
+
+    drain()
+    assert len(sent) == 1 and sent[0]["productId"] == other
+    with store.transaction() as db:
+        db.execute("UPDATE workflow_reporting_outbox SET available_at=0")
+    drain()
+    assert len(set(definitions)) == 1
+    assert sent[0] == sent[1]
+    accepted = sent[1:]
+    assert len({e["eventId"] for e in accepted}) == len(accepted) == 6
+    assert len({e["taskId"] for e in accepted}) == 3
+    rows = [e for e in accepted if e["productId"] == pid]
+    assert [e["state"] for e in rows] == ["running", "completed"] * 2
+    assert rows[2]["previousTaskId"] == rows[1]["taskId"]
+    assert rows[1]["outcome"] == "ready" and rows[3]["outcome"] == "needs_completion"
+    assert [e["state"] for e in accepted if e["productId"] == other] == ["running", "failed"]
+    receipts.record(first, prepared, stamp, None)
+    drain()
+    assert len(sent) == 7 and not store.review_ids()

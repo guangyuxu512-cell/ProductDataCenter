@@ -61,7 +61,7 @@ def test_real_candidate_relay_and_product_consumer_end_to_end(tmp_path, package_
         version = hashlib.sha256(package.encode()).hexdigest()
         store = ClosureStore(tmp_path / "product-closure.sqlite3")
         service = ClosureService(engine, store, LIBRARY)
-        service.save_rules(Rules(enabled=True, publishedGroupId=published, attributeFailedGroupId=repair), MASTER)
+        store.save_rules(Rules(enabled=True, publishedGroupId=published, attributeFailedGroupId=repair))
         batch = Batch.model_validate({"batchId": str(uuid4()), "saleType": 0, "products": [{"productId": product,
             "groupId": GROUP, "productVersion": version, "shopIds": ["11", "12", "13"]}]})
         plan = service.register(batch, MASTER)
@@ -178,38 +178,35 @@ def test_real_candidate_relay_and_product_consumer_end_to_end(tmp_path, package_
         other.client.close()
         states = {s["shopId"]: s["current"]["outcome"] for s in service.read(str(batch.batchId), MASTER)["products"][0]["shops"]}
         assert states == {"11": "published", "12": "attribute_failed", "13": "pending"}
-        service.schedule_moves()
         assert store.batch(str(batch.batchId))["moves"] == []
 
         found, _ = relay.observe(tasks["13"], prior=uncertain, version=version, product=product)
         assert relay.shop(shop="13", platform="103")[0] == 200
         assert relay.verify(found, platformShopId="103")[0] == 200
         drain()
-        service.schedule_moves()
-        assert service.reconcile(str(batch.batchId), product)
+        assert not store.batch(str(batch.batchId))["moves"]
         with engine.begin() as conn:
-            assert conn.execute(text("SELECT group_id::text FROM products WHERE product_id=:id"), {"id": product}).scalar_one() == repair
+            assert conn.execute(text("SELECT group_id::text FROM products WHERE product_id=:id"), {"id": product}).scalar_one() == GROUP
             conn.execute(text("UPDATE products SET uu_json=CAST(:package AS jsonb) WHERE product_id=:id"),
                          {"id": product, "package": '{"attribute":"fixed"}'})
             package = conn.execute(text("SELECT uu_json::text FROM products WHERE product_id=:id"), {"id": product}).scalar_one()
         updated = hashlib.sha256(package.encode()).hexdigest()
         request = Retry.model_validate({"batchId": str(batch.batchId), "productId": product, "shopId": "12",
-            "previousAttemptId": initial["12"]["attemptId"], "attemptId": str(uuid4()), "groupId": repair, "productVersion": updated})
+            "previousAttemptId": initial["12"]["attemptId"], "attemptId": str(uuid4()), "groupId": GROUP, "productVersion": updated})
         service.retry(request, MASTER)
         dispatch([("12", [{"productId": product, "productVersion": updated,
-            "attemptId": str(request.attemptId), "retryOfAttemptId": initial["12"]["attemptId"]}])], group=repair)
+            "attemptId": str(request.attemptId), "retryOfAttemptId": initial["12"]["attemptId"]}])], group=GROUP)
         task = claim()
         row = entry(shop="12", product=product, base=LIBRARY, task_id=task["taskId"], version=updated)
-        row["groupId"] = repair
+        row["groupId"] = GROUP
         assert relay.push([row])[0] == 200
         assert relay.finish(task, "success", product=product)[0] == 200
         assert relay.shop(shop="12", platform="102")[0] == 200
         assert relay.verify(row, platformShopId="102")[0] == 200
         drain()
-        service.schedule_moves()
-        assert service.reconcile(str(batch.batchId), product)
+        assert not store.batch(str(batch.batchId))["moves"]
         with engine.connect() as conn:
-            assert conn.execute(text("SELECT group_id::text FROM products WHERE product_id=:id"), {"id": product}).scalar_one() == published
+            assert conn.execute(text("SELECT group_id::text FROM products WHERE product_id=:id"), {"id": product}).scalar_one() == GROUP
         shops = {s["shopId"]: s for s in service.read(str(batch.batchId), MASTER)["products"][0]["shops"]}
         assert [len(shops[s]["history"]) for s in ("11", "12", "13")] == [1, 2, 1]
         assert all(shops[s]["current"]["outcome"] == "published" for s in shops)

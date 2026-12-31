@@ -44,6 +44,7 @@ def test_missing_product_prices_read_from_current_skus_without_writing(engine):
         first = listed(ids[0])
         assert (first["current_price_min"], first["current_price_max"]) == (Decimal("9.90"), Decimal("19.90"))
         detail = repo.detail(ids[0])["product"]
+        assert not first["from_operations"] and not detail.get("from_operations")
         assert (detail["current_price_min"], detail["current_price_max"]) == (Decimal("9.90"), Decimal("19.90"))
         saved = listed(ids[1])
         assert (saved["current_price_min"], saved["current_price_max"]) == (Decimal("6"), Decimal("8"))
@@ -255,6 +256,9 @@ def test_operations_sourcing_import_keeps_price_and_supplier_link(engine):
                                     source_product_id=body.sourceProductId, sourcing=body.sourcing)
     try:
         detail = repo.detail(product_id)
+        listed = repo.list(parse_product_list_options({"productId": product_id}))["items"][0]
+        for item in (listed, detail["product"]):
+            assert item["from_operations"] and not item["shop_name"]
         assert detail['sourcing']['offerUrl'] == 'https://detail.1688.com/offer/123456789.html'
         assert detail['sourcing']['skus'][0]['supplierSkuId'] == 'supplier-sku'
         assert len(detail['skus']) == 1 and str(detail['skus'][0]['current_price']) == '20.00'
@@ -278,6 +282,9 @@ def test_operations_import_keeps_sku_code_without_supplier_data(engine):
                                     source_product_id=body.sourceProductId, transfer_ref=body.transferRef)
     try:
         detail = repo.detail(product_id)
+        listed = repo.list(parse_product_list_options({"productId": product_id}))["items"][0]
+        for item in (listed, detail["product"]):
+            assert item["from_operations"] and not item["shop_name"]
         assert detail['sourcing'] is None and detail['transferRef']['draftHash'] == 'b'*64
         snapshot = repo.edit_snapshot(product_id)
         assert snapshot['skus'][0]['merchantCode'] == 'SY123'
@@ -296,7 +303,7 @@ def test_operations_import_keeps_sku_code_without_supplier_data(engine):
             conn.execute(text('DELETE FROM products WHERE product_id=:id'), {'id':product_id})
 
 
-def test_ai_workflow_three_failures_resume_and_precheck_protection(engine, tmp_path):
+def test_ai_workflow_three_failures_and_prechecks_never_move_products(engine, tmp_path):
     from uuid import uuid4
     from app.core.security.scoped_tokens import MASTER
     from app.modules.ai_workflow.service import WorkflowError, WorkflowService
@@ -323,8 +330,8 @@ def test_ai_workflow_three_failures_resume_and_precheck_protection(engine, tmp_p
             assert claimed["status"] == "running"
             result = workflow.finish(product, attempt, "failed", "图片处理失败", None, MASTER)
             assert result["failureCount"] == index + 1
-            assert result["status"] == ("manual" if index == 2 else "pending")
-        assert result["stageGroupId"] == source and result["manualGroupId"] == manual
+            assert result["status"] == "pending"
+        assert result["stageGroupId"] == source and result["manualGroupId"] is None
         assert result["stageGroupName"] == "AI 原分组" + label and result["failureReason"] == "图片处理失败"
         assert workflow.finish(product, ids[-1], "failed", "图片处理失败", None, MASTER)["failureCount"] == 3
         with pytest.raises(WorkflowError):
@@ -332,7 +339,7 @@ def test_ai_workflow_three_failures_resume_and_precheck_protection(engine, tmp_p
 
         rules = GroupRuleStore(tmp_path / "rules.sqlite3")
         rules.save(GroupRules(rules=[GroupRule(source="all", passed=unexpected, incomplete=unexpected)]))
-        queue = PrecheckQueue(engine, rules, store)
+        queue = PrecheckQueue(engine)
         with engine.begin() as conn:
             claim = dict(conn.execute(text("UPDATE product_prechecks SET state='running',attempts=99 "
                 "WHERE product_id=:id RETURNING product_id,revision,attempts"), {"id": product}).mappings().one())
@@ -340,10 +347,9 @@ def test_ai_workflow_three_failures_resume_and_precheck_protection(engine, tmp_p
         with engine.connect() as conn:
             current = conn.execute(text("SELECT group_id::text,uu_json::text FROM products WHERE product_id=:id"),
                                    {"id": product}).one()
-        assert current == (manual, original)
-        resumed = workflow.resume(product, "origin", MASTER)
-        assert resumed["status"] == "pending" and resumed["failureCount"] == 0
-        assert any(event["type"] == "failed" for event in resumed["history"])
+        assert current == (source, original)
+        assert result["failureCount"] == 3
+        assert any(event["type"] == "failed" for event in result["history"])
         with engine.connect() as conn:
             assert conn.execute(text("SELECT group_id::text FROM products WHERE product_id=:id"), {"id": product}).scalar_one() == source
     finally:
@@ -408,16 +414,20 @@ def test_ai_workflow_recovery_never_overwrites_an_external_move(engine, tmp_path
     try:
         with store.transaction() as db:
             store.put_locked(db, dict(state))
-        assert service.reconcile(product)
-        assert store.read([product])[product]["status"] == "manual"
+        from app.core.security.scoped_tokens import MASTER
+        assert store.review_ids() == [product]
+        assert service.review_counts(MASTER)["byGroup"] == {source: 1}
         with engine.begin() as conn:
             conn.execute(text("UPDATE products SET group_id=CAST(:id AS uuid) WHERE product_id=:product"),
                          {"id": other, "product": product})
-        with store.transaction() as db:
-            store.put_locked(db, dict(state))
-        assert not service.reconcile(product)
-        record = store.read([product])[product]
-        assert record["status"] == "conflict" and record["failureCount"] == 3
+        restarted = WorkflowService(engine, WorkflowStore(store.path))
+        assert restarted.review_counts(MASTER)["byGroup"] == {other: 1}
+        record = restarted.query([product], MASTER)[0]
+        assert record["status"] == "routing" and record["failureCount"] == 3
+        resumed = restarted.resume(product, MASTER, answer="按当前分类继续")
+        assert resumed["status"] == "pending" and resumed["stageGroupId"] == other
+        assert resumed["history"][-1]["reason"] == "按当前分类继续"
+        assert restarted.store.review_ids() == []
         with engine.connect() as conn:
             assert conn.execute(text("SELECT group_id::text FROM products WHERE product_id=:id"), {"id": product}).scalar_one() == other
     finally:
@@ -427,7 +437,7 @@ def test_ai_workflow_recovery_never_overwrites_an_external_move(engine, tmp_path
                          {"ids": [source, manual, other]})
 
 
-def test_ai_workflow_api_respects_group_scope_and_listing_exclusion(engine, tmp_path):
+def test_ai_workflow_api_respects_group_scope_without_listing_exclusion(engine, tmp_path):
     from unittest.mock import patch
     from uuid import uuid4
     from fastapi.testclient import TestClient
@@ -450,7 +460,7 @@ def test_ai_workflow_api_respects_group_scope_and_listing_exclusion(engine, tmp_
     workflow = WorkflowService(engine, store)
     settings = Settings(_env_file=None, enable_group_writes=True, enable_product_writes=True,
                         ai_workflow_file=tmp_path / "api-workflow.sqlite3")
-    principal = Principal("ai", frozenset({"product.read", "product.update", "group.assign"}),
+    principal = Principal("ai", frozenset({"product.read", "product.update"}),
                           frozenset({source, manual, listing}))
     app = create_application()
     app.dependency_overrides[require_api_access] = lambda: principal
@@ -460,24 +470,24 @@ def test_ai_workflow_api_respects_group_scope_and_listing_exclusion(engine, tmp_
             before = client.post("/api/v1/ai-workflow/query", json={"productIds": [product, listing_product]}).json()["items"]
             initial = {item["productId"]: item for item in before}
             assert initial[product]["status"] == "pending" and initial[product]["hasStageRecord"] is False
-            assert initial[listing_product]["status"] == "excluded" and initial[listing_product]["hasStageRecord"] is False
+            assert initial[listing_product]["status"] == "pending" and initial[listing_product]["hasStageRecord"] is False
             claim = {"productId": product, "groupId": source, "attemptId": str(uuid4())}
             assert client.post("/api/v1/ai-workflow/claim", json=claim).status_code == 200
             failure = {**claim, "outcome": "failed", "reason": "缺少品牌"}
             assert client.post("/api/v1/ai-workflow/result", json=failure).json()["failureCount"] == 1
             assert client.post("/api/v1/ai-workflow/result", json=failure).json()["failureCount"] == 1
             excluded = {"productId": listing_product, "groupId": listing, "attemptId": str(uuid4())}
-            assert client.post("/api/v1/ai-workflow/claim", json=excluded).status_code == 409
+            assert client.post("/api/v1/ai-workflow/claim", json=excluded).status_code == 200
             items = client.post("/api/v1/ai-workflow/query", json={"productIds": [product, listing_product]}).json()["items"]
             by_id = {item["productId"]: item for item in items}
             assert by_id[product]["failureCount"] == 1
             assert by_id[product]["hasStageRecord"] is True
-            assert by_id[listing_product]["status"] == "excluded"
-            assert by_id[listing_product]["participation"] == "excluded"
+            assert by_id[listing_product]["status"] == "running"
+            assert by_id[listing_product]["participation"] == "active"
         limited = Principal("limited", principal.permissions, frozenset({source}))
         with pytest.raises(Exception) as error:
-            workflow.claim(product, source, str(uuid4()), limited)
-        assert getattr(error.value, "status", None) == 403
+            workflow.claim(listing_product, listing, str(uuid4()), limited)
+        assert getattr(error.value, "status", None) == 404
     finally:
         with engine.begin() as conn:
             conn.execute(text("DELETE FROM products WHERE product_id=ANY(CAST(:ids AS text[]))"),
@@ -511,13 +521,13 @@ def test_ai_workflow_completion_fences_saved_version_and_keeps_listing_separate(
             service.finish(product, attempt, "completed", "", listing, MASTER, claimed["version"])
         assert error.value.status == 409
         done = service.finish(product, attempt, "completed", "", listing, MASTER, saved["version"])
-        assert done["status"] == "pending" and done["failureCount"] == 0
+        assert done["status"] == "completed" and done["groupMoveIgnored"] and done["failureCount"] == 0
         state = service.query([product], MASTER)[0]
-        assert state["status"] == "excluded" and state["participation"] == "excluded"
+        assert state["status"] == "completed" and state["participation"] == "active"
         assert state["hasStageRecord"] is True
         assert any(event["type"] == "completed" for event in state["history"])
         with engine.connect() as conn:
-            assert conn.execute(text("SELECT group_id::text FROM products WHERE product_id=:id"), {"id": product}).scalar_one() == listing
+            assert conn.execute(text("SELECT group_id::text FROM products WHERE product_id=:id"), {"id": product}).scalar_one() == source
     finally:
         with engine.begin() as conn:
             conn.execute(text("DELETE FROM products WHERE product_id=:id"), {"id": product})
@@ -549,15 +559,15 @@ def test_ai_workflow_unrecorded_stage_keeps_previous_history(engine, tmp_path):
             conn.execute(text("UPDATE products SET group_id=CAST(:group_id AS uuid) WHERE product_id=:id"),
                          {"group_id": other, "id": product})
         state = workflow.query([product], MASTER)[0]
-        assert state["status"] == "pending" and state["hasStageRecord"] is False
-        assert state["failureCount"] == 0 and any(event["reason"] == "测试失败" for event in state["history"])
+        assert state["status"] == "pending" and state["hasStageRecord"] is True
+        assert state["failureCount"] == 1 and any(event["reason"] == "测试失败" for event in state["history"])
         assert store.read([product])[product]["stageGroupId"] == source  # Query is read-only.
         next_attempt = str(uuid4())
         claimed = workflow.claim(product, other, next_attempt, MASTER)
         assert workflow.query([product], MASTER)[0]["hasStageRecord"] is True
         workflow.finish(product, next_attempt, "completed", "", source, MASTER, claimed["version"])
         advanced = workflow.query([product], MASTER)[0]
-        assert advanced["status"] == "pending" and advanced["hasStageRecord"] is True
+        assert advanced["status"] == "completed" and advanced["hasStageRecord"] is True
         assert advanced["failureCount"] == 0 and any(event["type"] == "completed" for event in advanced["history"])
     finally:
         with engine.begin() as conn:
@@ -588,13 +598,11 @@ def test_ai_workflow_excluding_running_group_keeps_failure_without_moving(engine
         result = workflow.finish(product, attempt, "failed", "图片处理失败", None, MASTER)
         assert result["status"] == "pending" and result["failureCount"] == 1
         state = workflow.query([product], MASTER)[0]
-        assert state["participation"] == "excluded" and state["failureReason"] == "图片处理失败"
-        assert state["failureCount"] == 1 and state["maxFailures"] == 1
+        assert state["participation"] == "active" and state["failureReason"] == "图片处理失败"
+        assert state["failureCount"] == 1 and state["autoRoutingEnabled"] is False
         with engine.connect() as conn:
             assert conn.execute(text("SELECT group_id::text FROM products WHERE product_id=:id"), {"id": product}).scalar_one() == source
-        with pytest.raises(WorkflowError) as error:
-            workflow.claim(product, source, str(uuid4()), MASTER)
-        assert error.value.status == 409
+        assert workflow.claim(product, source, str(uuid4()), MASTER)["status"] == "running"
     finally:
         with engine.begin() as conn:
             conn.execute(text("DELETE FROM products WHERE product_id=:id"), {"id": product})
@@ -621,8 +629,8 @@ def test_ai_workflow_preserves_failure_if_manual_group_disappears(engine, tmp_pa
         with engine.begin() as conn:
             conn.execute(text("DELETE FROM product_groups WHERE group_id=CAST(:id AS uuid)"), {"id": manual})
         result = workflow.finish(product, attempt, "failed", "修改失败", None, MASTER)
-        assert result["status"] == "routing" and result["failureCount"] == 1
-        assert result["failureReason"] == "修改失败" and result["routingError"]
+        assert result["status"] == "pending" and result["failureCount"] == 1
+        assert result["failureReason"] == "修改失败" and not result["routingError"]
         assert workflow.finish(product, attempt, "failed", "修改失败", None, MASTER)["failureCount"] == 1
     finally:
         with engine.begin() as conn:
@@ -921,7 +929,7 @@ def _workflow_reporting_events(store):
         db.close()
 
 
-def test_workflow_reporting_records_results_and_confirmed_moves(engine, tmp_path):
+def test_workflow_reporting_records_results_without_move_events(engine, tmp_path):
     from datetime import datetime, timedelta, timezone
     from uuid import uuid4
     from app.core.security.scoped_tokens import MASTER
@@ -952,16 +960,15 @@ def test_workflow_reporting_records_results_and_confirmed_moves(engine, tmp_path
         service.finish(product, attempt, "completed", "", target, MASTER, claim["version"])
         service.finish(product, attempt, "completed", "", target, MASTER, claim["version"])
         records = _workflow_reporting_events(store)
-        assert [row["eventType"] for row in records] == ["work.status", "work.status", "item.result", "work.status", "item.routing"]
+        assert [row["eventType"] for row in records] == ["work.status", "work.status", "item.result", "work.status"]
         work = [row for row in records if row["eventType"] == "work.status"]
         assert [row["detail"]["stateSequence"] for row in work] == [1, 2, 3]
         assert [row["status"] for row in work] == ["working", "working", "completed"]
         assert all(row["actor"] is None and row["attemptId"] == attempt for row in records)
         assert len({row["taskId"] for row in records}) == 1
-        assert records[2]["detail"]["routingState"] == "pending"
+        assert records[2]["detail"]["routingState"] == "none"
         assert records[2]["detail"]["targetGroupId"] is None
-        assert records[4]["detail"]["targetGroupId"] == target
-        assert records[4]["detail"]["routingState"] == "confirmed"
+        assert not any(row["eventType"] == "item.routing" for row in records)
         assert all(row["group"]["id"] == source for row in records)
 
         other_attempt = str(uuid4())
@@ -973,14 +980,10 @@ def test_workflow_reporting_records_results_and_confirmed_moves(engine, tmp_path
 
         for _ in range(3):
             failure_attempt = str(uuid4())
-            service.claim(product, target, failure_attempt, MASTER)
-            service.finish(product, failure_attempt, "failed", "测试失败", None, MASTER)
-        assert store.read([product])[product]["status"] == "manual"
-        service.resume(product, "origin", MASTER)
-        resumed = _workflow_reporting_events(store)[-1]
-        assert resumed["eventType"] == "item.routing" and resumed["status"] == "completed"
-        assert resumed["attemptId"] is None and resumed["taskId"] is None
-        assert resumed["group"]["id"] == manual and resumed["detail"]["targetGroupId"] == target
+            service.claim(ungrouped, None, failure_attempt, MASTER)
+            service.finish(ungrouped, failure_attempt, "failed", "测试失败", None, MASTER)
+        assert store.read([ungrouped])[ungrouped]["failureCount"] == 3
+        assert all(r["eventType"] != "item.routing" for r in _workflow_reporting_events(store))
     finally:
         with engine.begin() as conn:
             conn.execute(text("DELETE FROM products WHERE product_id=ANY(CAST(:ids AS text[]))"),
@@ -1018,26 +1021,23 @@ def test_workflow_reporting_cross_store_crashes_and_conflict(engine, tmp_path, m
             event.remove(engine, "commit", fail_commit)
         with engine.connect() as conn:
             assert conn.execute(text("SELECT group_id::text FROM products WHERE product_id=:id"), {"id": ids[0]}).scalar_one() == source
-        assert store.read([ids[0]])[ids[0]]["status"] == "routing"
+        assert store.read([ids[0]])[ids[0]]["status"] == "completed"
         assert len([r for r in _workflow_reporting_events(store) if r["eventType"] == "item.result"]) == 1
         assert not any(r["eventType"] == "item.routing" for r in _workflow_reporting_events(store))
-        service.reconcile(ids[0])
-        assert _workflow_reporting_events(store)[-1]["detail"]["targetGroupId"] == target
+        # Replay after a lost reply never appends an event or replays the old destination.
+        service.finish(ids[0], attempt, "completed", "", target, MASTER, claim["version"])
+        assert len(_workflow_reporting_events(store)) == 3
 
-        # PostgreSQL committed; the process fails before reconciliation.
         attempt2 = str(uuid4())
         claim2 = service.claim(ids[1], source, attempt2, MASTER)
-        original_reconcile = service.reconcile
-        monkeypatch.setattr(service, "reconcile", lambda product_id: (_ for _ in ()).throw(RuntimeError("injected after commit")))
-        with pytest.raises(RuntimeError, match="after commit"):
-            service.finish(ids[1], attempt2, "completed", "", target, MASTER, claim2["version"])
-        monkeypatch.setattr(service, "reconcile", original_reconcile)
+        service.finish(ids[1], attempt2, "completed", "", target, MASTER, claim2["version"])
+        restarted = WorkflowService(engine, WorkflowStore(store.path, reporting_enabled=True))
+        restarted.finish(ids[1], attempt2, "completed", "", target, MASTER, claim2["version"])
         with engine.connect() as conn:
-            assert conn.execute(text("SELECT group_id::text FROM products WHERE product_id=:id"), {"id": ids[1]}).scalar_one() == target
-        service.reconcile(ids[1])
+            assert conn.execute(text("SELECT group_id::text FROM products WHERE product_id=:id"), {"id": ids[1]}).scalar_one() == source
         rows2 = [r for r in _workflow_reporting_events(store) if r["subject"]["id"] == ids[1]]
         assert sum(r["eventType"] == "item.result" for r in rows2) == 1
-        assert sum(r["eventType"] == "item.routing" for r in rows2) == 1
+        assert not any(r["eventType"] == "item.routing" for r in rows2)
 
         # Before the SQLite result commit, a failure rolls back both stores.
         attempt3 = str(uuid4())
@@ -1055,31 +1055,15 @@ def test_workflow_reporting_cross_store_crashes_and_conflict(engine, tmp_path, m
         with engine.connect() as conn:
             assert conn.execute(text("SELECT group_id::text FROM products WHERE product_id=:id"), {"id": ids[2]}).scalar_one() == source
 
-        # An external group change after an interrupted move is a conflict.
-        event.listen(engine, "commit", fail_commit)
-        try:
-            with pytest.raises(RuntimeError):
-                service.finish(ids[2], attempt3, "completed", "", target, MASTER, claim3["version"])
-        finally:
-            event.remove(engine, "commit", fail_commit)
+        # Manual reclassification during the outage does not discard the original attempt.
         with engine.begin() as conn:
             conn.execute(text("UPDATE products SET group_id=CAST(:group AS uuid) WHERE product_id=:id"),
                          {"group": other, "id": ids[2]})
-        assert service.reconcile(ids[2]) is False
-        conflict = _workflow_reporting_events(store)[-1]
-        assert conflict["eventType"] == "item.routing" and conflict["status"] == "failed"
-        assert conflict["detail"]["reasonCode"] == "group_changed"
-        assert conflict["detail"]["targetGroupId"] is None
-        # Human returns the product to its source; a new attempt may proceed.
-        with engine.begin() as conn:
-            conn.execute(text("UPDATE products SET group_id=CAST(:group AS uuid) WHERE product_id=:id"),
-                         {"group": source, "id": ids[2]})
-        new_attempt = str(uuid4())
-        next_claim = service.claim(ids[2], source, new_attempt, MASTER)
-        service.finish(ids[2], new_attempt, "completed", "", target, MASTER, next_claim["version"])
-        recovered = _workflow_reporting_events(store)[-1]
-        assert recovered["eventType"] == "item.routing" and recovered["status"] == "completed"
-        assert recovered["attemptId"] == new_attempt and recovered["eventId"] != conflict["eventId"]
+        done = service.finish(ids[2], attempt3, "completed", "", target, MASTER, claim3["version"])
+        assert done["stageGroupId"] == other and done["groupMoveIgnored"]
+        rows3 = [r for r in _workflow_reporting_events(store) if r["subject"]["id"] == ids[2]]
+        assert sum(r["eventType"] == "item.result" for r in rows3) == 1
+        assert not any(r["eventType"] == "item.routing" for r in rows3)
     finally:
         with engine.begin() as conn:
             conn.execute(text("DELETE FROM products WHERE product_id=ANY(CAST(:ids AS text[]))"), {"ids": ids})
@@ -1207,12 +1191,13 @@ def test_workflow_reporting_1000_products_20_concurrent_ais(engine, tmp_path):
         with engine.connect() as conn:
             group_counts = dict(conn.execute(text("SELECT group_id::text,count(*) FROM products "
                 "WHERE product_id=ANY(CAST(:ids AS text[])) GROUP BY group_id"), {"ids": ids}).all())
-            assert group_counts == {source: 500, target: 500}
+            assert group_counts == {source: 1000}
+            assert sum(row.get("groupMoveIgnored") is True for row in results) == 500
             assert conn.execute(text("SELECT count(*) FROM products WHERE product_id=ANY(CAST(:ids AS text[])) "
                 "AND uu_json='{}'::jsonb"), {"ids": ids}).scalar_one() == 1000
         rows = _workflow_reporting_events(store)
         assert sum(row["eventType"] == "item.result" for row in rows) == 1000
-        assert sum(row["eventType"] == "item.routing" for row in rows) == 500
+        assert not any(row["eventType"] == "item.routing" for row in rows)
         assert len({row["eventId"] for row in rows}) == len(rows)
         assert all(row["actor"] is None for row in rows)
         print(f"REPORTING_PG_STRESS products=1000 ais=20 claims=1000 conflicting_claims=20 "
@@ -1701,7 +1686,7 @@ def test_automatic_precheck_tracks_committed_package_revisions(engine):
         assert queue.results([product_id]) == []
 
 
-def test_precheck_group_rules_route_only_current_completed_results(engine, tmp_path):
+def test_precheck_group_rules_never_route_current_or_stale_results(engine, tmp_path):
     from uuid import uuid4
     from app.modules.prechecks.group_rules import GroupRule, GroupRules, GroupRuleStore
     from app.modules.prechecks.queue import PrecheckQueue
@@ -1715,7 +1700,7 @@ def test_precheck_group_rules_route_only_current_completed_results(engine, tmp_p
     product_id = repo.create_manual("自动分组隔离商品", group_id=source)
     store = GroupRuleStore(tmp_path / "precheck-rules.sqlite3")
     store.save(GroupRules(rules=[GroupRule(source=str(source), passed=str(passed), incomplete=str(incomplete))]))
-    queue = PrecheckQueue(engine, store)
+    queue = PrecheckQueue(engine)
 
     def claim():
         return next(row for row in queue.claim(200) if row["product_id"] == product_id)
@@ -1736,15 +1721,15 @@ def test_precheck_group_rules_route_only_current_completed_results(engine, tmp_p
 
         second = claim()
         assert queue.complete(second, {"status": "ready", "title": "隔离商品", "issues": []}) is True
-        assert current()[0] == passed and current()[1] == before[1]
-        assert queue.results([product_id])[0]["result"]["groupRoutingMoved"] is True
+        assert current() == before
+        assert "groupRoutingMoved" not in queue.results([product_id])[0]["result"]
 
         with engine.begin() as conn:
             conn.execute(text("UPDATE products SET group_id=:group_id WHERE product_id=:id"),
                          {"group_id": source, "id": product_id})
         queue.enqueue([product_id])
         assert queue.complete(claim(), {"status": "needs_completion", "issues": ["品牌未填写"]})
-        assert current()[0] == incomplete
+        assert current()[0] == source
 
         with engine.begin() as conn:
             conn.execute(text("UPDATE products SET group_id=:group_id WHERE product_id=:id"),
@@ -1758,7 +1743,8 @@ def test_precheck_group_rules_route_only_current_completed_results(engine, tmp_p
         queue.enqueue([product_id])
         assert queue.complete(claim(), {"status": "ready", "issues": []})
         assert current()[0] == source
-        assert queue.results([product_id])[0]["result"]["groupRoutingError"] == "自动分组目标不存在"
+        assert "groupRoutingError" not in queue.results([product_id])[0]["result"]
+        assert len(store.read().rules) == 1
     finally:
         with engine.begin() as conn:
             conn.execute(text("DELETE FROM products WHERE product_id=:id"), {"id": product_id})
@@ -3042,8 +3028,8 @@ def test_listing_closure_guarded_moves(engine, tmp_path):
 
 
 def test_listing_closure_committed_move_recovery(engine, tmp_path):
-    from test_listing_closure_postgres import test_committed_move_is_confirmed_after_process_restart
-    test_committed_move_is_confirmed_after_process_restart(engine, tmp_path)
+    from test_listing_closure_postgres import test_old_move_never_restarts_after_process_restart
+    test_old_move_never_restarts_after_process_restart(engine, tmp_path)
 
 
 def test_shared_ledger_product_claim_handoff_and_retry(engine, tmp_path, monkeypatch):
@@ -3157,7 +3143,7 @@ def test_shared_ledger_product_claim_handoff_and_retry(engine, tmp_path, monkeyp
             assert post("result", result)["taskId"] == post("result", result)["taskId"] == task3
             post("claim", dict(rework, attemptId=str(uuid4())), 409)
             data = post("query", {"productIds": [product]})["items"][0]
-            assert data["stageGroupId"] == groups[0]
+            assert data["stageGroupId"] == groups[1]
             assert {t["taskId"] for t in data["ledgerTasks"]} == {task2, task3}
         with store.transaction() as db:
             rows = [json.loads(r[0])["event"] for r in db.execute(
@@ -3287,3 +3273,125 @@ def test_category_only_parallel_kinds_no_move_or_double_result(engine, tmp_path,
         with engine.begin() as conn:
             conn.execute(text("DELETE FROM products WHERE product_id=:p"), {"p": product})
             conn.execute(text("DELETE FROM product_groups WHERE group_id=ANY(CAST(:g AS uuid[]))"), {"g": groups})
+
+
+def test_product_review_scoped_pagination_two_ai_handoff_and_automatic_precheck(engine, tmp_path, monkeypatch):
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+    from uuid import uuid4
+    from fastapi.testclient import TestClient
+    from app.core.security.access import require_api_access
+    from app.core.security.scoped_tokens import MASTER, Principal
+    from app.main import create_application
+    from app.modules.ai_workflow import api, service
+    from app.modules.ai_workflow.store import REVIEW_SQL, WorkflowStore
+    from app.modules.products import api as product_api
+    from app.modules.prechecks.ledger import PrecheckReceipts, materialize, _DEFINITION
+    from app.modules.prechecks.queue import PrecheckQueue
+
+    settings = Settings(_env_file=None, enable_group_writes=True, enable_product_writes=True,
+                        ai_workflow_file=tmp_path / "review.sqlite3", ai_ledger_token_file=tmp_path / "test-key")
+    repo = ProductRepository(engine)
+    products = ProductService(repo, settings)
+    groups = [str(products.save_group(name + uuid4().hex[:8])["group"]["groupId"]) for name in ("家居", "数码")]
+    ids = [repo.create_manual("待确认模拟商品", group_id=groups[n]) for n in (0, 0, 1)]
+    pid = ids[0]
+    store = WorkflowStore(settings.ai_workflow_file, ledger_source="pdc")
+    workflow = service.WorkflowService(engine, store)
+    perms = frozenset({"product.read", "product.update", "group.read"})
+    editor = Principal("editor", perms, frozenset({groups[0]}))
+    other = Principal("other", perms, frozenset({groups[1]}))
+    principal = editor
+    kinds = [dict(kind="pl_" + uuid4().hex, version=1, label=label, steps=["work", "verify"],
+                  outcomes=["verified"]) for label in ("补属性", "改图", "检查编码")]
+    path = "/api/v1/ai-workflow"
+    monkeypatch.setattr("app.core.security.access.get_settings", lambda: settings)
+    monkeypatch.setattr(api, "get_settings", lambda: settings)
+    monkeypatch.setattr(product_api, "get_settings", lambda: settings)
+    monkeypatch.setattr(api, "_service", lambda: workflow)
+    app = create_application()
+    app.dependency_overrides[require_api_access] = lambda: principal
+    app.dependency_overrides[product_api.get_service] = lambda: products
+
+    def review(identity, rule):
+        attempt = str(uuid4())
+        who = editor if identity != ids[2] else other
+        claimed = workflow.claim(identity, None, attempt, who, rule=rule, check_group=False)
+        reply = workflow.finish(identity, attempt, "review", "请核实" + rule["label"], None, who)
+        assert claimed["taskId"] == reply["taskId"]
+        return dict(productId=identity, taskId=reply["taskId"], sequence=reply["sequence"], answer="核对好了")
+
+    try:
+        assert not store.review_ids()
+        targets = [review(pid, k) for k in kinds[:2]]
+        review(ids[1], kinds[0])
+        hidden = review(ids[2], kinds[0])
+        live = workflow.claim(pid, None, str(uuid4()), editor, rule=kinds[2], check_group=False)
+        with store.transaction() as db:
+            assert "workflow_review_candidates" in str(db.execute("EXPLAIN QUERY PLAN " + REVIEW_SQL).fetchall())
+        with TestClient(app) as client:
+            def counts():
+                response = client.get(path + "/review-counts")
+                assert response.status_code == 200
+                return response.json()
+            def page(offset):
+                response = client.get("/api/v1/products", params=dict(workflow="review", limit=1, offset=offset))
+                assert response.status_code == 200
+                return response.json()
+            assert counts() == dict(ungrouped=0, review=2, byGroup={groups[0]: 2})
+            assert page(0)["total"] == page(1)["total"] == 2
+            assert {page(i)["items"][0]["product_id"] for i in range(2)} == set(ids[:2])
+            assert client.post(path + "/resume", json=hidden).status_code == 404
+            assert client.post(path + "/resume", json=dict(targets[0], answer=" ")).status_code == 422
+            assert client.post(path + "/resume", json=dict(targets[0], sequence=9)).status_code == 409
+            principal = Principal("reader", frozenset({"product.read"}), editor.groups)
+            assert counts()["byGroup"] == {}
+            assert client.post(path + "/resume", json=targets[0]).status_code == 403
+            principal = editor
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                replies = list(pool.map(lambda _: client.post(path + "/resume", json=targets[0]), range(4)))
+            assert all(r.status_code == 200 for r in replies)
+            assert client.post(path + "/resume", json=dict(targets[0], answer="不同意见")).status_code == 409
+            assert counts()["review"] == 2
+            assert client.post(path + "/resume", json=targets[1]).status_code == 200
+            assert counts()["review"] == page(0)["total"] == 1
+            assert workflow.location(pid, MASTER) == groups[0]
+            assert workflow.heartbeat(pid, live["attemptId"], editor)["taskId"] == live["taskId"]
+            resumed = workflow.claim(pid, None, str(uuid4()), editor, rule=kinds[0], check_group=False)
+            assert resumed["taskId"] == targets[0]["taskId"]
+            assert next(t for t in resumed["ledgerTasks"] if t["taskId"] == resumed["taskId"])["answer"] == "核对好了"
+            with store.transaction() as db:
+                events = [json.loads(r[0])["event"] for r in db.execute(
+                    "SELECT payload FROM workflow_reporting_outbox WHERE status='ledger' ORDER BY sequence")]
+            assert [e["state"] for e in events if e["taskId"] == resumed["taskId"]] == [
+                "running", "review", "running", "retry", "running"]
+            assert len({e["eventId"] for e in events}) == len(events)
+            assert len({e["taskId"] for e in events}) == 5
+            products.assign_group([ids[1]], groups[1])
+            assert counts()["review"] == 0 and page(0)["items"] == []
+            products.assign_group([ids[1]], groups[0])
+            assert counts()["review"] == 1
+
+        # A completed automatic check can never park or erase either active lease.
+        queue = PrecheckQueue(engine, receipts=PrecheckReceipts(store))
+        queue.enqueue([pid])
+        claim = next(i for i in queue.claim(200) if i["product_id"] == pid)
+        assert queue.complete(claim, {"status": "needs_completion", "issues": ["缺少品牌"]})
+        assert not queue.complete(claim, {"status": "ready"})
+        with store.transaction() as db:
+            row, = db.execute("SELECT payload FROM workflow_reporting_outbox WHERE status='precheck'").fetchall()
+            check = json.loads(row[0])["precheck"]
+            auto = dict(_DEFINITION, kind="pl_" + uuid4().hex, version=1, automatic=True)
+            materialize(store, db, check, auto)
+            materialize(store, db, check, auto)
+        view = workflow.query([pid], MASTER)[0]
+        assert len(view["ledgerTasks"]) == 4
+        auto_task, = [t for t in view["ledgerTasks"] if t.get("automatic")]
+        assert auto_task["outcome"] == "needs_completion"
+        assert workflow.heartbeat(pid, live["attemptId"], editor)["taskId"] == live["taskId"]
+        assert workflow.heartbeat(pid, resumed["attemptId"], editor)["taskId"] == resumed["taskId"]
+        assert workflow.location(pid, MASTER) == groups[0]
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM products WHERE product_id=ANY(CAST(:ids AS text[]))"), {"ids": ids})
+            conn.execute(text("DELETE FROM product_groups WHERE group_id::text=ANY(CAST(:ids AS text[]))"), {"ids": groups})

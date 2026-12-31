@@ -10,6 +10,6 @@ export function listingOutcome(value: string) { return outcomes[value] || value 
 export function listingReason(value: string) { return reasons[value] || value }
 export function listingSummary(item: ListingClosureProduct) {
   const done = item.shops.filter((shop) => shop.outcome === 'published').length
-  const warning = item.move?.status === 'conflict' || item.shops.some((shop) => ['attribute_failed', 'failed'].includes(shop.outcome))
+  const warning = item.shops.some((shop) => ['attribute_failed', 'failed'].includes(shop.outcome))
   return { label: `上架 ${done}/${item.shops.length}`, tone: warning ? 'warning' : done > 0 && done === item.shops.length ? 'ready' : 'idle' }
 }

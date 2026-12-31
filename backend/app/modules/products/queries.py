@@ -64,6 +64,7 @@ class ProductListOptions:
     # None means unrestricted; an empty tuple deliberately matches no products.
     allowed_groups: tuple[str, ...] | None = None
     source_product_id: str = ""
+    review_ids: list[str] | None = None
 
 
 def group_scope_sql(allowed_groups, alias: str = "") -> tuple[str, dict]:
@@ -133,6 +134,8 @@ def build_product_list_queries(options: ProductListOptions) -> tuple[Query, Quer
         params.append(value)
         return f"${len(params)}"
 
+    if options.review_ids is not None:
+        where.append(f"p.product_id = ANY(CAST({bind(options.review_ids)} AS text[]))" if options.review_ids else "FALSE")
     if options.product_id:
         p = bind(options.product_id)
         where.append(f"(p.product_id = {p} OR p.source_product_id = {p})")

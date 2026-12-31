@@ -8,6 +8,7 @@ export interface ProductRow {
   title: string
   title_status: string
   shop_name: string
+  from_operations?: boolean
   category_level_4: string
   category_path: string
   target_category_path?: string
@@ -50,6 +51,7 @@ export interface ProductGroup {
 }
 
 export interface ProductFilters {
+  review?: boolean
   query: string
   platform: '' | 'douyin' | 'pinduoduo' | 'jushuitan'
   groupId: string
@@ -63,10 +65,9 @@ export interface Capabilities {
   categoryLookup?: boolean
   autoPrecheck?: boolean
   skuRulePrecheck?: boolean
-  autoGroupRules?: boolean
+  workflowReview?: boolean
+  reviewWrite?: boolean
   aiWorkflow?: boolean
-  aiWorkflowManage?: boolean
-  listingClosureManage?: boolean
   listingClosureRead?: boolean
   groupWrites: boolean
   export: boolean

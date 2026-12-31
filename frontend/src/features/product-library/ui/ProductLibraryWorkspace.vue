@@ -5,11 +5,12 @@ import { useRoute } from 'vue-router'
 import { NDatePicker, NEllipsis, NFormItem, NSpin, NTooltip, useMessage, type DataTableColumns } from 'naive-ui'
 import { ProductInfoCell } from '@/entities/product'
 import { PlatformDisplay } from '@/entities/platform'
-import { ContextSwitchBar, DataTable, FilterBar, FilterField, FormDialog,
+import { Plus, RefreshCw, SlidersHorizontal } from '@lucide/vue'
+import { DataTable, FilterBar, FilterField, FormDialog,
   ManagementListSection, PaginationBar, TableToolbar } from '@/shared/components'
-import { AppButton, AppInput, AppSelect } from '@/shared/ui'
+import { AppButton, AppInput, AppOverlayHost, AppSelect } from '@/shared/ui'
 import { useProductLibrary } from '../model/useProductLibrary'
-import { capturedTime, platformCode, priceRange } from '../model/format'
+import { capturedTime, OPERATIONS_SOURCE, platformCode, priceRange } from '../model/format'
 import { deleteProducts, exportProducts, fetchAiWorkflow, fetchAutoPrechecks, fetchListingReadiness, fetchListingClosureProducts, moveProducts, queuePrechecks, resolveProductCategories } from '../api/products'
 import type { LibraryProduct } from '../model/contracts'
 import type { ProductRow } from '../model/nas-contracts'
@@ -17,24 +18,22 @@ import { mergePrecheck, precheckIssueCount, type AutoPrecheck, type PrecheckIssu
 import { currentListingIssues, listingCheckView, listingFocus, type ListingCheckView, type ListingReport } from '../model/listing-readiness'
 import { listingSummary } from '../model/listing-closure'
 import ProductPreviewDialog from './ProductPreviewDialog.vue'
+import ProductLibraryNavigation from './ProductLibraryNavigation.vue'
 import ProductGroupManager from './ProductGroupManager.vue'
-import PrecheckGroupRulesDialog from './PrecheckGroupRulesDialog.vue'
 import { workflowProgress } from '../model/workflow-progress'
-import AiWorkflowRulesDialog from './AiWorkflowRulesDialog.vue'
 import AiWorkflowDetailDialog from './AiWorkflowDetailDialog.vue'
-import ListingClosureRulesDialog from './ListingClosureRulesDialog.vue'
 import ListingClosureDetailDialog from './ListingClosureDetailDialog.vue'
 
-const { filters, selected, detailId, list, groups, capabilities, detail, total, refresh, refreshAfterAutoGroup, backgroundRefreshing, reset } = useProductLibrary()
+const { filters, selected, detailId, list, groups, capabilities, detail, total, refresh, summaries, backgroundRefreshing, reset } = useProductLibrary()
 const route = useRoute()
 watch(() => route.query.productId, (id) => {
   if (typeof id === 'string' && /^(?:\d{8,}|[a-z][a-z0-9_-]{1,63}:\d{8,})$/i.test(id)) detailId.value = id
 }, { immediate: true })
 const message = useMessage()
 const keyword = ref(''), capturedFrom = ref<string | null>(null), capturedTo = ref<string | null>(null)
-const managerOpen = ref(false), rulesOpen = ref(false), moveOpen = ref(false), moveTarget = ref('ungrouped'), moveIds = ref<string[]>([]), busy = ref(false)
-const aiRulesOpen = ref(false), aiDetailId = ref<string | null>(null)
-const listingRulesOpen = ref(false)
+const managerOpen = ref(false), moveOpen = ref(false), moveTarget = ref('ungrouped'), moveIds = ref<string[]>([]), busy = ref(false)
+const aiDetailId = ref<string | null>(null)
+const filtering = ref(false)
 const listingClosureId = ref<string | null>(null)
 const manualOpen = ref(false), manualSeed = ref('')
 const manualProduct = ref<LibraryProduct | null>(null)
@@ -45,7 +44,6 @@ const precheckRecords = ref<Record<string, AutoPrecheck>>({})
 const precheckPending = ref(new Set<string>())
 const precheckRequestErrors = ref<Record<string, string>>({})
 const savedPrecheckRequests = new Map<string, number>()
-const silentGroupRefresh = ref(false)
 const requestedIssue = ref<PrecheckIssue | null>(null)
 const rows = computed(() => list.data.value?.items ?? [])
 const hasCategoryName = (path: string | null | undefined) => !!path?.trim() && !/^[\d\s→>\/\\-]+$/.test(path.trim())
@@ -107,23 +105,12 @@ const aiWorkflow = useQuery({
 })
 const aiWorkflowById = computed(() => new Map((aiWorkflow.data.value ?? []).map((item) => [item.productId, item])))
 const aiDetail = computed(() => aiDetailId.value ? aiWorkflowById.value.get(aiDetailId.value) ?? null : null)
-const canResumeAi = computed(() => !!capabilities.data.value?.permissions?.includes('product.update') &&
-  !!capabilities.data.value?.permissions?.includes('group.assign'))
+const canResumeAi = computed(() => capabilities.data.value?.reviewWrite === true)
 watch(() => autoChecks.data.value, (items) => {
   if (!items) return
   const next = { ...precheckRecords.value }
-  let moved = false
-  for (const item of items) {
-    const previous = next[item.productId]
-    if (previous && previous.revision === item.revision && previous.state !== 'done' &&
-        item.state === 'done' && item.result?.groupRoutingMoved) moved = true
-  }
   for (const item of items) next[item.productId] = mergePrecheck(next[item.productId], item)
   precheckRecords.value = next
-  if (moved && !silentGroupRefresh.value) {
-    silentGroupRefresh.value = true
-    void refreshAfterAutoGroup().finally(() => { silentGroupRefresh.value = false })
-  }
 }, { immediate: true })
 const autoResults = computed(() => precheckRecords.value)
 const precheckCompleted = computed(() => precheckIds.value.filter((id) => {
@@ -154,7 +141,20 @@ const groupOptions = computed(() => [
 ])
 const platformOptions = [{ label: '全部平台', value: '' }, { label: '抖音/抖店', value: 'douyin' },
   { label: '拼多多', value: 'pinduoduo' }, { label: '聚水潭', value: 'jushuitan' }]
-const viewItems = [{ key: 'all', label: '全部商品' }, { key: 'ungrouped', label: '未分组' }]
+const allCount = computed(() => {
+  if (summaries.data.value && groups.data.value) {
+    return groupItems.value.reduce((n, group) => n + group.productCount, summaries.data.value.ungrouped)
+  }
+  if (!filters.review && !filters.groupId && !filters.platform && !filters.query && !filters.capturedFrom && !filters.capturedTo) {
+    return list.data.value ? total.value : undefined
+  }
+  return undefined
+})
+function selectView(key: string) {
+  filters.review = key === 'review'
+  filters.groupId = key === 'ungrouped' ? 'ungrouped' : ''
+}
+function selectGroup(id: string) { filters.groupId = id }
 const errorText = (error: unknown) => error instanceof Error ? error.message : '操作失败'
 
 function search() {
@@ -337,14 +337,11 @@ function precheckView(id: string) {
   if (record.state === 'running') return { label: '预检中', tone: 'running', issues: [] as string[], retry: false }
   const result = record.result
   if (!result) return { label: '预检失败', tone: 'failed', issues: ['预检结果为空'], retry: true }
-  if (result.status === 'ready' && result.groupRoutingError) return {
-    label: '预检通过，分组失败', tone: 'warning', issues: [result.groupRoutingError], retry: false,
-  }
   if (result.status === 'ready' && capabilities.data.value?.skuRulePrecheck && result.skuCheck?.status !== 'verified')
     return { label: 'SKU待预检', tone: 'warning', issues: ['原预检未检查 SKU，点击重新预检'], retry: false }
   if (result.status === 'ready') return { label: '预检通过', tone: 'ready',
     issues: result.skuRuleShopName ? [`SKU 规格规则来自 ${result.skuRuleShopName}`] : [], retry: false }
-  const issues = result.groupRoutingError ? [...result.issues, result.groupRoutingError] : result.issues
+  const issues = result.issues
   if (result.status === 'needs_category') return { label: '待选择类目', tone: 'warning', issues, retry: false }
   if (result.status === 'needs_completion') return {
     label: `待完善 ${precheckIssueCount(result)} 项`, tone: 'warning', issues, retry: false,
@@ -422,13 +419,15 @@ function renderAiStatus(id: string) {
     if (!capabilities.data.value?.aiWorkflow) return '未启用'
     return aiWorkflow.isFetching.value ? '加载中' : '暂无记录'
   }
+  const pending = item.ledgerTasks?.filter(task => task.state === 'review') ?? []
+  const reasons = pending.map(task => [task.label, task.reason].filter(Boolean).join(' · ')).join('、')
   const { tone, label: progress } = workflowProgress(item)
-  const label = 'AI ' + progress
+  const label = filters.review ? reasons || item.legacyReview || item.failureReason || item.routingError || progress : 'AI ' + progress
   const button = h('button', { type: 'button', class: ['product-library-precheck', 'product-library-ai-status', `product-library-precheck--${tone}`],
-    'aria-label': `${id} ${label}`, onClick: () => { aiDetailId.value = id } }, [h('span', label)])
+    'aria-label': `${id} ${label}`, onClick: () => { aiDetailId.value = id } }, [h(NEllipsis, { lineClamp: 2, tooltip: false }, () => label)])
   return h(NTooltip, { placement: 'top-start' }, { trigger: () => button,
     default: () => [item.hasStageRecord === false ? '当前环节没有本流程的记录，不代表商品以前未处理' : `当前分类：${item.stageGroupName}`,
-      item.failureReason, item.routingError].filter(Boolean).join('；') })
+      reasons || item.failureReason, item.routingError].filter(Boolean).join('；') })
 }
 
 function productSaved(id: string, revision?: number | null) {
@@ -440,31 +439,37 @@ function productSaved(id: string, revision?: number | null) {
 
 const columns = computed<DataTableColumns<ProductRow>>(() => [
   { type: 'selection', width: 40, fixed: 'left' },
-  { title: '商品信息', key: 'title', width: 260, fixed: 'left', render: (row) => {
-    const auto = capabilities.data.value?.autoPrecheck ? renderPrecheckStatus(row.product_id) : null
-    const feedback = renderListingStatus(row.product_id)
-    return h(ProductInfoCell, {
-      title: row.title, productId: row.source_product_id || row.product_id, imageUrl: row.main_image_url, density: 'compact',
-    }, { 'id-after': () => [...(auto ? [auto, ' · '] : []), renderListingCheck(row.product_id),
-      ...(feedback ? [' · ', feedback] : []), ...(closureById.value.has(row.product_id) ? [' · ', renderClosureStatus(row.product_id)] : [])] })
-  } },
-  { title: '来源平台', key: 'source_platform', width: 82, align: 'center', render: (row) => {
+  { title: '商品信息', key: 'title', minWidth: 244, fixed: 'left', render: row => h(ProductInfoCell, {
+    title: row.title, productId: row.source_product_id || row.product_id, imageUrl: row.main_image_url, density: 'compact',
+  }) },
+  { title: '分组 / 类目', key: 'group_name', width: 164, render: row => h('div', { class: 'library-stack' }, [
+    h(NEllipsis, { tooltip: true }, () => row.group_name || '未分组'),
+    h(NEllipsis, { tooltip: true, class: 'library-sub' }, () => categoryPath(row)),
+  ]) },
+  { title: '来源 / 采集时间', key: 'source_platform', width: 192, render: row => {
     const code = platformCode(row.source_platform)
-    if (code === 'jushuitan') return '聚水潭'
-    return code ? h(PlatformDisplay, { code }) : (row.source_platform || '—')
+    const platform = code === 'jushuitan' ? '聚水潭' : code ? h(PlatformDisplay, { code }) : (row.source_platform || '—')
+    return h('div', { class: 'library-stack' }, [
+      h('div', { class: 'library-source' }, [
+        platform, row.from_operations ? h('span', OPERATIONS_SOURCE)
+          : h(NEllipsis, { tooltip: true }, () => row.shop_name?.trim() || '未采集'),
+      ]),
+      h('span', { class: 'library-sub' }, capturedTime(row.captured_at)),
+    ])
   } },
-  { title: '分组', key: 'group_name', width: 86, align: 'center',
-    render: (row) => h(NEllipsis, { tooltip: true, lineClamp: 2 }, () => row.group_name || '未分组') },
-  { title: 'AI处理状态', key: 'ai_workflow', width: 100, align: 'center', render: (row) => renderAiStatus(row.product_id) },
-  { title: '来源店铺', key: 'shop_name', width: 82, align: 'center', ellipsis: { tooltip: true },
-    render: (row) => row.shop_name?.trim() || '未采集' },
-  { title: '类目', key: 'category_path', width: 110, align: 'center', render: (row) => h(NEllipsis, { tooltip: true, lineClamp: 2 }, () => categoryPath(row)) },
-  { title: '当前价格', key: 'price', width: 100, align: 'center', render: (row) => priceRange(row) },
-  { title: '采集时间', key: 'captured_at', width: 152, align: 'center', render: (row) => capturedTime(row.captured_at) },
+  { title: '当前价格', key: 'price', width: 112, render: row => priceRange(row) },
+  { title: '预检结果', key: 'checks', width: 144, render: row => h('div', { class: 'library-stack' }, [
+    capabilities.data.value?.autoPrecheck ? renderPrecheckStatus(row.product_id) : null,
+    renderListingCheck(row.product_id), renderListingStatus(row.product_id),
+  ]) },
+  { title: filters.review ? '待人工原因' : 'AI 进度', key: 'ai_workflow', width: 145, render: row =>
+    h('div', { class: 'library-stack' }, [renderAiStatus(row.product_id), renderClosureStatus(row.product_id)]) },
   { title: '操作', key: 'actions', width: 118, fixed: 'right', align: 'center', render: (row) => h('div', { class: 'product-library-actions' }, [
+    filters.review ? h(AppButton, { tone: 'link', size: 'small', onClick: () => { aiDetailId.value = row.product_id } },
+      () => canResumeAi.value ? '处理' : '查看') : null,
     h(AppButton, { tone: 'link', size: 'small', onClick: () => { detailId.value = row.product_id } }, () => '编辑'),
     h(AppButton, { tone: 'link', size: 'small', disabled: busy.value, onClick: () => download([row.product_id]) }, () => '导出'),
-    h(AppButton, { tone: 'link', size: 'small', disabled: busy.value || !capabilities.data.value?.productEdit,
+    filters.review ? null : h(AppButton, { tone: 'link', size: 'small', disabled: busy.value || !capabilities.data.value?.productEdit,
       onClick: () => removeProducts([row.product_id]) }, () => '删除'),
   ]) },
 ])
@@ -472,15 +477,27 @@ const columns = computed<DataTableColumns<ProductRow>>(() => [
 
 <template>
   <div class="product-library-workspace">
-    <ContextSwitchBar label="商品库视图" appearance="framed" :items="viewItems"
-      :active-key="filters.groupId === 'ungrouped' ? 'ungrouped' : 'all'"
-      @select="filters.groupId = $event === 'ungrouped' ? 'ungrouped' : ''" />
-    <FilterBar density="compact">
-      <FilterField width="lg">
-        <AppInput v-model="keyword" placeholder="商品标题、ID、店铺或类目" aria-label="商品搜索" clearable @keyup.enter="search" />
-      </FilterField>
+    <AppOverlayHost />
+    <ProductLibraryNavigation :active-group="filters.groupId" :groups="groupItems" :writable="canWriteGroups"
+      :review="!!filters.review" :has-review="capabilities.data.value?.workflowReview === true" :all="allCount"
+      :counts="summaries.data.value" :counts-error="summaries.isError.value"
+      @manage="managerOpen = true" @group="selectGroup" @view="selectView" />
+    <main class="library-content">
+      <TableToolbar>
+        <AppInput v-model="keyword" placeholder="搜索商品标题、ID、店铺或类目" aria-label="商品搜索"
+          clearable @keyup.enter="search" @update:model-value="!$event && filters.query && (filters.query = '')" />
+        <AppButton @click="search">查询</AppButton>
+        <AppButton :aria-expanded="filtering" :tone="filters.platform || filters.capturedFrom || filters.capturedTo ? 'primary' : 'secondary'"
+          @click="filtering = !filtering"><SlidersHorizontal :size="15" />筛选</AppButton>
+        <template #actions>
+          <AppButton aria-label="刷新" title="刷新" @click="refresh"><RefreshCw :size="15" /></AppButton>
+          <AppButton tone="primary" :disabled="busy || !capabilities.data.value?.productEdit" @click="openManual">
+            <Plus :size="16" />新建商品
+          </AppButton>
+        </template>
+      </TableToolbar>
+      <FilterBar v-if="filtering" density="compact">
       <FilterField width="sm"><AppSelect v-model="filters.platform" :options="platformOptions" aria-label="来源平台" /></FilterField>
-      <FilterField width="sm"><AppSelect v-model="filters.groupId" :options="groupOptions" filterable label-tooltip aria-label="商品分组" /></FilterField>
       <FilterField width="md">
         <NDatePicker type="datetime" :formatted-value="capturedFrom" value-format="yyyy-MM-dd'T'HH:mm:ss"
           format="yyyy-MM-dd HH:mm:ss" placeholder="采集开始时间" clearable
@@ -491,33 +508,28 @@ const columns = computed<DataTableColumns<ProductRow>>(() => [
           format="yyyy-MM-dd HH:mm:ss" placeholder="采集结束时间" clearable
           @update:formatted-value="capturedTo = typeof $event === 'string' ? $event : null" />
       </FilterField>
-      <template #actions><AppButton @click="resetFilters">重置</AppButton><AppButton @click="search">查询</AppButton></template>
-      <template #primary-action><AppButton @click="managerOpen = true">分组管理</AppButton></template>
-    </FilterBar>
-    <ManagementListSection density="compact">
-      <TableToolbar density="compact">
+      <template #actions><AppButton @click="resetFilters">重置</AppButton><AppButton @click="search">应用筛选</AppButton></template>
+      </FilterBar>
+      <ManagementListSection density="compact">
+      <TableToolbar v-if="selected.length || precheckRunning" density="compact">
         <span v-if="selected.length">已选 {{ selected.length }} 项</span>
+        <span v-if="precheckIds.length" class="product-library-precheck-progress">预检 <span>{{ precheckCompleted }}/{{ precheckIds.length }}</span></span>
         <template #actions>
-          <AppButton size="small" :disabled="busy || !capabilities.data.value?.productEdit" @click="openManual">手动新建商品</AppButton>
           <AppButton size="small" :disabled="!selected.length || busy" @click="download(selected)">批量导出</AppButton>
           <AppButton size="small" :disabled="!selected.length || busy || !capabilities.data.value?.productEdit" @click="removeProducts(selected)">批量删除</AppButton>
           <AppButton size="small" :disabled="!selected.length || precheckRunning || !capabilities.data.value?.autoPrecheck" @click="startPrecheck">批量预检</AppButton>
-          <AppButton v-if="capabilities.data.value?.autoGroupRules" size="small" :disabled="!capabilities.data.value?.autoPrecheck" @click="rulesOpen = true">自动分组</AppButton>
-          <AppButton v-if="capabilities.data.value?.aiWorkflowManage" size="small" @click="aiRulesOpen = true">AI 处理规则</AppButton>
-          <AppButton v-if="capabilities.data.value?.listingClosureManage" size="small" @click="listingRulesOpen = true">上架分组规则</AppButton>
-          <span v-if="precheckIds.length" class="product-library-precheck-progress">{{ precheckCompleted }}/{{ precheckIds.length }}</span>
           <AppButton size="small" :disabled="!selected.length || busy || !canWriteGroups" @click="openMove(selected)">移动分组</AppButton>
-          <AppButton size="small" :disabled="busy" @click="refresh">刷新</AppButton>
         </template>
       </TableToolbar>
-      <DataTable class="product-library-table" :columns="columns" :data="rows" :loading="list.isFetching.value && (!(silentGroupRefresh || backgroundRefreshing) || list.isPlaceholderData.value)"
-        :inert="(list.isFetching.value && (!(silentGroupRefresh || backgroundRefreshing) || list.isPlaceholderData.value)) || undefined"
+      <DataTable class="product-library-table" :columns="columns" :data="rows" :loading="list.isFetching.value && (!backgroundRefreshing || list.isPlaceholderData.value)"
+        :inert="(list.isFetching.value && (!backgroundRefreshing || list.isPlaceholderData.value)) || undefined"
         :error="list.error.value && !list.data.value ? errorText(list.error.value) : null" :row-key="(row: ProductRow) => row.product_id"
-        :checked-row-keys="selected" :scroll-x="1130" viewport="fill" appearance="list" show-header-when-empty
-        empty-description="暂无商品" @update:checked-row-keys="selected = $event.map(String)" @retry="refresh" />
-      <PaginationBar :inert="(list.isFetching.value && (!(silentGroupRefresh || backgroundRefreshing) || list.isPlaceholderData.value)) || undefined" :page="filters.page" :page-size="filters.pageSize" :item-count="total" density="compact"
+        :checked-row-keys="selected" :scroll-x="1160" viewport="fill" appearance="list" show-header-when-empty
+         :empty-description="filters.review ? '没有待人工商品' : '暂无商品'" @update:checked-row-keys="selected = $event.map(String)" @retry="refresh" />
+      <PaginationBar :inert="(list.isFetching.value && (!backgroundRefreshing || list.isPlaceholderData.value)) || undefined" :page="filters.page" :page-size="filters.pageSize" :item-count="total" density="compact"
         @update:page="filters.page = $event" @update:page-size="filters.pageSize = $event; filters.page = 1" />
-    </ManagementListSection>
+      </ManagementListSection>
+    </main>
     <ProductPreviewDialog :show="!!detailId" :product="preview" :exportable="!busy"
       :editable="capabilities.data.value?.productEdit === true" @saved="productSaved"
       :category-lookup-enabled="capabilities.data.value?.categoryLookup === true"
@@ -538,13 +550,10 @@ const columns = computed<DataTableColumns<ProductRow>>(() => [
       @retry="detail.refetch()"
       @export="download([$event.id])" @group="openMove([$event.id])" />
     <ProductGroupManager v-model:show="managerOpen" :groups="groupItems" :writable="canWriteGroups" @changed="groupsChanged" />
-    <PrecheckGroupRulesDialog v-model:show="rulesOpen" :groups="groupItems" />
-    <AiWorkflowRulesDialog v-model:show="aiRulesOpen" :groups="groupItems" @changed="aiWorkflow.refetch()" />
-    <ListingClosureRulesDialog v-model:show="listingRulesOpen" :groups="groupItems" />
     <ListingClosureDetailDialog :show="listingClosureId !== null" :state="listingClosureId ? closureById.get(listingClosureId) ?? null : null"
       @update:show="!$event && (listingClosureId = null)" />
-    <AiWorkflowDetailDialog :show="aiDetailId !== null" :state="aiDetail" :groups="groupItems" :writable="canResumeAi"
-      @update:show="!$event && (aiDetailId = null)" @changed="aiWorkflow.refetch(); refreshAfterAutoGroup()" />
+    <AiWorkflowDetailDialog :show="aiDetailId !== null" :state="aiDetail" :writable="canResumeAi"
+      @update:show="!$event && (aiDetailId = null)" @changed="refresh()" />
     <ProductPreviewDialog :show="manualOpen" :product="manualProduct" :manual-seed="manualSeed"
       creating :editable="capabilities.data.value?.productEdit === true"
       :category-lookup-enabled="capabilities.data.value?.categoryLookup === true"
@@ -557,12 +566,39 @@ const columns = computed<DataTableColumns<ProductRow>>(() => [
 
 <style scoped>
 .product-library-workspace {
+  --library-rail: 172px;
+  --layout-topbar-height: 52px;
+  position: relative;
+  isolation: isolate;
+  --library-rail-bg: color-mix(in srgb, var(--bg-subtle) 50%, var(--bg-surface));
+  display: grid;
+  height: 100%;
+  grid-template-columns: var(--library-rail) minmax(0, 1fr);
+  grid-template-rows: var(--layout-topbar-height) minmax(0, 1fr);
+  color: var(--text-primary);
+  background: var(--bg-surface);
+}
+.library-content {
   display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  isolation: isolate;
   min-width: 0;
   min-height: 0;
-  flex: 1;
-  flex-direction: column;
-  gap: var(--layout-section-gap);
+}
+.library-content :deep(.management-list-section) { padding: 0; border: 0; box-shadow: none; }
+.library-content :deep(.table-toolbar__leading .app-field) { width: clamp(180px, 24vw, 400px); }
+.library-content :deep(.table-toolbar .n-button__content) { gap: var(--space-2); }
+.library-content :deep(.library-stack) { display: grid; gap: var(--space-1); grid-template-columns: minmax(0, 1fr); }
+.library-content :deep(.library-stack button) { text-align: left; }
+.library-content :deep(.library-sub) { color: var(--text-secondary); font-size: 12px; }
+.library-content :deep(.library-source) { display: flex; align-items: center; gap: var(--space-2); }
+.library-content :deep(.library-source > :first-child) { flex: none; }
+@media (max-width: 960px) {
+  .product-library-workspace { --library-rail: 148px; }
+  .library-content { overflow: auto; }
+  .library-content :deep(.table-toolbar) { flex-wrap: wrap; }
 }
 :global(.product-library-actions) {
   display: flex;
@@ -573,10 +609,25 @@ const columns = computed<DataTableColumns<ProductRow>>(() => [
 }
 .product-library-table :deep(.n-data-table-th),
 .product-library-table :deep(.n-data-table-td) { padding-left:var(--space-2); padding-right:var(--space-2); }
-.product-library-table :deep(.product-library-actions) { gap:var(--space-1); }
-.product-library-table :deep(.product-info-cell__id) { flex-wrap:wrap; }
-.product-library-table :deep(.product-info-cell__status:not(:empty)) { min-width:65px; }
-.product-library-table :deep(.product-info-cell__status) { display:flex; flex-wrap:wrap; overflow:visible; column-gap:var(--space-1); }
+.product-library-table :deep(.product-library-actions) { gap:var(--space-2); }
+.library-content .product-library-table :deep(:is(.n-data-table-th,.n-data-table-td):not(:first-child,:last-child)) {
+  text-align: left;
+}
+.library-content .product-library-table :deep(:is(.n-data-table-th,.n-data-table-td)) {
+  border-right: 0;
+  font-size: 13px;
+  padding-block: var(--space-3);
+}
+.library-content .product-library-table :deep(.n-data-table-th) {
+  background: var(--library-rail-bg);
+  color: var(--text-secondary);
+}
+.library-content .product-library-table :deep(.n-data-table-td:nth-child(5)) {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.library-content .product-library-table :deep(.product-library-precheck span) { font-size: 13px; }
+
 :global(.product-library-ai-status) { max-width:100%; overflow:hidden; }
 :global(.product-library-ai-status > span) { overflow:hidden; text-overflow:ellipsis; }
 :global(.product-library-precheck) { display:inline-flex; align-items:center; gap:4px; min-width:0; padding:0; border:0; background:transparent; font:inherit; white-space:nowrap; }
