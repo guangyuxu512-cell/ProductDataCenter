@@ -439,7 +439,7 @@ function productSaved(id: string, revision?: number | null) {
 
 const columns = computed<DataTableColumns<ProductRow>>(() => [
   { type: 'selection', width: 40, fixed: 'left' },
-  { title: '商品信息', key: 'title', width: 'clamp(264px, 19vw, 400px)', fixed: 'left', render: row => h(ProductInfoCell, {
+  { title: '商品信息', key: 'title', width: 'clamp(280px, 19vw, 400px)', fixed: 'left', render: row => h(ProductInfoCell, {
     title: row.title, productId: row.source_product_id || row.product_id, imageUrl: row.main_image_url, density: 'compact',
   }) },
   { title: '分组 / 类目', key: 'group_name', render: row => h('div', { class: 'library-stack' }, [
