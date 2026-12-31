@@ -68,7 +68,7 @@ def test_unrestricted_permission_is_required_for_global_rules():
     assert error.value.status_code == 403
 
 
-def test_rules_api_requires_authentication_and_saves_only_configuration(tmp_path):
+def test_rules_api_requires_authentication_and_rejects_retired_writes(tmp_path):
     settings = Settings(_env_file=None, api_token="synthetic-admin", enable_group_writes=True,
                         auto_precheck_enabled=False, precheck_group_rules_file=tmp_path / "rules.sqlite3")
     app = create_application()
@@ -80,9 +80,9 @@ def test_rules_api_requires_authentication_and_saves_only_configuration(tmp_path
         assert client.get("/api/v1/prechecks/group-rules", headers=headers).json() == {"version": 0, "rules": []}
         payload = {"version": 0, "rules": [rule().model_dump(mode="json")]}
         saved = client.put("/api/v1/prechecks/group-rules", headers=headers, json=payload)
-        assert saved.status_code == 200 and saved.json()["version"] == 1
+        assert saved.status_code == 409
         assert client.put("/api/v1/prechecks/group-rules", headers=headers, json=payload).status_code == 409
-        assert client.get("/api/v1/prechecks/group-rules", headers=headers).json() == saved.json()
+        assert client.get("/api/v1/prechecks/group-rules", headers=headers).json() == {"version": 0, "rules": []}
 
 def test_shared_ledger_leaves_existing_precheck_rules_intact_but_never_moves(tmp_path):
     from app.modules.prechecks.runner import PrecheckRunner
@@ -91,7 +91,7 @@ def test_shared_ledger_leaves_existing_precheck_rules_intact_but_never_moves(tmp
     rules = GroupRuleStore(path)
     original = rules.save(GroupRules(rules=[rule(source="all", passed=str(uuid4()))]))
     old = Settings(_env_file=None, enable_group_writes=True, precheck_group_rules_file=path)
-    assert PrecheckRunner(None, old).queue.group_rules is not None
+    assert not hasattr(PrecheckRunner(None, old).queue, "group_rules")
     settings = old.model_copy(update={"ai_ledger_token_file": tmp_path / "test-only"})
-    assert PrecheckRunner(None, settings).queue.group_rules is None
+    assert not hasattr(PrecheckRunner(None, settings).queue, "group_rules")
     assert rules.read() == original

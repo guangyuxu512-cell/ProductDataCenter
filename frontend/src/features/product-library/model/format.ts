@@ -7,6 +7,8 @@ import type { NasDetail, ProductRow } from './nas-contracts'
 dayjs.extend(utc)
 dayjs.extend(timezone)
 
+export const OPERATIONS_SOURCE = '运营中心转入'
+
 export function capturedTime(value: string | null): string {
   return value ? dayjs(value).tz('Asia/Shanghai').format('YYYY-MM-DD HH:mm:ss') : '—'
 }
@@ -33,7 +35,7 @@ export function detailView(detail: NasDetail): LibraryProduct {
   const images = (kind: string) => detail.images.filter((image) => image.image_type === kind).map(imageUrl).filter(Boolean)
   return {
     id: row.product_id, productId: row.source_product_id || row.product_id,
-    platform, title: row.title, shopName: row.shop_name, skuCount: row.sku_count,
+    platform, title: row.title, shopName: row.shop_name, fromOperations: row.from_operations, skuCount: row.sku_count,
     mainImageCount: row.main_image_count, detailImageCount: row.detail_image_count, skuImageCount: row.sku_image_count,
     groupId: row.group_id, groupName: row.group_name, category: row.category_path || null,
     sourceCategoryId: platform === 'douyin' || platform === 'jushuitan' ? detail.sourceCategoryId ?? null : null,

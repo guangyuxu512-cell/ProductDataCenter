@@ -1,13 +1,13 @@
 import type { AiWorkflowState } from '../api/products'
 
 export const workflowLabels = {
-  pending: '待处理', running: '处理中', paused: '已暂停', routing: '转组中', manual: '待人工',
+  pending: '待处理', running: '处理中', paused: '已暂停', routing: '待人工', manual: '待人工',
   completed: '已完成', conflict: '待核对', excluded: '不参与', untracked: '暂无记录',
-  review: '待核实', failed: '失败', retry: '待重试',
+  review: '待人工', failed: '失败', retry: '待重试',
 }
 
 export function workflowProgress(item: AiWorkflowState) {
-  const tasks = item.ledgerTasks
+  const tasks = item.ledgerTasks?.filter(task => !task.automatic)
   if (tasks?.length && !['manual', 'routing', 'conflict'].includes(item.status)) {
     const counts = new Map<string, number>()
     for (const { state } of tasks) {

@@ -37,7 +37,6 @@ def test_one_hundred_thousand_receipts_and_idle_after_history(tmp_path):
             return db
 
     store = MemoryStore(None)
-    service = ClosureService(None, store)
     store.save_rules(Rules(enabled=True, publishedGroupId=uuid4(), attributeFailedGroupId=uuid4()))
     targets = []
     for batch_number in range(25):
@@ -60,22 +59,16 @@ def test_one_hundred_thousand_receipts_and_idle_after_history(tmp_path):
             if len(page) == 100:
                 after = str(count - len(page))
                 store.accept_page("load-reader", BASE, after, {"items": page, "nextCursor": str(count), "hasMore": True})
-                service.schedule_moves()
                 page = []
     assert not page and count == 100000 and store.cursor("load-reader") == "100000"
-    while True:
-        with store.transaction() as db:
-            remaining = db.execute("SELECT COUNT(*) FROM closure_dirty_products").fetchone()[0]
-        if not remaining:
-            break
-        service.schedule_moves()
     with store.transaction() as db:
+        assert db.execute("SELECT COUNT(*) FROM closure_dirty_products").fetchone()[0] == 0
         assert db.execute("SELECT COUNT(*) FROM closure_events WHERE applied=1").fetchone()[0] == 100000
-        assert db.execute("SELECT COUNT(*) FROM closure_moves WHERE kind='published'").fetchone()[0] == 2500
-        db.execute("UPDATE closure_moves SET status='completed'")
+        assert db.execute("SELECT COUNT(*) FROM closure_moves").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM closure_attempts WHERE outcome='published'").fetchone()[0] == len(targets)
     elapsed = time.perf_counter() - started
     idle_start = time.perf_counter()
     for _ in range(100):
-        service.schedule_moves()
+        assert store.cursor("load-reader") == "100000"
     print(f"synthetic_receipts={count} targets={len(targets)} elapsed_seconds={elapsed:.2f} idle_100_seconds={time.perf_counter()-idle_start:.3f}")
     anchor.close()

@@ -73,7 +73,7 @@ def select_attempt(state, attempt_id):
 
 def tasks(state, at):
     for item in state.get("ledgerHeads", {}).values():
-        row = {k: item[k] for k in ("kind", "taskId", "state", "step", "sequence", "ruleVersion", "label")
+        row = {k: item[k] for k in ("kind", "taskId", "state", "step", "sequence", "ruleVersion", "label", "answer", "automatic", "outcome", "revision")
                if k in item}
         details = state if item is head(state) else item.get("workV1", {})
         if row["state"] in ("review", "failed", "retry") and details.get("failureReason"):
@@ -94,6 +94,8 @@ def start(state, rule, source, previous, attempt_id):
     if "pinnedTaskId" in rule and (not existing or existing["taskId"] != rule["pinnedTaskId"]
                                    or existing["state"] not in ("retry", "review", "running")):
         raise WorkflowError(409, "任务已变化，请回读最新结果")
+    if existing and existing.get("automatic") and not rule.get("automatic"):
+        raise WorkflowError(409, "预检已由软件自动记账，请直接查看预检结果")
     if existing and existing["source"] != source:
         raise WorkflowError(409, "商品库来源已变化，请核对原账本")
     if existing and existing["state"] in ("retry", "review", "running"):
@@ -128,6 +130,8 @@ def observe(db, state, stage, *, step=None, outcome=None, reason=None, evidence=
         raise WorkflowError(409, "步骤与领取时约定不符，请回读原任务")
     item.update(sequence=item["sequence"] + 1, state=stage, step=step or item["step"],
                 attemptId=state["attemptId"])
+    if outcome:
+        item["outcome"] = outcome
     event = dict(**fields(state), eventId=f'{item["taskId"]}:{item["sequence"]}',
                  productId=state["productId"], groupId=state["stageGroupId"],
                  actorRef=digest(state["actor"]), attemptId=state["attemptId"],
@@ -143,6 +147,20 @@ def observe(db, state, stage, *, step=None, outcome=None, reason=None, evidence=
                (event["eventId"], json.dumps(envelope, separators=(",", ":"))))
 
 
+# Interleave both kinds of pending work without sorting the backlog on each delivery.
+DELIVERY_SQL = """
+SELECT sequence,payload,attempts FROM workflow_reporting_outbox o INDEXED BY workflow_ledger_delivery
+WHERE status IN ('ledger','precheck') AND available_at<=? AND (lease_until IS NULL OR lease_until<=?)
+  AND (status!='precheck' OR NOT EXISTS (
+       SELECT 1 FROM workflow_reporting_outbox earlier WHERE earlier.status='precheck'
+         AND json_extract(earlier.payload,'$.precheck.productId')=json_extract(o.payload,'$.precheck.productId')
+         AND json_extract(earlier.payload,'$.precheck.revision')<json_extract(o.payload,'$.precheck.revision')))
+  AND NOT EXISTS (SELECT 1 FROM workflow_reporting_outbox prev
+                  WHERE prev.event_id=json_extract(o.payload,'$.previousEventId'))
+ORDER BY sequence LIMIT 1
+"""
+
+
 class LedgerDispatcher(ReportingDispatcher):
     """Use the existing outbox, with independent delivery and backoff per failed record."""
     def __init__(self, store, settings, *, transport=None):
@@ -155,12 +173,7 @@ class LedgerDispatcher(ReportingDispatcher):
         store = self.outbox.store
         with store.transaction() as db:
             # Only wait for this task's predecessor. event_id is already unique and indexed.
-            row = db.execute("""
-                SELECT sequence,payload,attempts FROM workflow_reporting_outbox o
-                WHERE status='ledger' AND available_at<=? AND (lease_until IS NULL OR lease_until<=?)
-                  AND NOT EXISTS (SELECT 1 FROM workflow_reporting_outbox prev
-                                  WHERE prev.event_id=json_extract(o.payload,'$.previousEventId'))
-                ORDER BY sequence LIMIT 1""", (now, now)).fetchone()
+            row = db.execute(DELIVERY_SQL, (now, now)).fetchone()
             if row is None:
                 return False
             index, payload, attempts = row
@@ -172,6 +185,14 @@ class LedgerDispatcher(ReportingDispatcher):
             data = json.loads(payload)
             if data["source"] != self.settings.listing_ledger_source:
                 raise ValueError()
+            if "precheck" in data:
+                from ..prechecks.ledger import definition, materialize
+                rule = definition(self, data["source"])
+                with store.transaction() as db:
+                    if db.execute("DELETE FROM workflow_reporting_outbox WHERE sequence=? AND lease_id=?",
+                                  (index, lease)).rowcount:
+                        materialize(store, db, data["precheck"], rule)
+                return True
             event = data["event"]
             ack = remote(self.settings, "POST", "/events", client=self.client.client, json=event)
             keys = ("taskId", "sequence", "step", "eventId", "state", "attemptId", "kind", "productId")
@@ -190,6 +211,6 @@ class LedgerDispatcher(ReportingDispatcher):
             else:
                 log.warning("商品任务账本待补传（%s）", error)
                 db.execute("UPDATE workflow_reporting_outbox SET attempts=attempts+1,available_at=?,"
-                           "lease_id=NULL,lease_until=NULL,last_error=? WHERE sequence=? AND status='ledger' AND lease_id=?",
+                           "lease_id=NULL,lease_until=NULL,last_error=? WHERE sequence=? AND lease_id=?",
                            (now+min(300, 2**min(attempts+1, 9)), error, index, lease))
         return True

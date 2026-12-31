@@ -66,12 +66,10 @@ def test_three_shops_require_independent_evidence_and_await_unknown(tmp_path):
     completed, repair = str(uuid4()), str(uuid4())
     store.save_rules(Rules(enabled=True, publishedGroupId=completed, attributeFailedGroupId=repair))
     service = ClosureService(None, store)
-    service.schedule_moves()
     assert store.batch(str(batch.batchId))["moves"] == []
     accept(store, [event(batch, rows["13"], 4, "published")], "3")
-    service.schedule_moves()
-    move = store.batch(str(batch.batchId))["moves"][0]
-    assert (move["kind"], move["target_group"], move["status"]) == ("attribute_failed", repair, "pending")
+    assert store.batch(str(batch.batchId))["moves"] == []
+    assert [current(store, batch, s)["outcome"] for s in rows] == ["published", "attribute_failed", "published"]
 
 
 def test_only_explicit_failures_can_be_retried_and_old_attempt_remains(tmp_path):
@@ -220,12 +218,10 @@ def test_dirty_queue_ignores_large_completed_history_and_idle_poll(tmp_path):
             ("old", f"{i:064x}", "0" * 64, i, "{}", 1, str(uuid4())) for i in range(20000)])
     service = ClosureService(None, store)
     store.save_rules(Rules(enabled=True, publishedGroupId=uuid4(), attributeFailedGroupId=uuid4()))
-    service.schedule_moves()  # Historical events alone never schedule a move.
     assert store.batch(str(batch.batchId))["moves"] == []
     accept(store, [event(batch, rows["11"], 1, "published")])
-    service.schedule_moves()
-    assert store.batch(str(batch.batchId))["moves"][0]["kind"] == "published"
-    service.schedule_moves()
+    assert current(store, batch, "11")["outcome"] == "published"
+    assert store.batch(str(batch.batchId))["moves"] == []
     with store.transaction() as db:
         assert db.execute("SELECT COUNT(*) FROM closure_dirty_products").fetchone()[0] == 0
 
@@ -512,7 +508,7 @@ def test_shop_filter_precedes_latest_batch_and_category_mode_never_routes(tmp_pa
     assert [s["shopId"] for s in row["shops"]] == ["11"]
     assert store.latest_products([PRODUCT], "11", "https://other.example") == []
     assert store.latest_products([PRODUCT], "14", BASE) == []
-    assert not ClosureService(None, store, BASE, categories_only=True).schedule_moves()
+    assert not store.batch(str(second.batchId))["moves"]
 
 
 def test_shop_history_merges_local_pending_and_remote_legacy_within_scope(tmp_path, monkeypatch):
@@ -522,7 +518,7 @@ def test_shop_history_merges_local_pending_and_remote_legacy_within_scope(tmp_pa
     reader.write_text("test-only", encoding="utf-8")
     settings = Settings(_env_file=None, listing_closure_relay_base_url="https://relay.example",
                         listing_closure_library_base_url=BASE, listing_closure_reader_token_file=reader)
-    service = ClosureService(None, store, BASE, categories_only=True)
+    service = ClosureService(None, store, BASE)
     window, old, hidden, moved = uuid4().hex, "manual:12345679", "manual:12345680", "manual:12345681"
     principal = Principal(uuid4().hex, frozenset(["listing.read","product.read"]), frozenset([str(uuid4())]))
     visible = [PRODUCT, old, moved]

@@ -17,7 +17,7 @@ describe('按工序显示进度', () => {
     const ledgerTasks = [task('改图', 'completed'), task('属性', 'review'), task('标题', 'completed')]
     for (const stageGroupName of ['厨房', '收纳']) {
       expect(workflowProgress({ ...base, stageGroupName, ledgerTasks })).toEqual({
-        label: '已完成 2 · 待核实 1', tone: 'warning',
+        label: '已完成 2 · 待人工 1', tone: 'warning',
       })
     }
   })

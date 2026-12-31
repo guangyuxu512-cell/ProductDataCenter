@@ -17,8 +17,6 @@ const emit = defineEmits<{ 'update:show': [value: boolean] }>()
         店铺 {{ shop.shopId }}：{{ listingOutcome(shop.outcome) }} · 第 {{ shop.attempt }} 次
         <NText v-if="shop.reasonCode" depth="3">（{{ listingReason(shop.reasonCode) }}）</NText>
       </div>
-      <NText v-if="state.move?.status === 'conflict'" type="warning">转组待核对：{{ state.move.error }}</NText>
-      <NText v-else-if="state.move?.status === 'pending'" depth="3">正在转组</NText>
     </NSpace>
   </AppDialog>
 </template>

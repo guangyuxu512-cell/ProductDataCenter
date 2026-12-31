@@ -168,20 +168,11 @@ class ClosureStore:
             prior["outcome"] == "not_submitted" and prior["submission"] == "not_submitted" and prior["reason"] == "preparation_not_started")
         if not prior or prior["attempt_id"] != str(request.previousAttemptId) or not retryable:
             raise ClosureError(409, "该店铺商品未明确失败、已取消、待确认或已成功，不能重试")
-        move = db.execute("SELECT * FROM closure_moves WHERE batch_id=? AND product_id=?", (batch_id,product_id)).fetchone()
-        if move and (move["status"] == "pending" or move["status"] == "completed" and move["kind"] == "published"):
-            raise ClosureError(409, "商品正在转组或已上架，请先检查")
-        if move and move["status"] != "superseded":
-            db.execute("INSERT INTO closure_move_history(batch_id,product_id,payload) VALUES(?,?,?)",
-                       (batch_id,product_id,encoded(dict(move))))
-            db.execute("UPDATE closure_moves SET status='superseded',updated_at=? WHERE batch_id=? AND product_id=?",
-                       (timestamp(),batch_id,product_id))
         db.execute("UPDATE closure_products SET group_id=?,version=? WHERE batch_id=? AND product_id=?",
                    (str(request.groupId), request.productVersion, batch_id, product_id))
         db.execute("INSERT INTO closure_attempts(attempt_id,batch_id,product_id,shop_id,attempt_no,retry_of,group_id,version,sale_type,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
                    (str(request.attemptId), batch_id, product_id, shop_id, prior["attempt_no"]+1, prior["attempt_id"],
                     str(request.groupId), request.productVersion, prior["sale_type"], timestamp()))
-        db.execute("INSERT OR IGNORE INTO closure_dirty_products VALUES(?,?)", (batch_id,product_id))
 
     @staticmethod
     def _apply_locked(db, receipt: Receipt):
@@ -206,9 +197,6 @@ class ClosureStore:
                    (receipt.revision,receipt.outcome,receipt.submissionState,receipt.reasonCode,
                     encoded(receipt.platform.model_dump(mode="json")) if receipt.platform else None,
                     receipt.taskId,receipt.eventId,timestamp(),str(receipt.attemptId)))
-        if not db.execute("SELECT 1 FROM closure_attempts WHERE batch_id=? AND product_id=? AND shop_id=? AND attempt_no>? LIMIT 1",
-                          (row["batch_id"],row["product_id"],row["shop_id"],row["attempt_no"])).fetchone():
-            db.execute("INSERT OR IGNORE INTO closure_dirty_products VALUES(?,?)", (row["batch_id"],row["product_id"]))
         return 1
 
     def accept_page(self, source: str, base: str, after: str, page: dict, *, event_source: str | None = None):
@@ -268,11 +256,10 @@ class ClosureStore:
         with self.transaction() as db:
             row = db.execute("SELECT status,checked_at FROM closure_health WHERE id=1").fetchone()
             counts = dict(db.execute("SELECT applied,COUNT(*) FROM closure_events WHERE applied IN (0,-1) GROUP BY applied").fetchall())
-            pending = db.execute("SELECT COUNT(*) FROM closure_moves WHERE status='pending'").fetchone()[0]
-            conflicts = db.execute("SELECT COUNT(*) FROM closure_moves WHERE status='conflict'").fetchone()[0]
+            # Old move receipts are historical only. Their original status remains in batch details.
             return {"status": row["status"] if row else "not_started", "checkedAt": row["checked_at"] if row else None,
                     "unmatchedReceipts": counts.get(0,0), "invalidReceipts": counts.get(-1,0),
-                    "pendingMoves": pending, "moveConflicts": conflicts}
+                    "pendingMoves": 0, "moveConflicts": 0}
 
     def batch(self, batch_id):
         with self.transaction() as db:
@@ -315,19 +302,16 @@ class ClosureStore:
             attempts = db.execute(f"SELECT a.* FROM closure_attempts a WHERE ({clauses}){shop_filter} AND a.attempt_no=("
                 "SELECT MAX(x.attempt_no) FROM closure_attempts x WHERE x.batch_id=a.batch_id AND x.product_id=a.product_id AND x.shop_id=a.shop_id) "
                 "ORDER BY a.product_id,a.shop_id", [*params, shop_id] if shop_id else params).fetchall()
-            moves = db.execute("SELECT * FROM closure_moves WHERE " + " OR ".join("(batch_id=? AND product_id=?)" for _ in products), params).fetchall()
-            by_product, by_move = {}, {(row["batch_id"],row["product_id"]): row for row in moves}
+            by_product = {}
             for row in attempts:
                 by_product.setdefault((row["batch_id"],row["product_id"]), []).append(row)
             result = []
             for product in products:
                 key = (product["batch_id"],product["product_id"])
-                move = by_move.get(key)
                 result.append({"productId": product["product_id"], "batchId": product["batch_id"],
                     "saleType": product["sale_type"], "libraryBase": product["library_base"],
                     "shops": [{"shopId": row["shop_id"], "attemptId": row["attempt_id"], "attempt": row["attempt_no"],
                                "taskId": row["task_id"], "outcome": row["outcome"], "submissionState": row["submission"],
                                "reasonCode": row["reason"]} for row in by_product.get(key, [])],
-                    "move": {"status": move["status"], "kind": move["kind"], "targetGroupId": move["target_group"],
-                             "error": move["error"]} if move and move["status"] != "superseded" else None})
+                    "move": None})
             return result

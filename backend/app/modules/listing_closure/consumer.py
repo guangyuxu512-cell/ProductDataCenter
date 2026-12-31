@@ -144,10 +144,4 @@ class ClosureConsumer:
                     self.sync_identity()
                 except Exception:
                     log.warning("逐店平台编号暂未核实，保留原证据，稍后重查")
-            if self.settings.enable_group_writes:
-                try:
-                    self.service.schedule_moves()
-                    self.service.reconcile_pending()
-                except Exception:
-                    log.warning("上架分组处理暂不可用，稍后重试")
             self.stop_event.wait(0.1 if more else 5)

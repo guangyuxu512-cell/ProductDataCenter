@@ -4,6 +4,7 @@ import {
   NDropdown, NFormItem, NImage, NImagePreview, NSpin, NSwitch, NTab, NText,
   type DataTableColumns, type SelectOption, type SelectProps, useMessage,
 } from 'naive-ui'
+import { OPERATIONS_SOURCE } from '../model/format'
 import { PlatformDisplay } from '@/entities/platform'
 import { ErrorState, LoadingState } from '@/shared/components'
 import { AppButton, AppDialog, AppInput, AppSelect, AppTable, AppTabs } from '@/shared/ui'
@@ -981,7 +982,7 @@ const basicText = computed(() => {
   if (!item) return ''
   return [
     `商品标题：${item.title}`, `商品 ID：${item.productId}`, `来源平台：${item.platform}`,
-    `来源店铺：${item.shopName || '—'}`, `来源类目：${item.category ?? '—'}`,
+    item.fromOperations ? OPERATIONS_SOURCE : `来源店铺：${item.shopName || '—'}`, `来源类目：${item.category ?? '—'}`,
     `当前价格：${item.currentPrice === null ? '—' : `¥${item.currentPrice}`}`,
     `商品分组：${item.groupName ?? '未分组'}`, `采集时间：${item.collectedAt}`,
   ].join('\n')
@@ -1092,7 +1093,8 @@ const skuColumns = computed<DataTableColumns<ProductSku>>(() => {
             <span v-else>聚水潭</span>
             <span v-if="creating || (product.id.startsWith('manual:') && product.productId === product.id && product.platform !== 'jushuitan')">手动创建</span>
             <span v-if="!creating">商品 ID {{ product.productId }}</span>
-            <span v-if="product.shopName">来源店铺 {{ product.shopName }}</span>
+            <span v-if="product.fromOperations">{{ OPERATIONS_SOURCE }}</span>
+            <span v-else-if="product.shopName">来源店铺 {{ product.shopName }}</span>
             <span>分组 {{ product.groupName ?? '未分组' }}</span>
             <NText v-if="product.edited" type="warning">已修改</NText>
             <NText v-if="editable && dirty" type="warning">有未保存的修改</NText>

@@ -74,6 +74,9 @@ export interface AiWorkflowEvent {
   at: string
 }
 export interface LedgerTask {
+  automatic?: boolean
+  answer?: string
+  outcome?: string
   reason?: string
   leaseUntil?: string | null
   kind: string
@@ -87,6 +90,7 @@ export interface LedgerTask {
 
 export interface AiWorkflowState {
   ledgerTasks?: LedgerTask[]
+  legacyReview?: string
   productId: string
   stageGroupId: string | null
   stageGroupName: string
@@ -103,24 +107,23 @@ export interface AiWorkflowState {
   updatedAt: string
   history: AiWorkflowEvent[]
 }
-export interface AiWorkflowConfig {
-  version: number
-  enabled: boolean
-  maxFailures: number
-  manualGroupId: string | null
-  excludedGroupIds: string[]
-}
 export async function fetchAiWorkflow(productIds: string[], signal?: AbortSignal) {
   return (await http.post<{ items: AiWorkflowState[] }>('/ai-workflow/query', { productIds }, { signal })).data.items
 }
-export async function fetchAiWorkflowConfig() {
-  return (await http.get<AiWorkflowConfig>('/ai-workflow/config')).data
+export interface ReviewCounts {
+  ungrouped: number
+  review: number
+  byGroup: Record<string, number>
 }
-export async function saveAiWorkflowConfig(config: AiWorkflowConfig) {
-  return (await http.put<AiWorkflowConfig>('/ai-workflow/config', config)).data
+
+export async function fetchReviewCounts(signal?: AbortSignal) {
+  return (await http.get<ReviewCounts>('/ai-workflow/review-counts', { signal })).data
 }
-export async function resumeAiWorkflow(productId: string, destination: string) {
-  return (await http.post<AiWorkflowState>('/ai-workflow/resume', { productId, destination })).data
+
+export async function resumeAiWorkflow(productId: string, answer: string, task?: LedgerTask) {
+  return (await http.post<AiWorkflowState>('/ai-workflow/resume', {
+    productId, answer, taskId: task?.taskId, sequence: task?.sequence,
+  })).data
 }
 
 export interface ResolvedProductCategory {
@@ -137,38 +140,6 @@ export async function resolveProductCategories(productIds: string[], signal?: Ab
 
 export async function queuePrechecks(productIds: string[]) {
   return (await http.post<{ items: AutoPrecheck[]; missing: string[] }>('/prechecks/run', { productIds })).data
-}
-
-export interface PrecheckGroupRule {
-  id: string
-  enabled: boolean
-  source: string
-  passed: string
-  incomplete: string
-}
-export interface PrecheckGroupRules { version: number; rules: PrecheckGroupRule[] }
-
-export async function fetchPrecheckGroupRules() {
-  return (await http.get<PrecheckGroupRules>('/prechecks/group-rules')).data
-}
-
-export async function savePrecheckGroupRules(config: PrecheckGroupRules) {
-  return (await http.put<PrecheckGroupRules>('/prechecks/group-rules', config)).data
-}
-
-export interface ListingClosureRules {
-  version: number
-  enabled: boolean
-  publishedGroupId: string | null
-  attributeFailedGroupId: string | null
-}
-
-export async function fetchListingClosureRules() {
-  return (await http.get<ListingClosureRules>('/listing-closure/rules')).data
-}
-
-export async function saveListingClosureRules(config: ListingClosureRules) {
-  return (await http.put<ListingClosureRules>('/listing-closure/rules', config)).data
 }
 
 export interface ListingClosureProduct {
@@ -189,6 +160,7 @@ export function productListParams(filters: ProductFilters, includeTotal: boolean
     q: filters.query.trim(),
     productId: EXACT_PRODUCT_ID.test(filters.query.trim()) ? filters.query.trim() : undefined,
     platform: filters.platform, groupId: filters.groupId,
+    ...(filters.review ? { workflow: 'review' } : {}),
     capturedFromTime: filters.capturedFrom, capturedToTime: filters.capturedTo,
     limit: filters.pageSize, offset: (filters.page - 1) * filters.pageSize, includeTotal,
   }

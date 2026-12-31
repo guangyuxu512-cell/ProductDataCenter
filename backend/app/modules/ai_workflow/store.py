@@ -45,6 +45,15 @@ class WorkflowConfigConflict(Exception):
     pass
 
 
+# A product can have active reviews on several kinds. Only current heads
+# qualify, never resolved entries still present in the history.
+_REVIEW_FILTER = """status IN ('manual','conflict','routing','review')
+    OR json_extract(payload,'$.legacyReview') IS NOT NULL
+    OR instr(json_extract(payload,'$.ledgerHeads'),'"state":"review"')>0"""
+_REVIEW_INDEX = "CREATE INDEX IF NOT EXISTS workflow_review_candidates ON workflow_state(product_id) WHERE " + _REVIEW_FILTER
+REVIEW_SQL = f"SELECT product_id FROM workflow_state INDEXED BY workflow_review_candidates WHERE {_REVIEW_FILTER}"
+
+
 class WorkflowStore:
     def __init__(self, path: Path | None, *, reporting_enabled: bool = False, ledger_source: str | None = None):
         self.path = Path(path) if path else None
@@ -74,8 +83,7 @@ class WorkflowStore:
                            "version INTEGER NOT NULL, payload TEXT NOT NULL)")
                 db.execute("CREATE TABLE IF NOT EXISTS workflow_state (product_id TEXT PRIMARY KEY, "
                            "status TEXT NOT NULL, payload TEXT NOT NULL, updated_at TEXT NOT NULL)")
-                db.execute("CREATE INDEX IF NOT EXISTS workflow_pending_moves ON workflow_state(status) "
-                           "WHERE status='routing'")
+                db.execute(_REVIEW_INDEX)
                 if self.reporting_enabled or self.ledger_source:
                     db.execute("CREATE TABLE IF NOT EXISTS workflow_reporting_outbox ("
                                "sequence INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, "
@@ -84,6 +92,12 @@ class WorkflowStore:
                                "lease_id TEXT, lease_until REAL, last_error TEXT, accepted_at TEXT)")
                     db.execute("CREATE INDEX IF NOT EXISTS workflow_reporting_order "
                                "ON workflow_reporting_outbox(status,sequence)")
+                if self.ledger_source:
+                    db.execute("CREATE INDEX IF NOT EXISTS workflow_ledger_delivery "
+                               "ON workflow_reporting_outbox(sequence) WHERE status IN ('ledger','precheck')")
+                    db.execute("CREATE INDEX IF NOT EXISTS workflow_precheck_round ON workflow_reporting_outbox("
+                               "json_extract(payload,'$.precheck.productId'),json_extract(payload,'$.precheck.revision')) "
+                               "WHERE status='precheck'")
                 if self.reporting_enabled:
                     db.execute("CREATE TABLE IF NOT EXISTS workflow_reporting_snapshot_meta ("
                                "collection TEXT PRIMARY KEY, sequence INTEGER NOT NULL, last_sample_at REAL NOT NULL, "
@@ -192,13 +206,15 @@ class WorkflowStore:
         finally:
             db.close()
 
-    def pending(self, limit: int = 50) -> list[str]:
+    def review_ids(self) -> list[str]:
         db = self._open(False)
         if db is None:
             return []
         try:
-            return [row[0] for row in db.execute("SELECT product_id FROM workflow_state "
-                                                 "WHERE status='routing' ORDER BY updated_at LIMIT ?", (limit,))]
+            # Upgrade untouched local stores on first use, never rebuild from history.
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='workflow_review_candidates'").fetchone():
+                db.execute(_REVIEW_INDEX)
+            return [row[0] for row in db.execute(REVIEW_SQL)]
         except sqlite3.Error:
             raise WorkflowStoreUnavailable() from None
         finally:

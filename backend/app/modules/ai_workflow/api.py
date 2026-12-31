@@ -4,7 +4,6 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
-from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.config import get_settings
@@ -14,7 +13,7 @@ from app.core.security.scoped_tokens import Principal
 from app.modules.products.schemas import ProductIds
 from ..listing_closure.store import ClosureError
 from . import ledger
-from .service import WorkflowError, WorkflowService, _actor, _listing_group
+from .service import WorkflowError, WorkflowService, _actor
 from .group_status import GroupStatusService, validate_actor
 from .reporting import _safe_text
 from .store import WorkflowConfig, WorkflowConfigConflict, WorkflowStore, WorkflowStoreUnavailable
@@ -61,7 +60,10 @@ class Resume(BaseModel):
     model_config = ConfigDict(extra="forbid")
     productId: str = Field(min_length=8, max_length=128,
                            pattern=r"(?i)^(?:\d{8,}|[a-z][a-z0-9_-]{1,63}:\d{8,})$")
-    destination: str = Field(default="origin", max_length=36)
+    destination: str | None = Field(default=None, max_length=36)  # Older clients. Never a move command.
+    taskId: UUID | None = None
+    sequence: int | None = Field(default=None, ge=1, strict=True)
+    answer: str = Field(default="", max_length=500)
 
 
 class GroupStatus(BaseModel):
@@ -91,13 +93,9 @@ def _service() -> WorkflowService:
     return WorkflowService(get_database_engine(), _store())
 
 
-def _write_authority(principal: Principal, *, move: bool = False) -> None:
+def _write_authority(principal: Principal) -> None:
     if not principal.has("product.update"):
         raise HTTPException(403, "AI 处理需要编辑商品权限")
-    if move:
-        require_group_writes()
-        if not principal.has("group.assign"):
-            raise HTTPException(403, "没有调整分组权限")
 
 
 def _manage_authority(principal: Principal) -> None:
@@ -125,27 +123,19 @@ def _call(fn, *args, **kwargs):
 @router.get("/config")
 def read_config(principal: Actor):
     _manage_authority(principal)
-    return _call(_store().config)
+    return WorkflowConfig()
 
 
 @router.put("/config", dependencies=[Depends(require_group_writes)])
 def save_config(body: WorkflowConfig, principal: Actor):
-    if get_settings().ai_ledger_token_file:
-        raise HTTPException(409, "任务进度由统一账本记录，分组仅用于分类")
     _manage_authority(principal)
-    ids = {str(x) for x in body.excludedGroupIds}
-    if body.manualGroupId:
-        ids.add(str(body.manualGroupId))
-    if ids:
-        with get_database_engine().connect() as conn:
-            found = dict(conn.execute(text("SELECT group_id::text,group_name FROM product_groups "
-                                           "WHERE group_id::text=ANY(CAST(:ids AS text[]))"),
-                                      {"ids": list(ids)}).all())
-        if set(found) != ids:
-            raise HTTPException(400, "选择的分组不存在，请刷新后重新选择")
-        if body.manualGroupId and _listing_group(found[str(body.manualGroupId)]):
-            raise HTTPException(400, "上架分组不能作为待人工处理分组")
-    return _call(_store().save_config, body)
+    raise HTTPException(409, "AI 进度由任务账本记录，不再自动移组")
+
+
+@router.get("/review-counts", dependencies=[Depends(require_permission("product.read"))])
+def review_counts(principal: Actor, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return _call(_service().review_counts, principal)
 
 
 @router.post("/query", dependencies=[Depends(require_permission("product.read"))])
@@ -197,6 +187,10 @@ def _catalog(principal, kind=None):
     result = _call(ledger.remote, settings, "GET", "/types", params={"kind": kind} if kind else {})
     if result.get("source") != settings.listing_ledger_source:
         raise HTTPException(503, "任务类型来源不一致")
+    from ..prechecks.ledger import _DEFINITION
+    for item in result["items"]:
+        if item.get("label") == _DEFINITION["label"]:
+            item["mode"] = "automatic"
     return result
 
 
@@ -249,7 +243,7 @@ def _observed(request, body, result):
 
 @router.post("/claim", dependencies=[Depends(require_product_writes)])
 def claim(body: Start, principal: Actor, request: Request):
-    _write_authority(principal, move=not body.kind)
+    _write_authority(principal)
     service = _service()
     rule = None
     if body.kind:
@@ -265,6 +259,8 @@ def claim(body: Start, principal: Actor, request: Request):
             rule = next((r for r in _catalog(principal, body.kind)["items"] if r["kind"] == body.kind), None)
         if not rule:
             raise HTTPException(404, "请核对商品库任务类型")
+        if rule.get("mode") == "automatic":
+            raise HTTPException(409, "商品预检由软件自动记账，请查看预检结果")
     elif body.previousTaskId or "groupId" not in body.model_fields_set:
         raise HTTPException(422, "请选择任务类型或按原协议传入分组")
     return _observed(request, body, _call(service.claim, body.productId, str(body.groupId) if body.groupId else None,
@@ -280,9 +276,7 @@ def heartbeat(body: Progress, principal: Actor, request: Request):
 
 @router.post("/result", dependencies=[Depends(require_product_writes)])
 def result(body: Result, principal: Actor, request: Request):
-    _write_authority(principal, move=bool(body.nextGroupId) or not get_settings().ai_ledger_token_file)
-    if body.outcome != "completed" and body.nextGroupId is not None:
-        raise HTTPException(422, "只有处理完成时可以选择下一分组")
+    _write_authority(principal)
     if body.outcome == "completed" and body.expectedVersion is None:
         raise HTTPException(422, "确认完成时请提供保存后的商品版本")
     return _observed(request, body, _call(_service().finish, body.productId, str(body.attemptId), body.outcome, body.reason,
@@ -292,10 +286,7 @@ def result(body: Result, principal: Actor, request: Request):
 
 @router.post("/resume", dependencies=[Depends(require_product_writes)])
 def resume(body: Resume, principal: Actor):
-    _write_authority(principal, move=True)
-    if body.destination not in {"origin", "ungrouped"}:
-        try:
-            UUID(body.destination)
-        except ValueError:
-            raise HTTPException(422, "目标分组无效") from None
-    return _call(_service().resume, body.productId, body.destination, principal)
+    _write_authority(principal)
+    if not principal.has("product.read"):
+        raise HTTPException(403, "需要读取商品权限")
+    return _call(_service().resume, body.productId, principal, body.taskId, body.sequence, body.answer)

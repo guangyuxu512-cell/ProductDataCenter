@@ -19,7 +19,7 @@ from app.modules.products.repository import ProductRepository
 from app.modules.products.brand_defaults import no_brand_selection
 from app.modules.products.service import ProductService
 from .queue import PrecheckQueue, SESSION_READ_INCOMPLETE_MESSAGE
-from .group_rules import GroupRuleStore
+from .ledger import PrecheckReceipts
 from .retry_store import PrecheckRetryStore, RetryStoreUnavailable
 from .service import _main_image, check_product
 from .worker_schema import WorkerSchemaResultError, read_worker_schema
@@ -61,10 +61,10 @@ def _worker_request(product_id: str, detail: dict, repository):
 
 class PrecheckRunner:
     def __init__(self, engine, settings):
-        rules_path = settings.configured_precheck_group_rules() if settings.enable_group_writes and not settings.ai_ledger_token_file else None
-        workflow_path = settings.configured_ai_workflow() if settings.enable_group_writes else None
-        self.queue = PrecheckQueue(engine, GroupRuleStore(rules_path) if rules_path else None,
-                                   WorkflowStore(workflow_path) if workflow_path else None)
+        path = settings.configured_ai_workflow()
+        receipts = (PrecheckReceipts(WorkflowStore(path, ledger_source=settings.listing_ledger_source))
+                    if path and settings.ai_ledger_token_file else None)
+        self.queue = PrecheckQueue(engine, receipts=receipts)
         self.service = ProductService(ProductRepository(engine), settings)
         if direct_precheck_execution_enabled(settings):
             from .direct_client import DirectPrecheckClient
@@ -382,6 +382,8 @@ class PrecheckRunner:
         with ThreadPoolExecutor(max_workers=15, thread_name_prefix="product-check") as pool:
             active = set()
             while not self.stop_event.wait(2):
+                if self.queue.receipts:
+                    self.queue.receipts.flush()
                 active = {future for future in active if not future.done()}
                 slots = 15 - len(active)
                 if not slots:
