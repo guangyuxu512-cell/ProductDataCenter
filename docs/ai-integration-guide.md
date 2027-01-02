@@ -167,6 +167,8 @@
 
 修改现有 SKU 价格或库存时，在商品 PATCH 中传 `skus`，每项使用编辑快照中的完整 `specIds` 精确定位，并提交要修改的 `price`、`stock` 等字段。新增或重排规格使用独立的 `specStructure` 格式，不可与 `skus`、`specImages` 同次提交；以现有快照及接口校验为准，不编造规格组合。
 
+按店铺定价的商品（`transferRef.costVersion=1`）新增 SKU 时，先读最新编辑快照，按原结构提交完整 `specStructure`，保留原规格的 `sourceSpecIds`、商家编码和成本。新增行不用填 `sourceSpecIds` 和售价，写入该规格的供货价 `goodsCost`（不含运费）和实际运费 `shipping`（包邮填 0，未知不能当 0）。例如 `{"specIds":["new-value"],"merchantCode":"SAMPLE-02","stock":"10","goodsCost":"4.40","shipping":"1.30"}`，其中规格值编号需在本次规格组里定义。保存后按商家编码回读成本。请求超时先回读，已保存就不再添加。上架软件按目标店模板逐店报价，不把售价写回商品库，不额外登记转入或上架记录。
+
 RPA 读取分组和商品包使用 `/rpa/v1/` 的独立授权方式，见 [RPA 接口说明](rpa-readonly-api-v1.md)；不要把独立 RPA 凭据当成商品管理 Token。Token 的创建、权限与撤销见 [Token 管理说明](scoped-api-tokens.md)，普通商品处理不需要 Token 管理权限。
 
 ## 常见错误

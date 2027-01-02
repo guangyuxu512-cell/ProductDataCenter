@@ -22,10 +22,16 @@ def fetch_quote(consumer, product_id, shop, ref):
         payload = {k: ref[k] for k in ("candidateId", "captureVersion", "draftHash")}
         payload.update(source=consumer.settings.listing_ledger_source, productId=product_id, **link)
         request = ledger_request(consumer.client, consumer.settings, consumer.settings.listing_ledger_token_file)
-        result = request("POST", "/listing-quote", json=payload)
+        additions = {code: {"goodsCost": ref["goodsCosts"][code], "shipping": fee}
+                     for code, fee in ref.get("addedShipping", {}).items()}
+        body = {**payload, "addedSkus": additions} if additions else payload
+        result = request("POST", "/listing-quote", json=body)
         if (not isinstance(result, dict) or any(result.get(k) != v for k, v in payload.items())
                 or not result.get("skus") or len(result["skus"]) != len(ref["goodsCosts"])
-                or {row["merchantCode"]: row["goodsCost"] for row in result["skus"]} != ref["goodsCosts"]):
+                or {row["merchantCode"]: row["goodsCost"] for row in result["skus"]} != ref["goodsCosts"]
+                or any(row["merchantCode"] in additions and
+                       (row.get("shipping") != additions[row["merchantCode"]]["shipping"] or row.get("quantity") != 1)
+                       for row in result["skus"])):
             raise HTTPException(409, "报价与店铺或商品货款不一致")
         return result
     except ClosureError as error:

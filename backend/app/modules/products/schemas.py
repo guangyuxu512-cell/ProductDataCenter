@@ -298,10 +298,15 @@ class StructureGroup(BaseModel):
         return value
 
 
+SkuCost = Annotated[Decimal, Field(ge=0, max_digits=17, decimal_places=2, allow_inf_nan=False)]
+
+
 class StructureSku(BaseModel):
     sourceSpecIds: list[str] | None = Field(default=None, min_length=1, max_length=3)
     specIds: list[str] = Field(min_length=1, max_length=3)
     price: str = Field(default="", max_length=40)
+    goodsCost: SkuCost | None = Field(default=None, description="逐店定价新增规格的供货价，不含运费")
+    shipping: SkuCost | None = Field(default=None, description="新增规格的实际运费，包邮填 0")
     stock: str = Field(default="", max_length=20)
     merchantCode: str = Field(default="", max_length=200)
     enabled: bool | None = None
