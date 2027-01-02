@@ -3204,6 +3204,70 @@ def test_cost_only_transfer_preserves_stock_and_cost_on_read_and_edit(engine):
     assert updated["skus"][0]["stock"] == 13
     assert updated["skus"][0]["goodsCost"]=="10.00" and not updated["skus"][0]["price"]
 
+    # Append two SKUs to a real transferred package. Never populate a shared sale price.
+    from copy import deepcopy
+    from concurrent.futures import ThreadPoolExecutor
+    from app.modules.products.errors import ProductEditConflict
+
+    draft = deepcopy(structure)
+    draft["groups"][0]["sourceIndex"] = 0
+    for sku in draft["skus"]:
+        sku["sourceSpecIds"] = sku["specIds"]
+    draft["skus"][0]["stock"] = "13"
+    for code, fee in (("single", "1.30"), ("free", "0")):
+        draft["groups"][0]["values"].append(dict(id="local-"+code, name=code))
+        draft["skus"].append(dict(specIds=["local-"+code], merchantCode=code, stock="8",
+                                  goodsCost="4.4", shipping=fee, price="19.57"))
+    def patch(value):
+        return ProductEdit(expectedVersion=updated["version"], specStructure=value)
+
+    for index, changes in [(0, dict(goodsCost="4.40")), (0, dict(shipping="0")),
+                           (2, dict(merchantCode="sku-a")), (2, dict(merchantCode="")),
+                           (2, dict(goodsCost=None)), (2, dict(shipping=None))]:
+        invalid = deepcopy(draft)
+        invalid["skus"][index].update(changes)
+        with pytest.raises(ProductRequestError):
+            repo.save_edit(pid, patch(invalid))
+        assert repo.edit_snapshot(pid) == updated
+    for key, invalid_amount in [("shipping", "-1"), ("goodsCost", "NaN"), ("goodsCost", "0.031")]:
+        invalid = deepcopy(draft)
+        invalid["skus"][2][key] = invalid_amount
+        with pytest.raises(ValidationError):
+            patch(invalid)
+
+    def submit(_):
+        try:
+            repo.save_edit(pid, patch(draft))
+            return True
+        except ProductEditConflict:
+            return False
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        assert sorted(workers.map(submit, range(2))) == [False, True]
+    after = repo.edit_snapshot(pid)
+    assert after["skus"][:2] == updated["skus"]
+    assert [(x["merchantCode"], x["goodsCost"], x["shipping"]) for x in after["skus"][2:]] == [
+        ("single", "4.40", "1.30"), ("free", "4.40", "0.00")]
+    detail = repo.detail(pid)
+    assert len(detail["skus"]) == 4
+    assert all(x["current_price"] is None for x in detail["skus"])
+    assert detail["transferRef"] == {**ref, "goodsCosts": {**codes, "single":"4.40", "free":"4.40"},
+                                      "addedShipping": {"single":"1.30", "free":"0.00"}}
+    assert not plan_sku_rules(after, rule)["issues"]
+    # Follow-up edits without cost fields preserve the values. Deleting added rows
+    # removes only the corresponding additions, leaving the transfer untouched.
+    for sku in draft["skus"][2:]:
+        sku["sourceSpecIds"] = sku["specIds"]
+        for key in ("price", "goodsCost", "shipping"):
+            del sku[key]
+    draft["groups"][0]["values"][-1]["name"] = "普通款"
+    repo.save_edit(pid, ProductEdit(expectedVersion=after["version"], specStructure=draft))
+    renamed = repo.edit_snapshot(pid)
+    assert renamed["skus"] == after["skus"]
+    repo.save_edit(pid, ProductEdit(expectedVersion=renamed["version"], skus=[
+        dict(specIds=sku["specIds"], delete=True) for sku in renamed["skus"][2:]]))
+    assert repo.detail(pid)["transferRef"] == ref
+    assert repo.edit_snapshot(pid)["skus"] == updated["skus"]
+
 
 def test_category_only_parallel_kinds_no_move_or_double_result(engine, tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor

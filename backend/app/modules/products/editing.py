@@ -201,6 +201,31 @@ def _sku_key(source: dict, fallback: str) -> str:
                source.get("_local_sku_key") or fallback)
 
 
+def _sku_cost(ref, draft, new: bool) -> bool:
+    """Keep transferred costs intact. Only new codes carry freight from the library."""
+    supplied = draft.goodsCost is not None or draft.shipping is not None
+    if ref.get("costVersion") != 1:
+        if supplied:
+            raise ProductRequestError("此商品使用原售价，不能把供货价写成售价")
+        return False
+    code = draft.merchantCode
+    costs = ref["goodsCosts"]
+    if code in costs:
+        if ((draft.goodsCost is not None and draft.goodsCost != Decimal(costs[code]))
+                or (draft.shipping is not None and format(draft.shipping, "z.2f") != ref.get("addedShipping", {}).get(code))):
+            raise ProductRequestError("该商家编码已有成本，请保留原货款和运费")
+        return True
+    if not new:
+        return False  # Existing rows still go through the original merchant-code check.
+    if not code.strip():
+        raise ProductRequestError("新增规格请填写对应的商家编码")
+    if draft.goodsCost is None or draft.shipping is None:
+        raise ProductRequestError("新增规格请填写供货价和实际运费，包邮填 0，无需填写售价")
+    costs[code] = format(draft.goodsCost, "z.2f")
+    ref.setdefault("addedShipping", {})[code] = format(draft.shipping, "z.2f")
+    return True
+
+
 def _edit_spec_structure(data: dict, structure) -> None:
     """Update the coupled source structures, retaining original rows and their metadata."""
     value_groups = _mapping(data.get("spec_detail_value"), "商品缺少销售规格").get("value")
@@ -317,7 +342,8 @@ def _edit_spec_structure(data: dict, structure) -> None:
         new_rows.append(row)
         new_map[key] = source
         values = {"specIds": ids}
-        if draft.price != old_price:
+        cost_only = _sku_cost(data.get("_productDataCenterTransferRef") or {}, draft, old_key is None)
+        if draft.price != old_price and not (old_key is None and cost_only and draft.goodsCost is not None):
             try:
                 price = Decimal(draft.price)
                 if not price.is_finite() or price <= 0 or price > 9999999999 or price.as_tuple().exponent < -2:
@@ -333,8 +359,6 @@ def _edit_spec_structure(data: dict, structure) -> None:
             values["merchantCode"] = draft.merchantCode
         if draft.enabled is not None and draft.enabled != old_enabled:
             values["enabled"] = draft.enabled
-        ref = data.get("_productDataCenterTransferRef") or {}
-        cost_only = ref.get("costVersion") == 1 and draft.merchantCode in (ref.get("goodsCosts") or {})
         if old_key is None and (("price" not in values and not cost_only) or "stock" not in values):
             raise ProductRequestError("新增 SKU 必须填写价格和库存")
         if len(values) > 1:
@@ -526,6 +550,11 @@ def apply_edit(source: dict, platform: str, edit: ProductEdit) -> dict:
             codes = {row.get("merchant_code") for row in rows}
             if len(codes) != len(rows) or not codes.issubset(ref.get("goodsCosts") or {}):
                 raise ProductRequestError("规格与原货款不对应，请核对商家编码")
+            for code in ref.get("addedShipping", {}).keys() - codes:
+                del ref["addedShipping"][code]
+                del ref["goodsCosts"][code]
+            if not ref.get("addedShipping"):
+                ref.pop("addedShipping", None)
         if edit.specImageGroupIndex is not None:
             move_spec_image_group(data, edit.specImageGroupIndex)
         _edit_shared_text_images(data, goods, edit)

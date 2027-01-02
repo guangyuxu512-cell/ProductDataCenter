@@ -538,6 +538,7 @@ class ProductRepository:
         sku_rows = []
         reference = package.get("_productDataCenterTransferRef") or {}
         costs = reference.get("goodsCosts") if reference.get("costVersion") == 1 else None
+        shipping = reference.get("addedShipping", {})
         if isinstance(rows, list) and isinstance(sku_map, dict):
             for item in rows:
                 if not isinstance(item, dict) or not isinstance(item.get("spec_detail_ids"), list):
@@ -553,7 +554,8 @@ class ProductRepository:
                     "stock": stock.get("stock_num") if isinstance(stock, dict) else None,
                     "enabled": item.get("sku_status") if isinstance(item.get("sku_status"), bool) else None,
                     "merchantCode": str(item.get("merchant_code") or ""),
-                    **({"goodsCost": costs.get(item.get("merchant_code"))} if costs is not None else {})})
+                    **({"goodsCost": costs.get(item.get("merchant_code"))} if costs is not None else {}),
+                    **({"shipping": shipping[item["merchant_code"]]} if item.get("merchant_code") in shipping else {})})
         spec_images_editable = True
         if row["source_platform"] in {"pinduoduo", "pdd"}:
             try:
